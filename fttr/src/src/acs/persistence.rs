@@ -96,7 +96,7 @@ impl State {
         Ok(state)
     }
 
-    fn restore_checkpoint(bytes: &[u8]) -> io::Result<Self> {
+    pub(super) fn restore_checkpoint(bytes: &[u8]) -> io::Result<Self> {
         let mut state: Self = serde_json::from_slice(bytes)?;
         for (&id, task) in &mut state.tasks {
             if task.id != id || !task.checkpoint_write() {
@@ -170,7 +170,9 @@ impl Server {
                 inner: BufWriter::new(file),
                 remaining: MAX_STATE_BYTES,
             };
-            serde_json::to_writer(&mut writer, state)?;
+            let mut snapshot = state.clone();
+            super::recovery::strip_probes(&mut snapshot);
+            serde_json::to_writer(&mut writer, &snapshot)?;
             writer.flush()?;
             fs::rename(temp, path)
         })();

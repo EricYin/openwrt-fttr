@@ -21,6 +21,7 @@ pub fn reconfigure(
         retain_previous,
     )?;
     *SERVER.get().unwrap().lock().unwrap() = next;
+    connection_request::wake();
     Ok(())
 }
 
@@ -52,6 +53,34 @@ pub(super) fn stop_listener(server: &Server) {
     *server.drain_deadline.lock().unwrap() =
         Some(std::time::Instant::now() + Duration::from_secs(30));
     server.stopping.store(true, Ordering::Release);
+    connection_request::wake();
+}
+
+pub(super) fn active(server: &Server) -> bool {
+    server.enabled
+        && !server.stopping.load(Ordering::Acquire)
+        && !server.stopped.load(Ordering::Acquire)
+}
+
+pub(super) fn active_source(server: &Arc<Server>, endpoint_id: &str) -> Option<Arc<Server>> {
+    if active(server) && server.endpoint_id == endpoint_id {
+        return Some(server.clone());
+    }
+    if let Some(extra) = extra_slot().lock().unwrap().as_ref() {
+        if active(extra)
+            && extra.endpoint_id == endpoint_id
+            && Arc::ptr_eq(&extra.state, &server.state)
+        {
+            return Some(extra.clone());
+        }
+    }
+    server
+        .legacy
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| active(s) && s.endpoint_id == endpoint_id)
+        .cloned()
 }
 
 pub(super) fn transition(
@@ -245,6 +274,7 @@ pub fn configure_extra_listener(addr: Option<&str>) -> Result<(), String> {
     });
     *extra_slot().lock().unwrap() = Some(server.clone());
     listener::start(server, listener);
+    connection_request::wake();
     Ok(())
 }
 

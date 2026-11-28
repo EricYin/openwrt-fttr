@@ -17,6 +17,8 @@ pub(super) struct Dispatcher {
     pub parsing: std::collections::BTreeSet<u64>,
 }
 
+const QUEUED_LEASE: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,21 +183,29 @@ impl State {
     pub(super) fn dispatch_demand(&mut self, device: &str) {
         self.dispatch.demand.insert(device.into(), Instant::now());
     }
-    pub(super) fn schedule_device(&mut self, device: &str) -> bool {
-        self.dispatch_demand(device);
-        let at = Instant::now();
+    pub(super) fn expire_dispatch(&mut self, at: Instant) {
         self.dispatch
             .demand
-            .retain(|_, at| at.elapsed() < Duration::from_secs(10));
+            .retain(|_, since| at.saturating_duration_since(*since) < QUEUED_LEASE);
+        self.dispatch
+            .ready
+            .retain(|(id, _)| self.dispatch.demand.contains_key(id));
         self.dispatch.grants.retain(|id, (_, since)| {
             self.tasks.get(id).is_some_and(|t| {
                 t.state == TaskState::Sent
-                    || t.state == TaskState::Queued && since.elapsed() < Duration::from_secs(10)
+                    || t.state == TaskState::Queued
+                        && at.saturating_duration_since(*since) < QUEUED_LEASE
             })
         });
         self.dispatch
             .effects
             .retain(|id, _| self.dispatch.grants.contains_key(id));
+    }
+
+    pub(super) fn schedule_device(&mut self, device: &str) -> bool {
+        self.dispatch_demand(device);
+        let at = Instant::now();
+        self.expire_dispatch(at);
         // Register all accepted heads in durable ID order, rather than letting
         // HTTP arrival order or configuration iteration choose the winner.
         for task in self.tasks.values().filter(|t| {
@@ -280,6 +290,19 @@ impl State {
     pub(super) fn release_dispatch(&mut self, id: u64) {
         self.dispatch.effects.remove(&id);
         self.dispatch.grants.remove(&id);
+    }
+    pub(super) fn withdraw_wakeup(&mut self, device: &str, queued: u64) {
+        if !self.live_sessions.contains_key(device) {
+            self.dispatch.demand.remove(device);
+            self.dispatch.ready.retain(|(id, _)| id != device);
+            if self
+                .tasks
+                .get(&queued)
+                .is_some_and(|t| t.state == TaskState::Queued)
+            {
+                self.release_dispatch(queued);
+            }
+        }
     }
     pub(super) fn release_terminal_dispatches(&mut self) {
         let active = |id: &u64| {

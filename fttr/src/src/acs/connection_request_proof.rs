@@ -1,4 +1,7 @@
-use super::{connection_request_http::Target, Device, State, TaskState};
+use super::{
+    connection_request_http::{Outcome, Target},
+    Device, State, TaskState,
+};
 use crate::provisioning::model::ConnectionRequest;
 use std::time::{Duration, Instant};
 
@@ -9,42 +12,57 @@ pub(super) struct Proof {
     endpoint: String,
     started: Instant,
     authenticated: bool,
+    sent_credentials: bool,
     session: Option<String>,
     dispatched: Option<u64>,
     completed: bool,
 }
 
-pub(super) fn target(device: &Device, config: &ConnectionRequest) -> Option<Target> {
-    let url = device.inform["parameters"].as_array()?.iter().find(|p| {
-        matches!(
-            p["name"].as_str(),
-            Some(
-                "InternetGatewayDevice.ManagementServer.ConnectionRequestURL"
-                    | "Device.ManagementServer.ConnectionRequestURL"
+pub(super) fn target(device: &Device, config: &ConnectionRequest) -> Result<Target, Outcome> {
+    let mut urls = device.inform["parameters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            matches!(
+                p["name"].as_str(),
+                Some(
+                    "InternetGatewayDevice.ManagementServer.ConnectionRequestURL"
+                        | "Device.ManagementServer.ConnectionRequestURL"
+                )
             )
-        )
-    })?["value"]
-        .as_str()?;
-    Target::parse(url, &device.peer)
-        .ok()
-        .map(|t| t.effective(config))
+        });
+    let url = urls
+        .next()
+        .and_then(|p| p["value"].as_str())
+        .ok_or(Outcome::InvalidUrl)?;
+    if urls.next().is_some() {
+        return Err(Outcome::InvalidUrl);
+    }
+    Target::parse(url, &device.peer).map(|t| t.effective(config))
 }
 
 impl Proof {
     pub(super) fn config(&self) -> ConnectionRequest {
         self.config.clone()
     }
-    pub(super) fn new(device: &Device, config: &ConnectionRequest) -> Option<Self> {
-        Some(Self {
+    pub(super) fn new(
+        device: &Device,
+        config: &ConnectionRequest,
+        target: Target,
+        started: Instant,
+    ) -> Self {
+        Self {
             config: config.clone(),
-            target: target(device, config)?,
+            target,
             endpoint: device.endpoint_id.clone(),
-            started: Instant::now(),
+            started,
             authenticated: false,
+            sent_credentials: false,
             session: None,
             dispatched: None,
             completed: false,
-        })
+        }
     }
 
     pub(super) fn current(&self, device: &Device, config: &ConnectionRequest) -> bool {
@@ -55,7 +73,7 @@ impl Proof {
                 .authorization
                 .load(std::sync::atomic::Ordering::Acquire)
             && self.endpoint == device.endpoint_id
-            && target(device, config).as_ref() == Some(&self.target)
+            && target(device, config).as_ref() == Ok(&self.target)
     }
 
     pub(super) fn ready(&self, device: &Device, config: &ConnectionRequest) -> bool {
@@ -69,12 +87,19 @@ impl Proof {
         self.started == other.started
     }
 
-    pub(super) fn authenticated(&mut self, accepted: bool) {
-        self.authenticated = accepted;
+    pub(super) fn authenticated(&mut self, attempt: Instant, accepted: bool) {
+        if self.started == attempt {
+            self.authenticated = accepted;
+        }
+    }
+
+    pub(super) fn sending_credentials(&mut self) {
+        self.sent_credentials = true;
     }
 
     pub(super) fn inform(&mut self, device: &Device, session: &str) {
-        if !self.completed
+        if self.sent_credentials
+            && !self.completed
             && self.started.elapsed() <= Duration::from_secs(30)
             && self.current(device, &self.config)
             && device.inform["events"]
@@ -118,6 +143,7 @@ pub(super) fn completed(state: &mut State, device: &str, session: &str) {
             })
     {
         proof.completed = true;
+        super::connection_request::wake();
     }
 }
 

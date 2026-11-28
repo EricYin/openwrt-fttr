@@ -6,6 +6,7 @@ mod http;
 mod intent;
 mod listener;
 mod policy;
+mod recovery;
 mod resources;
 mod retention;
 mod session;
@@ -91,6 +92,10 @@ struct State {
     next_id: u64,
     #[serde(skip)]
     sessions: BTreeMap<String, (String, String, u64)>,
+    #[serde(skip)]
+    live_sessions: BTreeMap<String, std::time::Instant>,
+    #[serde(skip)]
+    recovery: recovery::Recovery,
     #[serde(skip)]
     load_failure: Option<String>,
     #[serde(skip)]
@@ -310,7 +315,7 @@ impl Server {
                 json!({"compiled":true, "enabled":enabled, "listen":self.listen, "path":self.path, "endpoint_id":self.endpoint_id, "active_endpoint_ids":active_endpoint_ids, "auth":self.auth.is_some(), "devices":state.devices.len(), "tasks":state.tasks.len(), "response_bytes":state.budget.used(), "response_budget":resources::RESULT_BYTES, "resources":resources, "waiting_capacity":state.tasks.keys().filter(|id| state.waiting_capacity(**id)).count(), "http_requests":self.requests.load(Ordering::Relaxed), "error":self.failure.lock().unwrap().clone()})
             }
             Command::Devices => {
-                json!({"devices":state.devices,"connection_requests":state.connection_requests,"periodic_inform":state.periodic_inform})
+                json!({"devices":state.devices,"connection_requests":state.connection_requests,"periodic_inform":state.periodic_inform,"write_observations":state.recovery.observations})
             }
             Command::ResetDeviceTasks { device } => {
                 if device.is_empty() {

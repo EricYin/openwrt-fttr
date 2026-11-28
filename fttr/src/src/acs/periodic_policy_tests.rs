@@ -142,6 +142,54 @@ fn configured_credentials_without_session_proof_never_queue_a_write() {
 }
 
 #[test]
+fn a_natural_first_read_can_request_connection_proof_without_operator_work() {
+    let fixture = fixture("Device");
+    let (url, cpe) = super::connection_request_tests::mock_cpe(
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    );
+    let port = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+    let config = ConnectionRequest {
+        port: port.try_into().unwrap(),
+        ..config()
+    };
+    fixture
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .devices
+        .get_mut(DEVICE)
+        .unwrap()
+        .inform["parameters"][0]["value"] = json!(url);
+    poll(&fixture, &config);
+    values(&fixture, "Device", true, 5);
+    assert_eq!(poll(&fixture, &config)["proof_attempts"], 1);
+    super::connection_request::Worker::default().poll(
+        &fixture.0,
+        &BTreeMap::from([(DEVICE.into(), config.clone())]),
+        std::time::Instant::now(),
+    );
+    assert!(cpe.join().unwrap().contains("Authorization: Digest"));
+    assert_eq!(poll(&fixture, &config)["state"], "awaiting_proof");
+    assert!(fixture
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .tasks
+        .values()
+        .all(|t| t.method == "GetParameterValues"));
+}
+
+#[test]
 fn pending_cycle_consumes_inform_before_idle_polling() {
     let fixture = fixture("Device");
     let config = ConnectionRequest {

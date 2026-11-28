@@ -182,7 +182,7 @@ fn digest_acceptance_does_not_deliver_rpc_and_stale_cookie_does_not_suppress_wak
 }
 
 #[test]
-fn accepted_request_wakes_next_batch_without_thirty_second_cooldown() {
+fn changed_queue_head_waits_for_inform_before_waking_next_batch() {
     let response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let (url, cpe) = mock_cpe(response.into());
     let fixture = fixture(&url);
@@ -205,6 +205,19 @@ fn accepted_request_wakes_next_batch_without_thirty_second_cooldown() {
     }
     assert_eq!(fixture.queue()["id"], 2);
     worker.poll(&fixture.0, &configs(&next_url), at + Duration::from_secs(1));
+    let before = fixture.0.execute_small(json!({"op":"devices"}));
+    assert_eq!(before["connection_requests"][DEVICE]["task_id"], 1);
+    {
+        let mut state = fixture.0.state.lock().unwrap();
+        state.note_cwmp_activity(DEVICE, true);
+    }
+    worker.poll(&fixture.0, &configs(&next_url), at + Duration::from_secs(3));
+    assert_eq!(
+        fixture.0.execute_small(json!({"op":"devices"}))["connection_requests"][DEVICE]["task_id"],
+        1
+    );
+    fixture.0.state.lock().unwrap().close_cwmp_activity(DEVICE);
+    worker.poll(&fixture.0, &configs(&next_url), at + Duration::from_secs(3));
     assert!(next_cpe.join().unwrap().contains("Authorization: Digest"));
     assert_eq!(
         fixture.0.execute_small(json!({"op":"devices"}))["connection_requests"][DEVICE]["state"],
@@ -281,6 +294,24 @@ fn request_failures_keep_durable_queue_and_restart_uses_latest_inform() {
         State::load(&fixture.0.state_file).unwrap().tasks[&1].state,
         TaskState::Queued
     );
+}
+
+#[test]
+fn no_callback_releases_provisional_rpc_capacity_during_backoff() {
+    let (url, cpe) = mock_cpe(
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    );
+    let fixture = fixture(&url);
+    fixture.queue();
+    let mut worker = Worker::default();
+    let config = configs(&url);
+    worker.poll(&fixture.0, &config, Instant::now());
+    cpe.join().unwrap();
+    let mut state = fixture.0.state.lock().unwrap();
+    assert_eq!(state.resources_view()["rpc_effects"], 1);
+    state.expire_dispatch(Instant::now() + Duration::from_secs(11));
+    assert_eq!(state.resources_view()["rpc_effects"], 0);
+    assert_eq!(state.tasks[&1].state, TaskState::Queued);
 }
 
 #[test]

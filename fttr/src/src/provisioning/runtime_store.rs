@@ -92,7 +92,7 @@ impl SecretMacKey {
         Self::read_at(&Record::SecretKey.path(""), true)
     }
 
-    #[cfg(all(test, feature = "acs"))]
+    #[cfg(feature = "acs")]
     pub(crate) fn load() -> Result<Self, String> {
         Self::read_at(&Record::SecretKey.path(""), false)
     }
