@@ -299,43 +299,171 @@ fn response_plus_next_save_failure_never_requeues_the_already_emitted_write() {
     assert!(!next.contains("SetParameterValues"));
 }
 
-#[test]
-fn matching_recovery_read_never_settles_or_retains_values() {
-    const NAME: &str = "InternetGatewayDevice.LANDevice.1.Test";
-    const KEY: &str = "InternetGatewayDevice.ManagementServer.ParameterKey";
-    const VALUE: &str = "test-write-recovery-value";
-    let fixture = Fixture::new();
-    assert_eq!(fixture.0.execute_small(json!({"op":"queue","device":DEVICE,"method":"SetParameterValues","args":{"parameters":[{"name":NAME,"value":VALUE}]}}))["id"], 1);
+const RECOVERY_NAME: &str = "InternetGatewayDevice.LANDevice.1.Test";
+const RECOVERY_KEY: &str = "InternetGatewayDevice.ManagementServer.ParameterKey";
+const RECOVERY_VALUE: &str = "test-write-recovery-value";
+
+fn send_set(fixture: &Fixture, value: &str, acknowledge: bool) -> String {
+    assert_eq!(fixture.0.execute_small(json!({"op":"queue","device":DEVICE,"method":"SetParameterValues","args":{"parameters":[{"name":RECOVERY_NAME,"value":value}]}}))["id"], 1);
     assert_eq!(
         soap::parse(&fixture.exchange("").1).unwrap().method,
         "SetParameterValues"
     );
-    let response = soap::envelope(
-        NS,
-        "fttr-1",
-        "<cwmp:SetParameterValuesResponse><Status>1</Status></cwmp:SetParameterValuesResponse>",
-    );
-    let read = soap::parse(&fixture.exchange(&response).1).unwrap();
-    assert_eq!(read.method, "GetParameterValues");
-    let key = fixture.0.state.lock().unwrap().intents[&1]
+    if acknowledge {
+        let response = soap::envelope(
+            NS,
+            "fttr-1",
+            "<cwmp:SetParameterValuesResponse><Status>1</Status></cwmp:SetParameterValuesResponse>",
+        );
+        assert!(fixture.exchange(&response).0.starts_with("HTTP/1.1 204"));
+    }
+    fixture.0.state.lock().unwrap().intents[&1]
         .parameter_key
-        .clone();
-    let readback = soap::envelope(NS, &read.id, &format!("<cwmp:GetParameterValuesResponse xmlns:t=\"http://www.w3.org/2001/XMLSchema\"><ParameterList><ParameterValueStruct><Name>{KEY}</Name><Value xsi:type=\"t:string\">{key}</Value></ParameterValueStruct><ParameterValueStruct><Name>{NAME}</Name><Value xsi:type=\"t:string\">{VALUE}</Value></ParameterValueStruct></ParameterList></cwmp:GetParameterValuesResponse>"));
-    assert!(fixture.exchange(&readback).0.starts_with("HTTP/1.1 204"));
+        .clone()
+}
 
-    let status = fixture.0.execute_small(json!({"op":"devices"}));
-    assert_eq!(
-        status["write_observations"]["1"]["evidence"]["observed"],
-        "matching"
-    );
+fn recovery_probe(fixture: &Fixture, inform_key: &str) -> (String, String) {
+    let inform = soap::envelope(NS, "fixture-inform", &format!("<cwmp:Inform><DeviceId><OUI>ABCDEF</OUI><ProductClass>test</ProductClass><SerialNumber>durability</SerialNumber></DeviceId><ParameterList><ParameterValueStruct><Name>{RECOVERY_KEY}</Name><Value xsi:type=\"xsd:string\">{inform_key}</Value></ParameterValueStruct></ParameterList></cwmp:Inform>"));
+    let (headers, _) = fixture.exchange(&inform);
+    let cookie = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Set-Cookie: fttr_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let read = soap::parse(&fixture.exchange_session("", &cookie).1).unwrap();
+    assert_eq!(read.method, "GetParameterValues");
+    (cookie, read.id)
+}
+
+fn recovery_values(id: &str, key: &str, value: &str, attribute: &str) -> String {
+    soap::envelope(NS, id, &format!("<cwmp:GetParameterValuesResponse xmlns:t=\"http://www.w3.org/2001/XMLSchema\"><ParameterList><ParameterValueStruct><Name>{RECOVERY_KEY}</Name><Value xsi:type=\"t:string\">{key}</Value></ParameterValueStruct><ParameterValueStruct><Name>{RECOVERY_NAME}</Name><Value xsi:type=\"t:string\"{attribute}>{value}</Value></ParameterValueStruct></ParameterList></cwmp:GetParameterValuesResponse>"))
+}
+
+#[test]
+fn qualified_deferred_set_settles_after_restart_and_checkpoint_retry() {
+    let fixture = Fixture::new();
+    let key = send_set(&fixture, RECOVERY_VALUE, true);
     assert!(fixture.queue()["error"].is_string());
-    let state = fixture.0.state.lock().unwrap();
-    assert_eq!(state.tasks[&1].state, TaskState::AcceptedPendingApply);
-    assert_eq!(state.tasks.len(), 1);
-    assert!(state.intents[&1].deferred.is_some());
+    {
+        let mut state = fixture.0.state.lock().unwrap();
+        assert_eq!(state.tasks[&1].state, TaskState::AcceptedPendingApply);
+        let bytes = serde_json::to_vec(&super::persistence::restart_state(&state)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(RECOVERY_VALUE));
+        *state = State::restore_checkpoint(&bytes).unwrap();
+        assert_eq!(state.tasks[&1].state, TaskState::Unknown);
+        assert!(state.intents[&1]
+            .deferred
+            .as_ref()
+            .unwrap()
+            .source_peer
+            .is_some());
+    }
+    let (cookie, id) = recovery_probe(&fixture, &key);
+    let readback = recovery_values(&id, &key, RECOVERY_VALUE, "");
+    let old_checkpoint = fs::read(&fixture.0.state_file).unwrap();
+    fixture.fail_save();
+    assert!(fixture
+        .exchange_session(&readback, &cookie)
+        .0
+        .starts_with("HTTP/1.1 503"));
+    assert_eq!(fs::read(&fixture.0.state_file).unwrap(), old_checkpoint);
+    assert!(fixture.queue()["error"].is_string());
+    {
+        let mut state = fixture.0.state.lock().unwrap();
+        assert!(state.tasks[&1].unresolved_write());
+        assert_eq!(state.tasks.len(), 1);
+        assert!(state.intents.contains_key(&1));
+        super::recovery::retry_now(&mut state, 1);
+    }
+    fixture.repair_save();
+    let (cookie, id) = recovery_probe(&fixture, &key);
+    let readback = recovery_values(&id, &key, RECOVERY_VALUE, "");
+    assert!(fixture
+        .exchange_session(&readback, &cookie)
+        .0
+        .starts_with("HTTP/1.1 204"));
+    {
+        let state = fixture.0.state.lock().unwrap();
+        assert_eq!(state.tasks[&1].state, TaskState::Completed);
+        assert!(state.intents.is_empty());
+        assert!(super::persistence::restart_state(&state).tasks.is_empty());
+        assert_eq!(state.tasks.len(), 1);
+    }
+    assert_eq!(
+        fixture.0.execute_small(json!({"op":"task","id":1}))["result"]["recovery"],
+        "verified_deferred_set"
+    );
     assert!(!fs::read_to_string(&fixture.0.state_file)
         .unwrap()
-        .contains(VALUE));
+        .contains(RECOVERY_VALUE));
+    assert!(fixture.queue()["id"].is_number());
+}
+
+#[test]
+fn recovery_never_settles_an_unacknowledged_or_ambiguous_write() {
+    for (ack, inform_matches, original, read_value, attribute, expected) in [
+        (
+            false,
+            true,
+            RECOVERY_VALUE,
+            RECOVERY_VALUE,
+            "",
+            json!({"observed":"matching"}),
+        ),
+        (
+            true,
+            false,
+            RECOVERY_VALUE,
+            RECOVERY_VALUE,
+            "",
+            json!("uncorrelated"),
+        ),
+        (
+            true,
+            true,
+            RECOVERY_VALUE,
+            "old-value",
+            "",
+            json!({"observed":"different"}),
+        ),
+        (
+            true,
+            true,
+            RECOVERY_VALUE,
+            RECOVERY_VALUE,
+            " xsi:nil=\"true\"",
+            json!({"observed":"incomplete"}),
+        ),
+        (
+            true,
+            true,
+            "******",
+            "******",
+            "",
+            json!({"observed":"matching_unverifiable"}),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let key = send_set(&fixture, original, ack);
+        let (cookie, id) = recovery_probe(&fixture, if inform_matches { &key } else { "earlier" });
+        let readback = recovery_values(&id, &key, read_value, attribute);
+        assert!(fixture
+            .exchange_session(&readback, &cookie)
+            .0
+            .starts_with("HTTP/1.1 204"));
+        let status = fixture.0.execute_small(json!({"op":"devices"}));
+        assert_eq!(status["write_observations"]["1"]["evidence"], expected);
+        assert!(fixture.queue()["error"].is_string());
+        let state = fixture.0.state.lock().unwrap();
+        assert!(state.tasks[&1].unresolved_write());
+        assert_eq!(state.tasks.len(), 1);
+        assert!(!fs::read_to_string(&fixture.0.state_file)
+            .unwrap()
+            .contains(original));
+    }
 }
 
 #[test]

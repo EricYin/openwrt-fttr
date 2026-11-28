@@ -308,6 +308,8 @@ impl State {
                     instance: (method == "AddObject")
                         .then(|| message.data["instance_number"].as_str()?.parse().ok())
                         .flatten(),
+                    source_peer: None,
+                    optical_binding_mac: None,
                 });
             }
         }

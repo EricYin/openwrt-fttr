@@ -414,6 +414,21 @@ pub(crate) fn cwmp_epoch(device: &str) -> Option<u64> {
         .find(|g| &g.serial == serial && permitted(g))
         .map(|g| g.epoch)
 }
+
+/// An epoch is local to this process; the optical binding survives a restart.
+#[cfg(feature = "acs")]
+pub(crate) fn cwmp_recovery_identity(device: &str) -> Option<(u64, Option<String>)> {
+    let r = registry().lock().unwrap();
+    if !r.managed {
+        return Some((0, None));
+    }
+    let serial = r.bindings.get(device)?;
+    let grant = r
+        .grants
+        .values()
+        .find(|g| &g.serial == serial && permitted(g))?;
+    Some((grant.epoch, Some(serial.clone())))
+}
 pub(crate) fn serial_epoch(serial: &str) -> Option<u64> {
     registry()
         .lock()
