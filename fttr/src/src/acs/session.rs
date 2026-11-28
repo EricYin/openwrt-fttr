@@ -130,7 +130,7 @@ impl State {
 
     fn note_rpc_dispatch(&mut self, device: &str, session: &str, task: u64) {
         connection_request_proof::dispatched(self, device, session, task);
-        super::recovery::dispatched(self, task, session);
+        super::recovery::dispatched(self, device, task, session);
     }
 }
 
@@ -261,7 +261,7 @@ impl Session {
                 return Ok(Reply::empty(400).into());
             };
             let namespace = known.namespace.clone();
-            super::recovery::schedule(&mut state, device);
+            super::recovery::schedule(&mut state, device, self.cookie.as_deref());
             state.next(device, &namespace)?.map(|rpc| {
                 dispatch = Some(rpc.undo);
                 changed = true;
@@ -329,29 +329,37 @@ impl Session {
                 _ => {
                     let Some(device) = &self.device else { return Ok(Reply::empty(400).into()); };
                     let namespace = message.namespace.clone();
-                    if !super::recovery::consume(&mut state, device, self.cookie.as_deref(), &policy.endpoint_id, &message)? {
-                         let id = message.id.strip_prefix("fttr-").and_then(|id| id.parse::<u64>().ok());
-                         write_response = id.and_then(|id| {
-                            state.tasks.get(&id).filter(|task| task.device == *device && task.checkpoint_write())?;
-                            Some((id, state.intents.get(&id).cloned()))
-                         });
-                         state.response(device, message)?;
-                         followup = id.is_some_and(|id| {
-                             state.results.get(&id).is_some_and(|info| info.protected)
-                                 && state.tasks.get(&id).is_some_and(|task| {
+                     let recovery = super::recovery::consume(server, &mut state, device, self.cookie.as_deref(), &policy.endpoint_id, &message)?;
+                     if matches!(recovery, super::recovery::Consumed::CheckpointFailed) {
+                         state.close_cwmp_activity(device);
+                         return Ok(Reply::empty(503).into());
+                     }
+                     if matches!(recovery, super::recovery::Consumed::No) {
+                          let id = message.id.strip_prefix("fttr-").and_then(|id| id.parse::<u64>().ok());
+                          write_response = id.and_then(|id| {
+                             state.tasks.get(&id).filter(|task| task.device == *device && task.checkpoint_write())?;
+                             Some((id, state.intents.get(&id).cloned()))
+                          });
+                          state.response(device, message)?;
+                          if let Some((id, _)) = &write_response {
+                              super::recovery::bind_receipt(&mut state, *id, device, self.cookie.as_deref());
+                          }
+                          changed = true;
+                          followup = id.is_some_and(|id| {
+                              state.results.get(&id).is_some_and(|info| info.protected)
+                                  && state.tasks.get(&id).is_some_and(|task| {
                                      matches!(task.state, TaskState::Completed | TaskState::Fault)
                                  })
-                         });
-                    }
-                    if let Some(session) = &self.cookie {
-                        connection_request_proof::completed(&mut state, device, session);
-                    }
-                    changed = true;
-                    super::recovery::schedule(&mut state, device);
-                    match state.next(device, &namespace) {
-                        Ok(rpc) => rpc.map(|rpc| { dispatch = Some(rpc.undo); rpc.xml }),
-                        Err(error) => { dispatch_error = Some(error); None }
-                    }
+                          });
+                     }
+                     if let Some(session) = &self.cookie {
+                         connection_request_proof::completed(&mut state, device, session);
+                     }
+                     super::recovery::schedule(&mut state, device, self.cookie.as_deref());
+                     match state.next(device, &namespace) {
+                         Ok(rpc) => rpc.map(|rpc| { changed = true; dispatch = Some(rpc.undo); rpc.xml }),
+                         Err(error) => { dispatch_error = Some(error); None }
+                     }
                 }
             }
         };

@@ -225,7 +225,7 @@ impl Worker {
                                 && proof::target(device, config).is_ok()
                         })
                     {
-                        super::recovery::schedule(&mut state, id);
+                        super::recovery::schedule(&mut state, id, None);
                     }
                 }
                 let mut heads = BTreeMap::new();

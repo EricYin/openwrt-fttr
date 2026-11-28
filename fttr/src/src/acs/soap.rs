@@ -166,6 +166,7 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
     let mut body = false;
     let mut header = false;
     let mut id_seen = false;
+    let mut parameter_list_seen = false;
     let mut xml_version = XmlVersion::Implicit1_0;
     loop {
         let (namespace, event) = reader
@@ -243,11 +244,17 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
                         return Err(bad("invalid parameter row"));
                     }
                     if name != "SetParameterValuesFault"
-                        && stack.last().map(String::as_str) != Some("ParameterList")
+                        && (stack.len() != 4 || stack[3] != "ParameterList")
                     {
-                        return Err(bad("parameter row outside ParameterList"));
+                        return Err(bad("parameter row outside RPC ParameterList"));
                     }
                     row = Some(serde_json::Map::new());
+                }
+                if name == "ParameterList" && stack.get(1).is_some_and(|part| part == "Body") {
+                    if stack.len() != 3 || parameter_list_seen {
+                        return Err(bad("invalid RPC ParameterList"));
+                    }
+                    parameter_list_seen = true;
                 }
                 if matches!(
                     stack.last().map(String::as_str),
@@ -256,12 +263,20 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
                     return Err(bad("nested scalar field"));
                 }
                 if name == "Value" {
+                    let mut nil = false;
                     for attr in e.attributes() {
                         let attr = attr.map_err(|_| bad("invalid XML attribute"))?;
                         let (ns, local) = reader.resolver().resolve_attribute(attr.key);
-                        if local.as_ref() == "type"
-                            && matches!(ns, ResolveResult::Bound(n) if n.as_ref() == "http://www.w3.org/2001/XMLSchema-instance")
+                        if !matches!(ns, ResolveResult::Bound(n) if n.as_ref() == "http://www.w3.org/2001/XMLSchema-instance")
                         {
+                            continue;
+                        }
+                        if local.as_ref() == "nil" {
+                            let state = attr
+                                .normalized_value(xml_version)
+                                .map_err(|_| bad("invalid XML nil"))?;
+                            nil |= !matches!(state.as_ref(), "false" | "0");
+                        } else if local.as_ref() == "type" {
                             if let Some(row) = &mut row {
                                 let kind = attr
                                     .normalized_value(xml_version)
@@ -283,6 +298,13 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
                                     }
                                 }
                             }
+                        }
+                    }
+                    if nil {
+                        // Keep ordinary read results compatible, but nil is not
+                        // typed evidence of a successfully applied value.
+                        if let Some(row) = &mut row {
+                            row.remove("type");
                         }
                     }
                 }
@@ -362,6 +384,16 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
                         _ => None,
                     };
                     if let Some(key) = key {
+                        if !matches!(
+                            stack.last().map(String::as_str),
+                            Some(
+                                "ParameterValueStruct"
+                                    | "ParameterInfoStruct"
+                                    | "SetParameterValuesFault"
+                            )
+                        ) {
+                            return Err(bad("nested parameter field"));
+                        }
                         if row
                             .insert(key.into(), Value::String(std::mem::take(&mut text)))
                             .is_some()
@@ -400,7 +432,10 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
                                 .push(Value::String(std::mem::take(&mut text)));
                         }
                         "Status" | "InstanceNumber" | "FaultCode" | "FaultString" => {
-                            if stack.get(1).map(String::as_str) != Some("Body") {
+                            if stack.get(1).map(String::as_str) != Some("Body")
+                                || (matches!(name.as_str(), "Status" | "InstanceNumber")
+                                    && stack.len() != 3)
+                            {
                                 return Err(bad("response field outside SOAP Body"));
                             }
                             let key = match name.as_str() {

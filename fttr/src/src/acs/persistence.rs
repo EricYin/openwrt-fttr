@@ -106,7 +106,7 @@ impl State {
             task.state = TaskState::Unknown;
             task.release_request();
             task.result = Some(error_result(
-                "unresolved write before process restart; fresh observation does not settle it",
+                "unresolved write before process restart; awaiting correlated recovery evidence",
             ));
             state
                 .results

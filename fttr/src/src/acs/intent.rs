@@ -18,6 +18,11 @@ pub(super) struct Intent {
 #[serde(deny_unknown_fields)]
 pub(super) struct Deferred {
     pub(super) instance: Option<std::num::NonZeroU32>,
+    /// Present only for a Set receipt correlated to the original wire session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_peer: Option<std::net::IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) optical_binding_mac: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +75,12 @@ impl Intent {
             || !self.parameter_key.bytes().all(|b| b.is_ascii_hexdigit())
             || self.deferred.as_ref().is_some_and(|receipt| {
                 receipt.instance.is_some() != matches!(self.action, Action::Add { .. })
+                    || (receipt.source_peer.is_some() && !matches!(self.action, Action::Set { .. }))
+                    || receipt.optical_binding_mac.as_ref().is_some_and(|mac| {
+                        receipt.source_peer.is_none()
+                            || mac.len() != 64
+                            || !mac.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
             })
         {
             return false;
@@ -94,7 +105,7 @@ impl Intent {
         }
     }
 
-    /// Compare complete, typed, lexical evidence. Matching does not settle a write.
+    /// Compare complete, typed, lexical evidence without retaining observed values.
     pub(super) fn observe_set(
         &self,
         key_name: &str,
@@ -150,6 +161,7 @@ impl Intent {
             return Ok(Observation::Different);
         }
         let key = SecretMacKey::load().map_err(io::Error::other)?;
+        let mut readable = true;
         for (parameter, value) in parameters.iter().zip(observed) {
             let Some(value) = value else {
                 return Ok(Observation::Incomplete);
@@ -157,9 +169,35 @@ impl Intent {
             if key.sign(&parameter.name, value) != parameter.value_mac {
                 return Ok(Observation::Different);
             }
+            readable &= !concealed(&parameter.name, value);
         }
-        Ok(Observation::Matching)
+        Ok(if readable {
+            Observation::Matching
+        } else {
+            Observation::MatchingUnverifiable
+        })
     }
+}
+
+fn concealed(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "password",
+        "passphrase",
+        "presharedkey",
+        "wepkey",
+        "privatekey",
+        "secret",
+        "credential",
+        "psk",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+        || value.trim().chars().all(|c| matches!(c, '*' | '•' | '●'))
+        || matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "redacted" | "<redacted>" | "[redacted]"
+        )
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
@@ -168,6 +206,7 @@ pub(super) enum Observation {
     Incomplete,
     Different,
     Matching,
+    MatchingUnverifiable,
 }
 
 #[cfg(test)]
