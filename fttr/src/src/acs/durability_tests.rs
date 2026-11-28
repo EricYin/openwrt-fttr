@@ -28,6 +28,7 @@ impl Fixture {
             state.devices.insert(
                 DEVICE.into(),
                 Device {
+                    tree_revision: 0,
                     serial: "durability".into(),
                     oui: "ABCDEF".into(),
                     product_class: "test".into(),
@@ -341,24 +342,51 @@ fn matching_recovery_read_never_settles_or_retains_values() {
 fn deferred_add_instance_survives_process_restart_as_unresolved() {
     let fixture = Fixture::new();
     let object = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+    let busy = || {
+        fixture.0.execute_command(
+            crate::cwmp::transport::Command::Busy {
+                device: DEVICE.into(),
+            },
+            true,
+        )
+    };
+    assert_eq!(busy()["tree_revision"], 0);
+    assert_eq!(fixture.0.execute_small(json!({"op":"queue","device":DEVICE,"method":"GetParameterNames","args":{"path":object,"next_level":false}}))["id"], 1);
+    assert_eq!(
+        soap::parse(&fixture.exchange("").1).unwrap().method,
+        "GetParameterNames"
+    );
+    let names = soap::envelope(
+        NS,
+        "fttr-1",
+        "<cwmp:GetParameterNamesResponse><ParameterList/></cwmp:GetParameterNamesResponse>",
+    );
+    assert!(fixture.exchange(&names).0.starts_with("HTTP/1.1 204"));
+    assert_eq!(
+        fixture.0.state.lock().unwrap().results[&1].tree_revision,
+        Some(0)
+    );
     assert_eq!(
         fixture.0.execute_small(
             json!({"op":"queue","device":DEVICE,"method":"AddObject","args":{"object":object}})
         )["id"],
-        1
+        2
     );
     assert_eq!(
         soap::parse(&fixture.exchange("").1).unwrap().method,
         "AddObject"
     );
-    let response = soap::envelope(NS, "fttr-1", "<cwmp:AddObjectResponse><InstanceNumber>17</InstanceNumber><Status>1</Status></cwmp:AddObjectResponse>");
+    let response = soap::envelope(NS, "fttr-2", "<cwmp:AddObjectResponse><InstanceNumber>17</InstanceNumber><Status>1</Status></cwmp:AddObjectResponse>");
     assert!(fixture.exchange(&response).0.starts_with("HTTP/1.1 204"));
+    assert!(busy()["tree_revision"].is_null());
     let state = fixture.0.state.lock().unwrap();
+    assert_eq!(state.devices[DEVICE].tree_revision, 1);
+    assert_eq!(state.results[&1].tree_revision, Some(0));
     let bytes = serde_json::to_vec(&super::persistence::restart_state(&state)).unwrap();
     let restored = State::restore_checkpoint(&bytes).unwrap();
-    assert_eq!(restored.tasks[&1].state, TaskState::Unknown);
+    assert_eq!(restored.tasks[&2].state, TaskState::Unknown);
     assert_eq!(
-        restored.intents[&1]
+        restored.intents[&2]
             .deferred
             .as_ref()
             .unwrap()

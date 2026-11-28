@@ -3,6 +3,22 @@ use super::{error_result, now, protect_management, soap, transaction, State, Tas
 use std::io;
 
 impl State {
+    pub(super) fn tree_revision(&self, device: &str) -> Option<u64> {
+        let known = self.devices.get(device)?;
+        // A deferred or unknown write can still change the tree after a read.
+        (!self
+            .tasks
+            .values()
+            .any(|task| task.device == device && task.unresolved_write()))
+        .then_some(known.tree_revision)
+    }
+
+    pub(super) fn invalidate_tree(&mut self, device: &str) {
+        if let Some(known) = self.devices.get_mut(device) {
+            known.tree_revision += 1;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn forget_tasks(&mut self, device: &str) {
         self.tasks.retain(|_, task| task.device != device);
@@ -191,6 +207,11 @@ impl State {
         if let Some(intent) = intent {
             self.intents.insert(id, intent);
         }
+        if write {
+            // Invalidate on admission even if the response is lost. A failed
+            // pre-wire checkpoint can conservatively discard reuse as well.
+            self.invalidate_tree(device);
+        }
         Ok(Some(transaction::PreparedRpc { xml, undo }))
     }
 
@@ -298,6 +319,10 @@ impl State {
         if method == "GetParameterValues" && completed {
             let evidence = super::readback::service_evidence(&message.data);
             self.results.entry(id).or_default().management_services = evidence;
+        }
+        if method == "GetParameterNames" && completed {
+            let revision = self.tree_revision(device);
+            self.results.entry(id).or_default().tree_revision = revision;
         }
         let value = message.data;
         let bytes = value.bytes();

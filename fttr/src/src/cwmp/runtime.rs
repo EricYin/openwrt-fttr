@@ -13,6 +13,13 @@ const DISCOVERY_ROOTS: [&str; 3] = [
     "InternetGatewayDevice.WANDevice.",
     "InternetGatewayDevice.LANDevice.",
 ];
+const MAX_NAMES_AGE: u64 = 30;
+
+#[derive(Clone, Copy)]
+struct NameEvidence {
+    revision: u64,
+    completed_at: u64,
+}
 
 #[derive(Clone)]
 pub struct Discovery {
@@ -21,6 +28,7 @@ pub struct Discovery {
     task: Option<u64>,
     names: BTreeMap<String, bool>,
     names_scope: usize,
+    name_evidence: [Option<NameEvidence>; DISCOVERY_ROOTS.len()],
     values: BTreeMap<String, (ScalarType, String)>,
     pending: VecDeque<Vec<String>>,
     awaited: Vec<String>,
@@ -47,6 +55,7 @@ impl Discovery {
             task: None,
             names: BTreeMap::new(),
             names_scope: 0,
+            name_evidence: [None; DISCOVERY_ROOTS.len()],
             values: BTreeMap::new(),
             pending: VecDeque::new(),
             awaited: Vec::new(),
@@ -62,6 +71,29 @@ impl Discovery {
     }
     pub fn ready(&self) -> bool {
         self.stage == "resolved"
+    }
+    /// Use only positive evidence for the exact required leaves. Even a
+    /// successful recursive reply cannot prove absence on every CPE.
+    pub(crate) fn covers_writable<'a>(
+        &self,
+        revision: u64,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let now = discovery_now();
+        self.ready()
+            && names.into_iter().all(|name| {
+                !name.ends_with('.')
+                    && self.names.get(name) == Some(&true)
+                    && DISCOVERY_ROOTS.iter().enumerate().any(|(index, root)| {
+                        name.starts_with(root)
+                            && self.name_evidence[index].is_some_and(|e| {
+                                e.revision == revision
+                                    && now
+                                        .checked_sub(e.completed_at)
+                                        .is_some_and(|age| age <= MAX_NAMES_AGE)
+                            })
+                    })
+            })
     }
     pub fn blocked(&self) -> bool {
         self.stage == "blocked"
@@ -190,6 +222,7 @@ impl Discovery {
         self.stage = "blocked";
         self.selected = None;
         self.task = None;
+        self.name_evidence = [None; DISCOVERY_ROOTS.len()];
         self.reason = reason.into();
     }
     pub fn view(&self) -> Value {
@@ -212,6 +245,7 @@ impl Discovery {
         self.task = None;
         self.names.clear();
         self.names_scope = 0;
+        self.name_evidence = [None; DISCOVERY_ROOTS.len()];
         self.values.clear();
         self.pending.clear();
         self.awaited.clear();
@@ -282,6 +316,7 @@ impl Discovery {
                 self.invalidate("incomplete value response");
                 return;
             }
+            let mut reusable = true;
             for row in rows {
                 let Some(name) = row["name"].as_str() else {
                     self.invalidate("invalid parameter name");
@@ -292,15 +327,23 @@ impl Discovery {
                         self.invalidate("parameter name outside requested discovery scope");
                         return;
                     }
-                    let writable = matches!(row["writable"].as_str(), Some("1" | "true"))
-                        || row["writable"] == true;
-                    if self
-                        .names
-                        .insert(name.into(), writable)
-                        .is_some_and(|old| old != writable)
-                    {
-                        self.invalidate("conflicting writable evidence");
-                        return;
+                    let writable = match row["writable"].as_str() {
+                        Some("1" | "true") => true,
+                        Some("0" | "false") => false,
+                        _ => match row["writable"].as_bool() {
+                            Some(value) => value,
+                            None => {
+                                reusable = false;
+                                false
+                            }
+                        },
+                    };
+                    if let Some(old) = self.names.insert(name.into(), writable) {
+                        if old != writable {
+                            self.invalidate("conflicting writable evidence");
+                            return;
+                        }
+                        reusable = false;
                     }
                 } else {
                     if !self.awaited.iter().any(|n| n == name) {
@@ -339,6 +382,15 @@ impl Discovery {
                 }
             }
             if self.stage == "names" {
+                if reusable {
+                    self.name_evidence[self.names_scope] = result["tree_revision"]
+                        .as_u64()
+                        .zip(result["completed_at"].as_u64())
+                        .map(|(revision, completed_at)| NameEvidence {
+                            revision,
+                            completed_at,
+                        });
+                }
                 if self.names_scope + 1 < DISCOVERY_ROOTS.len() {
                     self.names_scope += 1;
                     self.stage = "pending";
@@ -580,8 +632,10 @@ fn discovery_now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    pub(crate) const SSID: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID";
+    const TREE_REVISION: u64 = 7;
     #[test]
     fn ingress_backpressure_does_not_consume_discovery_retry_budget() {
         let mut probe = Discovery::new("auto");
@@ -654,7 +708,7 @@ mod tests {
         }
         super::super::cache::invalidate_record("HWTC00000014");
     }
-    fn identity(n: u32) -> Identity {
+    pub(crate) fn identity(n: u32) -> Identity {
         Identity {
             optical_vendor: "HWTC".into(),
             optical_serial: format!("HWTC{n:08X}"),
@@ -664,7 +718,7 @@ mod tests {
             hardware_version: String::new(),
         }
     }
-    fn run(discovery: &mut Discovery, identity: Identity, bad_type: bool) -> Vec<Value> {
+    pub(crate) fn run(discovery: &mut Discovery, identity: Identity, bad_type: bool) -> Vec<Value> {
         let root = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.";
         let fields = [
             (
@@ -683,6 +737,7 @@ mod tests {
         let names: Vec<_> = fields
             .iter()
             .map(|(name, _, _)| json!({"name":name,"writable":"1"}))
+            .chain([json!({"name":SSID,"writable":"true"})])
             .collect();
         let values: Vec<_>=fields.iter().enumerate().map(|(i,(name,kind,value))|json!({"name":name,"type":if bad_type && i==1 {""} else {kind},"value":value})).collect();
         let mut replies = VecDeque::new();
@@ -692,7 +747,7 @@ mod tests {
                 .iter()
                 .filter(|row| row["name"].as_str().unwrap().starts_with(root))
                 .collect();
-            replies.push_back(json!({"state":"completed","result":{"parameters":scoped}}));
+            replies.push_back(json!({"state":"completed","tree_revision":TREE_REVISION,"completed_at":discovery_now(),"result":{"parameters":scoped}}));
         }
         replies.push_back(json!({"id":4}));
         replies.push_back(json!({"state":"completed","result":{"parameters":values}}));
@@ -728,12 +783,22 @@ mod tests {
         run(&mut second, identity.clone(), false);
         assert!(second.ready());
         assert!(second.cache_hit);
+        assert!(second.covers_writable(TREE_REVISION, [SSID]));
+        assert!(!second.covers_writable(TREE_REVISION + 1, [SSID]));
+        assert!(!second.covers_writable(
+            TREE_REVISION,
+            [SSID, "InternetGatewayDevice.LANDevice.1.Missing"]
+        ));
+        let mut expired = second.clone();
+        expired.name_evidence[2].as_mut().unwrap().completed_at -= MAX_NAMES_AGE + 1;
+        assert!(!expired.covers_writable(TREE_REVISION, [SSID]));
         second.tick("test-child", identity, 8, true, |_| {
             panic!(
                 "epoch invalidation must not queue writes or replay discovery during an operation"
             )
         });
         assert!(second.blocked());
+        assert!(!second.covers_writable(TREE_REVISION, [SSID]));
         assert!(super::super::cache::load_record("HWTC00000001").is_none());
     }
     #[test]
