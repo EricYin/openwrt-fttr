@@ -2,10 +2,137 @@
 use super::{
     connection_request_proof, error_result,
     http::{Reply, Request},
-    now, soap, token, Device, Server, TaskState,
+    now, soap, token, Device, Server, State, TaskState,
 };
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Arc};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const FOLLOWUP_WINDOW: Duration = Duration::from_millis(600);
+const MAX_FOLLOWUPS: usize = 8;
+
+pub(super) enum Action {
+    Reply(Reply),
+    Followup(Followup),
+}
+
+impl From<Reply> for Action {
+    fn from(reply: Reply) -> Self {
+        Self::Reply(reply)
+    }
+}
+
+pub(super) struct Followup {
+    device: String,
+    cookie: String,
+    endpoint: String,
+    legacy: Option<Arc<Server>>,
+    close: bool,
+    ready: Arc<Notify>,
+    deadline: tokio::time::Instant,
+}
+
+impl Followup {
+    pub(super) async fn wait(&self) {
+        tokio::select! {
+            _ = self.ready.notified() => (),
+            _ = tokio::time::sleep_until(self.deadline) => (),
+            _ = crate::runtime::cancelled() => (),
+        }
+    }
+
+    pub(super) fn resume(self, server: &Server) -> Reply {
+        let mut state = server.state.lock().unwrap();
+        // A new Inform, endpoint change, or reset must not let an old HTTP
+        // request dispatch into (or end) the replacement session.
+        if !state
+            .followups
+            .get(&self.device)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.ready))
+        {
+            return Reply::empty(204);
+        }
+        state.followups.remove(&self.device);
+        let stopping = server.stopping.load(Ordering::Acquire)
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|s| s.stopping.load(Ordering::Acquire))
+            || crate::runtime::is_stopping();
+        let Some(known) = state
+            .devices
+            .get(&self.device)
+            .filter(|d| d.endpoint_id == self.endpoint)
+        else {
+            return Reply::empty(204);
+        };
+        if !state
+            .sessions
+            .get(&self.cookie)
+            .is_some_and(|(device, _, _)| *device == self.device)
+        {
+            return Reply::empty(204);
+        }
+        let namespace = known.namespace.clone();
+        // On timeout, give a concurrently enqueued head one final chance.
+        // There is no second wait, even if capacity is currently unavailable.
+        let response = if stopping
+            || !state
+                .tasks
+                .values()
+                .any(|task| task.device == self.device && task.state == TaskState::Queued)
+        {
+            Ok(None)
+        } else {
+            state.next(&self.device, &namespace)
+        };
+        match response {
+            Ok(Some(rpc)) => {
+                if server.save(&state).is_err() {
+                    rpc.undo.restore(&mut state);
+                    state.close_cwmp_activity(&self.device);
+                    return Reply::empty(503);
+                }
+                state.note_rpc_dispatch(&self.device, &self.cookie, rpc.undo.id);
+                state.note_cwmp_activity(&self.device, false);
+                Reply {
+                    code: 200,
+                    body: rpc.xml,
+                    cookie: None,
+                    close: self.close,
+                }
+            }
+            result => {
+                state.close_cwmp_activity(&self.device);
+                Reply::empty(if result.is_ok() { 204 } else { 400 })
+            }
+        }
+    }
+}
+
+impl State {
+    pub(super) fn notify_followup(&self, device: &str) {
+        if let Some(ready) = self
+            .followups
+            .get(device)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            ready.notify_one();
+        }
+    }
+
+    pub(super) fn cancel_followup(&mut self, device: &str) {
+        self.notify_followup(device);
+        self.followups.remove(device);
+    }
+
+    fn note_rpc_dispatch(&mut self, device: &str, session: &str, task: u64) {
+        connection_request_proof::dispatched(self, device, session, task);
+        super::recovery::dispatched(self, task, session);
+    }
+}
 
 pub(super) struct Session {
     peer: String,
@@ -24,17 +151,17 @@ impl Session {
         }
     }
 
-    pub(super) fn handle(&mut self, server: &Server, req: Request) -> Reply {
+    pub(super) fn handle(&mut self, server: &Server, req: Request) -> Action {
         match self.process(server, req) {
             Ok(reply) => reply,
             Err(error) => {
                 eprintln!("[ACS] peer={} CWMP request rejected: {error}", self.peer);
-                Reply::empty(400)
+                Reply::empty(400).into()
             }
         }
     }
 
-    fn process(&mut self, server: &Server, req: Request) -> io::Result<Reply> {
+    fn process(&mut self, server: &Server, req: Request) -> io::Result<Action> {
         self.requests += 1;
         server.requests.fetch_add(1, Ordering::Relaxed);
         let matches = |s: &Server| {
@@ -56,10 +183,10 @@ impl Session {
         };
         let policy = legacy.as_deref().unwrap_or(server);
         if !super::path_allowed(policy, &req.path) {
-            return Ok(Reply::empty(404));
+            return Ok(Reply::empty(404).into());
         }
         if !matches(policy) {
-            return Ok(Reply::empty(401));
+            return Ok(Reply::empty(401).into());
         }
         let mut state = server.state.lock().unwrap();
         state.expire();
@@ -100,19 +227,38 @@ impl Session {
                     .is_none_or(|device| device.endpoint_id != policy.endpoint_id)
             })
         {
-            return Ok(Reply::empty(400));
+            return Ok(Reply::empty(400).into());
+        }
+        if req.message.as_ref().is_none_or(|m| m.method != "Inform") {
+            if self.device.as_ref().is_some_and(|device| {
+                state
+                    .followups
+                    .get(device)
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some()
+            }) {
+                return Ok(Reply::empty(409).into());
+            }
+            if let Some((_, _, at)) = self
+                .cookie
+                .as_ref()
+                .and_then(|key| state.sessions.get_mut(key))
+            {
+                *at = now();
+            }
         }
         let mut cookie = None;
         let mut dispatch = None;
         let mut write_response = None;
         let mut dispatch_error = None;
+        let mut followup = false;
         let mut changed = false;
         let response = if req.message.is_none() {
             let Some(device) = &self.device else {
-                return Ok(Reply::empty(400));
+                return Ok(Reply::empty(400).into());
             };
             let Some(known) = state.devices.get(device) else {
-                return Ok(Reply::empty(400));
+                return Ok(Reply::empty(400).into());
             };
             let namespace = known.namespace.clone();
             super::recovery::schedule(&mut state, device);
@@ -128,12 +274,12 @@ impl Session {
                     if message.serial.is_empty() || message.serial.len() > 128
                         || message.oui.len() != 6 || !message.oui.bytes().all(|b| b.is_ascii_hexdigit())
                         || message.product.len() > 128
-                    { return Ok(Reply::empty(400)); }
+                    { return Ok(Reply::empty(400).into()); }
                     let device = format!("{}:{}:{}", message.oui.to_ascii_uppercase(), message.product, message.serial);
                     if state.devices.len() >= 64 && !state.devices.contains_key(&device) {
-                        return Ok(Reply::empty(503));
+                        return Ok(Reply::empty(503).into());
                     }
-                    if server.stopping.load(Ordering::Acquire) { return Ok(Reply::empty(503)); }
+                    if server.stopping.load(Ordering::Acquire) { return Ok(Reply::empty(503).into()); }
                     let key = token()?;
                     for task in state.tasks.values_mut().filter(|t| t.device == device && t.state == TaskState::Sent) {
                         task.state = TaskState::Unknown;
@@ -142,6 +288,7 @@ impl Session {
                     }
                     state.sessions.retain(|_, (id, _, _)| *id != device);
                     state.sessions.insert(key.clone(), (device.clone(), self.peer.clone(), now()));
+                    state.cancel_followup(&device);
                     state.note_cwmp_activity(&device, true);
                     state.release_terminal_dispatches();
                     super::recovery::prune(&mut state);
@@ -152,7 +299,9 @@ impl Session {
                         endpoint_id: policy.endpoint_id.clone(), inform: serde_json::to_value(message.data).map_err(io::Error::other)?,
                     });
                     if let Some(mut proof) = state.connection_request_proofs.remove(&device) {
-                        proof.inform(&state.devices[&device], &key);
+                        if let Some(attempt) = proof.inform(&state.devices[&device], &key) {
+                            state.note_connection_request_event(&device, attempt);
+                        }
                         if proof.current(&state.devices[&device], &proof.config()) {
                             state.connection_request_proofs.insert(device.clone(), proof);
                         }
@@ -170,14 +319,21 @@ impl Session {
                 "TransferComplete" if self.device.is_some() => Some(soap::envelope(
                     &message.namespace, &message.id, "<cwmp:TransferCompleteResponse/>")),
                 _ => {
-                    let Some(device) = &self.device else { return Ok(Reply::empty(400)); };
+                    let Some(device) = &self.device else { return Ok(Reply::empty(400).into()); };
                     let namespace = message.namespace.clone();
                     if !super::recovery::consume(&mut state, device, self.cookie.as_deref(), &policy.endpoint_id, &message)? {
-                        write_response = message.id.strip_prefix("fttr-").and_then(|id| id.parse::<u64>().ok()).and_then(|id| {
+                         let id = message.id.strip_prefix("fttr-").and_then(|id| id.parse::<u64>().ok());
+                         write_response = id.and_then(|id| {
                             state.tasks.get(&id).filter(|task| task.device == *device && task.checkpoint_write())?;
                             Some((id, state.intents.get(&id).cloned()))
-                        });
-                        state.response(device, message)?;
+                         });
+                         state.response(device, message)?;
+                         followup = id.is_some_and(|id| {
+                             state.results.get(&id).is_some_and(|info| info.protected)
+                                 && state.tasks.get(&id).is_some_and(|task| {
+                                     matches!(task.state, TaskState::Completed | TaskState::Fault)
+                                 })
+                         });
                     }
                     if let Some(session) = &self.cookie {
                         connection_request_proof::completed(&mut state, device, session);
@@ -212,14 +368,43 @@ impl Session {
                     .insert(id, super::retention::ResultInfo::protected());
                 super::connection_request::wake();
             }
-            return Ok(Reply::empty(503));
+            return Ok(Reply::empty(503).into());
         }
         if let Some(error) = dispatch_error {
             return Err(error);
         }
         if let (Some(device), Some(session), Some(undo)) = (&self.device, &self.cookie, &dispatch) {
-            connection_request_proof::dispatched(&mut state, device, session, undo.id);
-            super::recovery::dispatched(&mut state, undo.id, session);
+            state.note_rpc_dispatch(device, session, undo.id);
+        }
+        let close_socket = self.requests >= 64
+            || req
+                .headers
+                .get("connection")
+                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        if response.is_none()
+            && followup
+            && !server.stopping.load(Ordering::Acquire)
+            && !policy.stopping.load(Ordering::Acquire)
+        {
+            state.followups.retain(|_, ready| ready.strong_count() != 0);
+            if let (Some(device), Some(session)) = (&self.device, &self.cookie) {
+                if state.followups.len() < MAX_FOLLOWUPS {
+                    let ready = Arc::new(Notify::new());
+                    state
+                        .followups
+                        .insert(device.clone(), Arc::downgrade(&ready));
+                    state.note_cwmp_activity(device, false);
+                    return Ok(Action::Followup(Followup {
+                        device: device.clone(),
+                        cookie: session.clone(),
+                        endpoint: policy.endpoint_id.clone(),
+                        legacy,
+                        close: close_socket,
+                        ready,
+                        deadline: tokio::time::Instant::now() + FOLLOWUP_WINDOW,
+                    }));
+                }
+            }
         }
         if let Some(device) = &self.device {
             if response.is_none() {
@@ -228,17 +413,13 @@ impl Session {
                 state.note_cwmp_activity(device, false);
             }
         }
-        let close = response.is_none()
-            || self.requests >= 64
-            || req
-                .headers
-                .get("connection")
-                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        let close = response.is_none() || close_socket;
         Ok(Reply {
             code: if response.is_some() { 200 } else { 204 },
             body: response.unwrap_or_default(),
             cookie,
             close,
-        })
+        }
+        .into())
     }
 }

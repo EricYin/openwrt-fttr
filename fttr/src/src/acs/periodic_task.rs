@@ -47,6 +47,7 @@ impl Authorization {
             object.remove("_omci_auth_epoch");
         }
         self.config.enabled
+            && self.config.manage_periodic_inform
             && self.config.credentials_available()
             && self
                 .config

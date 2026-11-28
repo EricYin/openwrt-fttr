@@ -1,9 +1,10 @@
 use super::connection_request_http::{self, Outcome};
 use super::{connection_request_proof as proof, endpoint, init, now, Server, State, TaskState};
 use crate::provisioning::model::ConnectionRequest;
+use fttr_api::{AcsWakeState, AcsWakeStatus};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Once};
+use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc, Once};
 use std::time::{Duration, Instant};
 
 const INFORM_WAIT: Duration = Duration::from_secs(10);
@@ -24,6 +25,7 @@ pub(super) struct Status {
     attempted_at: u64,
     finished_at: Option<u64>,
     inform_at: Option<u64>,
+    event6_observed: bool,
     task_id: u64,
     #[serde(flatten)]
     outcome: Outcome,
@@ -33,24 +35,42 @@ pub(super) struct Status {
     retry_at: Instant,
     #[serde(skip)]
     misses: u32,
+    #[serde(skip)]
+    callback_deadline: Option<Instant>,
+    #[serde(skip)]
+    authorization: Arc<AtomicBool>,
+    #[serde(skip)]
+    endpoint_id: String,
 }
 
 impl Status {
-    fn new(at: Instant, task_id: u64, misses: u32) -> Self {
+    fn new(
+        at: Instant,
+        task_id: u64,
+        misses: u32,
+        config: &ConnectionRequest,
+        endpoint_id: &str,
+    ) -> Self {
         Self {
             attempted_at: now(),
             finished_at: None,
             inform_at: None,
+            event6_observed: false,
             task_id,
             outcome: Outcome::Requesting,
             started: at,
             retry_at: at,
             misses,
+            callback_deadline: None,
+            authorization: config.authorization.clone(),
+            endpoint_id: endpoint_id.into(),
         }
     }
 
     fn finish(&mut self, outcome: Outcome, at: Instant) {
         self.finished_at = Some(now());
+        self.callback_deadline =
+            matches!(outcome, Outcome::Accepted { .. }).then_some(at + INFORM_WAIT);
         self.outcome = outcome;
         if self.inform_at.is_some() {
             self.retry_at = self.started + MIN_SPACING;
@@ -62,6 +82,41 @@ impl Status {
             };
             self.retry_at = at + (base * (1 << self.misses.min(5))).min(MAX_BACKOFF);
         }
+    }
+
+    pub(super) fn view(&self, endpoint_id: &str, at: Instant) -> Option<AcsWakeStatus> {
+        if self.endpoint_id != endpoint_id || !self.authorization.load(Ordering::Acquire) {
+            return None;
+        }
+        use AcsWakeState as Phase;
+        let (state, http_status) = match self.outcome {
+            Outcome::Accepted { http_status } => (
+                if self.event6_observed {
+                    Phase::CallbackObserved
+                } else if self.callback_deadline.is_some_and(|deadline| at < deadline) {
+                    Phase::WaitingCallback
+                } else {
+                    Phase::CallbackNotObserved
+                },
+                Some(http_status),
+            ),
+            Outcome::AuthenticationRejected { http_status } => {
+                (Phase::AuthenticationRejected, Some(http_status))
+            }
+            Outcome::DigestChallengeUnavailable { http_status } => {
+                (Phase::DigestChallengeUnavailable, Some(http_status))
+            }
+            Outcome::Rejected { http_status } => (Phase::HttpRejected, Some(http_status)),
+            Outcome::InvalidUrl => (Phase::InvalidUrl, None),
+            Outcome::TransportError => (Phase::TransportError, None),
+            Outcome::ResponseTooLarge => (Phase::ResponseTooLarge, None),
+            Outcome::Requesting => (Phase::Requesting, None),
+            Outcome::Unauthenticated => (Phase::Unauthenticated, None),
+            Outcome::MissingCredentials
+            | Outcome::DefaultCredentialsUnavailable
+            | Outcome::Superseded => return None,
+        };
+        Some(AcsWakeStatus { state, http_status })
     }
 }
 
@@ -88,8 +143,19 @@ impl State {
     }
 
     pub(super) fn close_cwmp_activity(&mut self, device: &str) {
+        self.cancel_followup(device);
         self.live_sessions.remove(device);
         wake();
+    }
+
+    pub(super) fn note_connection_request_event(&mut self, device: &str, attempt: Instant) {
+        if let Some(status) = self
+            .connection_requests
+            .get_mut(device)
+            .filter(|status| status.started == attempt)
+        {
+            status.event6_observed = true;
+        }
     }
 }
 
@@ -224,7 +290,7 @@ impl Worker {
                     } else {
                         proof::target(&state.devices[&id], config)
                     };
-                    let mut status = Status::new(at, queued, misses);
+                    let mut status = Status::new(at, queued, misses, config, &source.endpoint_id);
                     let target = match target {
                         Ok(target) => target,
                         Err(outcome) => {

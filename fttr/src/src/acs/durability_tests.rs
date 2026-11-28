@@ -368,3 +368,71 @@ fn deferred_add_instance_survives_process_restart_as_unresolved() {
         17
     );
 }
+
+fn open_followup(fixture: &Fixture) -> String {
+    use crate::cwmp::transport::Command;
+    assert_eq!(
+        fixture.0.execute_command(
+            Command::queue(
+                DEVICE,
+                "GetParameterValues",
+                json!({"names":["InternetGatewayDevice.DeviceInfo.ModelName"]})
+            ),
+            true
+        )["id"],
+        1
+    );
+    let request = soap::parse(&fixture.exchange("").1).unwrap();
+    assert_eq!(request.id, "fttr-1");
+    soap::envelope(NS, &request.id, "<cwmp:GetParameterValuesResponse><ParameterList><ParameterValueStruct><Name>InternetGatewayDevice.DeviceInfo.ModelName</Name><Value xsi:type=\"xsd:string\">test</Value></ParameterValueStruct></ParameterList></cwmp:GetParameterValuesResponse>")
+}
+
+#[test]
+fn provisioning_can_enqueue_a_committed_followup_on_the_same_cwmp_session() {
+    let fixture = Fixture::new();
+    let response = open_followup(&fixture);
+    std::thread::scope(|scope| {
+        let exchange = scope.spawn(|| fixture.exchange(&response));
+        let (headers, body) = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut state = fixture.0.state.lock().unwrap();
+                if state.followups.contains_key(DEVICE) && state.dispatch.parsing.is_empty() {
+                    assert!(state.ack_result(1));
+                    assert_eq!(
+                        fixture.0.enqueue_owned(&mut state, record(2), true)["id"],
+                        2
+                    );
+                    break;
+                }
+                drop(state);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            exchange.join().unwrap()
+        };
+
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let next = soap::parse(&body).unwrap();
+        assert_eq!(next.method, "SetParameterValues");
+        assert_eq!(next.id, "fttr-2");
+        let saved = State::load(&fixture.0.state_file).unwrap();
+        assert_eq!(saved.tasks[&1].state, TaskState::Completed);
+        assert_eq!(saved.tasks[&2].state, TaskState::Unknown);
+        assert!(body.contains(&saved.intents[&2].parameter_key));
+    });
+}
+
+#[test]
+fn idle_followup_ends_session_without_leasing_rpc_capacity() {
+    let fixture = Fixture::new();
+    let response = open_followup(&fixture);
+    let (headers, body) = fixture.exchange(&response);
+    assert!(headers.starts_with("HTTP/1.1 204"));
+    assert!(body.is_empty());
+    let state = fixture.0.state.lock().unwrap();
+    assert!(state.followups.is_empty());
+    assert!(!state.live_sessions.contains_key(DEVICE));
+    assert_eq!(state.resources_view()["dispatch_bytes"], 0);
+    assert_eq!(state.tasks[&1].state, TaskState::Completed);
+}

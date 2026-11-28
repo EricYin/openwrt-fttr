@@ -97,7 +97,7 @@ impl Proof {
         self.sent_credentials = true;
     }
 
-    pub(super) fn inform(&mut self, device: &Device, session: &str) {
+    pub(super) fn inform(&mut self, device: &Device, session: &str) -> Option<Instant> {
         if self.sent_credentials
             && !self.completed
             && self.started.elapsed() <= Duration::from_secs(30)
@@ -108,6 +108,9 @@ impl Proof {
         {
             self.session = Some(session.into());
             self.dispatched = None;
+            Some(self.started)
+        } else {
+            None
         }
     }
 }

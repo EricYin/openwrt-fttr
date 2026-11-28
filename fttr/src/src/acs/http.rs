@@ -1,5 +1,9 @@
 //! HTTP framing belongs to Hyper. This module only enforces application limits.
-use super::{actor, session::Session, Server};
+use super::{
+    actor,
+    session::{Action, Session},
+    Server,
+};
 use base64::Engine;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -224,9 +228,23 @@ pub(super) async fn serve(server: Arc<Server>, stream: TcpStream) -> io::Result<
         let session = session.clone();
         async move {
             let reply = match request(req, &server).await {
-                Ok(req) => actor::response(move || session.lock().unwrap().handle(&server, req))
-                    .await
-                    .unwrap_or_else(|_| Reply::empty(503)),
+                Ok(req) => {
+                    let listener = server.clone();
+                    match actor::response(move || session.lock().unwrap().handle(&listener, req))
+                        .await
+                    {
+                        Ok(Action::Reply(reply)) => reply,
+                        Ok(Action::Followup(followup)) => {
+                            // The request/parser permits and actor are free while
+                            // provisioning consumes the result and queues its next step.
+                            followup.wait().await;
+                            actor::response(move || followup.resume(&server))
+                                .await
+                                .unwrap_or_else(|_| Reply::empty(503))
+                        }
+                        Err(()) => Reply::empty(503),
+                    }
+                }
                 Err(reply) => reply,
             };
             Ok::<_, Infallible>(reply.into_http())

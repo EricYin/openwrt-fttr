@@ -167,6 +167,7 @@ pub struct Device {
 #[derive(Clone)]
 pub struct ConnectionRequest {
     pub enabled: bool,
+    pub manage_periodic_inform: bool,
     pub defaults: bool,
     pub username: String,
     pub password: String,
@@ -178,6 +179,7 @@ impl Default for ConnectionRequest {
     fn default() -> Self {
         Self {
             enabled: true,
+            manage_periodic_inform: true,
             defaults: true,
             username: String::new(),
             password: String::new(),
@@ -204,7 +206,7 @@ impl ConnectionRequest {
     }
 
     pub fn effective_freshness(&self, configured: u64) -> u64 {
-        if self.enabled {
+        if self.enabled && self.manage_periodic_inform {
             configured.max(2 * 43200)
         } else {
             configured
@@ -214,6 +216,7 @@ impl ConnectionRequest {
     #[cfg(feature = "acs")]
     pub(crate) fn same_policy(&self, other: &Self) -> bool {
         self.enabled == other.enabled
+            && self.manage_periodic_inform == other.manage_periodic_inform
             && self.defaults == other.defaults
             && self.username == other.username
             && self.password == other.password

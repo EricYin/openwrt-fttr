@@ -13,6 +13,8 @@ use std::time::Duration;
 pub(super) enum Outcome {
     Accepted { http_status: u16 },
     Rejected { http_status: u16 },
+    AuthenticationRejected { http_status: u16 },
+    DigestChallengeUnavailable { http_status: u16 },
     InvalidUrl,
     MissingCredentials,
     DefaultCredentialsUnavailable,
@@ -201,12 +203,12 @@ async fn exchange(
         .filter_map(|v| v.to_str().ok())
         .find_map(|v| digest_auth::parse(v).ok());
     let Some(mut prompt) = prompt else {
-        return Outcome::Rejected { http_status: 401 };
+        return Outcome::DigestChallengeUnavailable { http_status: 401 };
     };
     let context = digest_auth::AuthContext::new(&credentials.username, &credentials.password, path);
     let authorization = match prompt.respond(&context) {
         Ok(answer) => answer.to_string(),
-        Err(_) => return Outcome::TransportError,
+        Err(_) => return Outcome::DigestChallengeUnavailable { http_status: 401 },
     };
     if !credentials
         .authorization
@@ -221,6 +223,7 @@ async fn exchange(
         Ok((status, _)) if matches!(status.as_u16(), 200 | 204) => Outcome::Accepted {
             http_status: status.as_u16(),
         },
+        Ok((StatusCode::UNAUTHORIZED, _)) => Outcome::AuthenticationRejected { http_status: 401 },
         Ok((status, _)) => Outcome::Rejected {
             http_status: status.as_u16(),
         },

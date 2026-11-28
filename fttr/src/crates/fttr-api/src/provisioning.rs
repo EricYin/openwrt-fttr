@@ -121,6 +121,31 @@ pub enum ManagementState {
     OfflineOrStale,
     WaitingTransport,
 }
+wire_enum!(AcsWakeState {
+    DefaultCredentialsUnavailable => "default_credentials_unavailable",
+    MissingCredentials => "missing_credentials",
+    InvalidUrl => "invalid_url",
+    AuthenticationRejected => "authentication_rejected",
+    DigestChallengeUnavailable => "digest_challenge_unavailable",
+    HttpRejected => "http_rejected",
+    Unauthenticated => "unauthenticated",
+    TransportError => "transport_error",
+    ResponseTooLarge => "response_too_large",
+    Requesting => "requesting",
+    WaitingCallback => "waiting_callback",
+    CallbackNotObserved => "callback_not_observed",
+    CallbackObserved => "callback_observed",
+});
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct AcsWakeStatus {
+    pub state: AcsWakeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub http_status: Option<u16>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
@@ -132,6 +157,9 @@ pub struct ManagementStatus {
     pub last_inform: Option<u64>,
     #[cfg_attr(feature = "codegen", ts(type = "number | null"))]
     pub age_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub acs_wake: Option<AcsWakeStatus>,
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

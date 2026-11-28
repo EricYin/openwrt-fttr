@@ -286,6 +286,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "connection_request",
                 "connection_request_defaults",
                 "connection_request_port",
+                "manage_periodic_inform",
                 "connection_request_username",
                 "connection_request_password",
             ],
