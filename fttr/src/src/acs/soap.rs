@@ -263,14 +263,25 @@ pub(super) async fn parse_stream<R: tokio::io::AsyncBufRead + Unpin>(
                             && matches!(ns, ResolveResult::Bound(n) if n.as_ref() == "http://www.w3.org/2001/XMLSchema-instance")
                         {
                             if let Some(row) = &mut row {
-                                row.insert(
-                                    "type".into(),
-                                    Value::String(
-                                        attr.normalized_value(xml_version)
-                                            .map_err(|_| bad("invalid XML type"))?
-                                            .into_owned(),
-                                    ),
-                                );
+                                let kind = attr
+                                    .normalized_value(xml_version)
+                                    .map_err(|_| bad("invalid XML type"))?;
+                                let (schema, local) = reader
+                                    .resolver()
+                                    .resolve_element(quick_xml::name::QName(kind.as_ref()));
+                                if matches!(schema, ResolveResult::Bound(n) if n.as_ref() == "http://www.w3.org/2001/XMLSchema")
+                                {
+                                    let local = local.as_ref();
+                                    if row
+                                        .insert(
+                                            "type".into(),
+                                            Value::String(format!("xsd:{local}")),
+                                        )
+                                        .is_some()
+                                    {
+                                        return Err(bad("duplicate XML type"));
+                                    }
+                                }
                             }
                         }
                     }

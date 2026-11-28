@@ -24,6 +24,7 @@ impl State {
         self.results.retain(|id, _| self.tasks.contains_key(id));
         self.intents
             .retain(|id, _| self.tasks.get(id).is_some_and(|t| t.checkpoint_write()));
+        super::recovery::prune(self);
         for task in self.tasks.values_mut() {
             let mut legacy = super::retention::ResultInfo::default();
             let info = self.results.get_mut(&task.id).unwrap_or(&mut legacy);
@@ -146,20 +147,7 @@ impl State {
         let id = task.id;
         let write = super::task::is_write(&task.method);
         let epoch = task.args["_omci_auth_epoch"].as_u64();
-        let internal_interval = self
-            .interval_authorizations
-            .get(&id)
-            .is_some_and(|grant| grant.permits(task, self));
-        let auth_valid = !write
-            || crate::omci_auth::cwmp_epoch(device)
-                .is_some_and(|current| current == 0 || epoch == Some(current));
-        if let Err(reason) = if !auth_valid {
-            Err("OMCI authentication generation changed; queued write cancelled".into())
-        } else if internal_interval {
-            super::policy::protect_unresolved(self, device, &task.method)
-        } else {
-            protect_management(self, device, &task.method, &task.args)
-        } {
+        if let Err(reason) = self.dispatch_allowed(task) {
             self.fail_dispatch(id, &reason);
             return Ok(None);
         }
@@ -206,7 +194,30 @@ impl State {
         Ok(Some(transaction::PreparedRpc { xml, undo }))
     }
 
-    fn fail_dispatch(&mut self, id: u64, reason: &str) {
+    pub(super) fn dispatch_allowed(&self, task: &super::Task) -> Result<(), String> {
+        let device = &task.device;
+        if !super::recovery::current(self, task.id, device) {
+            return Err("CWMP recovery identity changed".into());
+        }
+        if super::task::is_write(&task.method)
+            && !crate::omci_auth::cwmp_epoch(device).is_some_and(|epoch| {
+                epoch == 0 || task.args["_omci_auth_epoch"].as_u64() == Some(epoch)
+            })
+        {
+            return Err("OMCI authentication generation changed; queued write cancelled".into());
+        }
+        if self
+            .interval_authorizations
+            .get(&task.id)
+            .is_some_and(|grant| grant.permits(task, self))
+        {
+            super::policy::protect_unresolved(self, device, &task.method)
+        } else {
+            protect_management(self, device, &task.method, &task.args)
+        }
+    }
+
+    pub(super) fn fail_dispatch(&mut self, id: u64, reason: &str) {
         let task = self.tasks.get_mut(&id).unwrap();
         task.state = TaskState::Fault;
         task.result = Some(error_result(reason));
@@ -270,6 +281,15 @@ impl State {
         }
         let method = task.method.clone();
         let completed = task.state == TaskState::Completed;
+        if task.state == TaskState::AcceptedPendingApply {
+            if let Some(intent) = self.intents.get_mut(&id) {
+                intent.deferred = Some(super::intent::Deferred {
+                    instance: (method == "AddObject")
+                        .then(|| message.data["instance_number"].as_str()?.parse().ok())
+                        .flatten(),
+                });
+            }
+        }
         // If a successful write response cannot be retained, the consumer cannot
         // recover its status or AddObject instance. Do not turn that loss into
         // a definitive failure that could authorize a duplicate write.

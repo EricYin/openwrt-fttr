@@ -6,6 +6,7 @@ use super::{
 use crate::provisioning::model::ConnectionRequest;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -41,10 +42,19 @@ pub(super) struct Policy {
     pending: Option<u64>,
     #[serde(skip)]
     last_inform: u64,
+    #[serde(skip)]
+    endpoint: String,
+    #[serde(skip)]
+    next_proof: Option<Instant>,
+    proof_attempts: u8,
 }
 
 impl Policy {
-    fn new(config: &ConnectionRequest, root: Root, last_inform: u64) -> Self {
+    pub(super) fn checking_interval_write(&self, id: u64) -> bool {
+        self.state == Phase::Setting && self.pending == Some(id) || self.state == Phase::Readback
+    }
+
+    fn new(config: &ConnectionRequest, root: Root, device: &super::Device) -> Self {
         Self {
             state: Phase::Reading,
             connection_request_enabled: config.enabled,
@@ -56,7 +66,10 @@ impl Policy {
             config: config.clone(),
             root,
             pending: None,
-            last_inform,
+            last_inform: device.last_inform,
+            endpoint: device.endpoint_id.clone(),
+            next_proof: None,
+            proof_attempts: 0,
         }
     }
 
@@ -94,7 +107,7 @@ impl Policy {
 
     fn advance(&mut self, result: &crate::cwmp::response::Data) {
         match self.state {
-            Phase::Reading | Phase::Readback => {
+            Phase::Reading | Phase::Readback | Phase::AwaitingProof => {
                 let readback = self.state == Phase::Readback;
                 if !self.read(result) {
                     self.stop(
@@ -156,8 +169,7 @@ impl Policy {
                 self.state = Phase::Readback;
                 self.reason = "SPV acceptance is not verification; independent GPV required";
             }
-            Phase::AwaitingProof
-            | Phase::Verified
+            Phase::Verified
             | Phase::ManualRequired
             | Phase::DefaultCredentialsUnavailable
             | Phase::MissingCredentials
@@ -188,14 +200,11 @@ impl Policy {
     }
 }
 
-pub(super) fn poll(server: &Server, configs: &BTreeMap<String, ConnectionRequest>) {
+pub(super) fn poll(server: &std::sync::Arc<Server>, configs: &BTreeMap<String, ConnectionRequest>) {
     let Ok(mut state) = server.state.lock() else {
         return;
     };
-    if !server.enabled
-        || server.stopped.load(std::sync::atomic::Ordering::Acquire)
-        || state.load_failure.is_some()
-    {
+    if state.load_failure.is_some() {
         return;
     }
     state.expire();
@@ -211,6 +220,9 @@ pub(super) fn poll(server: &Server, configs: &BTreeMap<String, ConnectionRequest
         let Some(device) = state.devices.get(id) else {
             continue;
         };
+        if super::endpoint::active_source(server, &device.endpoint_id).is_none() {
+            continue;
+        }
         let at = device.last_inform;
         let root = if device.inform["parameters"]
             .as_array()
@@ -235,16 +247,23 @@ pub(super) fn poll(server: &Server, configs: &BTreeMap<String, ConnectionRequest
         let mut policy = state
             .periodic_inform
             .remove(id)
-            .unwrap_or_else(|| Policy::new(config, root, at));
-        if !policy.config.same_policy(config) {
+            .unwrap_or_else(|| Policy::new(config, root, &state.devices[id]));
+        if !policy.config.same_policy(config)
+            || policy.endpoint != state.devices[id].endpoint_id
+            || policy.root != root
+        {
             if let Some(task) = policy.pending.and_then(|id| state.tasks.get_mut(&id)) {
                 if task.state == TaskState::Queued {
                     task.state = TaskState::Expired;
                 }
             }
-            policy = Policy::new(config, root, at);
-        } else if policy.pending.is_none() && policy.last_inform != at {
-            policy = Policy::new(config, root, at);
+            policy = Policy::new(config, root, &state.devices[id]);
+        } else if policy.pending.is_none()
+            && policy.last_inform != at
+            && matches!(policy.state, Phase::Unreachable | Phase::Unknown)
+        {
+            policy.state = Phase::Reading;
+            policy.reason = "fresh Inform received; current GPV evidence required";
         }
         policy.last_inform = at;
         if let Some(task_id) = policy.pending {
@@ -293,8 +312,29 @@ pub(super) fn poll(server: &Server, configs: &BTreeMap<String, ConnectionRequest
             policy.state = Phase::Capability;
         }
         if policy.pending.is_none() {
-            if let Some(request) = policy.request() {
+            let proof_read = policy.state == Phase::AwaitingProof
+                && policy.proof_attempts < 4
+                && policy.next_proof.is_none_or(|at| Instant::now() >= at)
+                && state.wakeup_due(id, Instant::now())
+                && !state
+                    .tasks
+                    .values()
+                    .any(|t| t.device == *id && t.state.is_active())
+                && super::policy::protect_unresolved(&state, id, "SetParameterValues").is_ok()
+                && super::connection_request_proof::target(&state.devices[id], config).is_ok();
+            if let Some(request) = policy
+                .request()
+                .or_else(|| proof_read.then_some(Request::Read(policy.root)))
+            {
                 policy.pending = periodic_task::enqueue(server, &mut state, (id, request));
+                if proof_read && policy.pending.is_some() {
+                    policy.next_proof =
+                        Some(Instant::now() + Duration::from_secs(30 << policy.proof_attempts));
+                    policy.proof_attempts += 1;
+                }
+            } else if policy.state == Phase::AwaitingProof && policy.proof_attempts >= 4 {
+                policy.reason =
+                    "active proof attempts exhausted; waiting for a task-driven proven session";
             }
         }
         state.periodic_inform.insert(id.clone(), policy);

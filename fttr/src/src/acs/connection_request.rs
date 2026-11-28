@@ -1,13 +1,16 @@
-use super::connection_request_http::{self, Outcome, Target};
-use super::{init, now, Server, TaskState};
+use super::connection_request_http::{self, Outcome};
+use super::{connection_request_proof as proof, endpoint, init, now, Server, State, TaskState};
 use crate::provisioning::model::ConnectionRequest;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
+const INFORM_WAIT: Duration = Duration::from_secs(10);
 const COOLDOWN: Duration = Duration::from_secs(30);
-const ACCEPTED_WAIT: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const SESSION_IDLE: Duration = Duration::from_secs(10);
+const MIN_SPACING: Duration = Duration::from_secs(2);
 const MAX_INFLIGHT: usize = 8;
 static START: Once = Once::new();
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -20,13 +23,78 @@ pub(super) fn wake() {
 pub(super) struct Status {
     attempted_at: u64,
     finished_at: Option<u64>,
+    inform_at: Option<u64>,
+    task_id: u64,
     #[serde(flatten)]
     outcome: Outcome,
+    #[serde(skip)]
+    started: Instant,
+    #[serde(skip)]
+    retry_at: Instant,
+    #[serde(skip)]
+    misses: u32,
+}
+
+impl Status {
+    fn new(at: Instant, task_id: u64, misses: u32) -> Self {
+        Self {
+            attempted_at: now(),
+            finished_at: None,
+            inform_at: None,
+            task_id,
+            outcome: Outcome::Requesting,
+            started: at,
+            retry_at: at,
+            misses,
+        }
+    }
+
+    fn finish(&mut self, outcome: Outcome, at: Instant) {
+        self.finished_at = Some(now());
+        self.outcome = outcome;
+        if self.inform_at.is_some() {
+            self.retry_at = self.started + MIN_SPACING;
+        } else {
+            let base = if matches!(self.outcome, Outcome::Accepted { .. }) {
+                INFORM_WAIT
+            } else {
+                COOLDOWN
+            };
+            self.retry_at = at + (base * (1 << self.misses.min(5))).min(MAX_BACKOFF);
+        }
+    }
+}
+
+impl State {
+    pub(super) fn wakeup_due(&self, device: &str, at: Instant) -> bool {
+        !self
+            .live_sessions
+            .get(device)
+            .is_some_and(|last| at.saturating_duration_since(*last) < SESSION_IDLE)
+            && self
+                .connection_requests
+                .get(device)
+                .is_none_or(|s| at >= s.retry_at && s.finished_at.is_some())
+    }
+
+    pub(super) fn note_cwmp_activity(&mut self, device: &str, inform: bool) {
+        self.live_sessions.insert(device.into(), Instant::now());
+        if inform {
+            if let Some(status) = self.connection_requests.get_mut(device) {
+                status.inform_at = Some(now());
+                status.retry_at = status.started + MIN_SPACING;
+            }
+        }
+    }
+
+    pub(super) fn close_cwmp_activity(&mut self, device: &str) {
+        self.live_sessions.remove(device);
+        wake();
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Worker {
-    attempts: BTreeMap<String, (Instant, u64)>,
     inflight: BTreeSet<String>,
     jobs: tokio::task::JoinSet<String>,
 }
@@ -55,9 +123,6 @@ impl Worker {
         configs: &BTreeMap<String, ConnectionRequest>,
         at: Instant,
     ) {
-        if !server.enabled || server.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
         while let Some(result) = self.jobs.try_join_next() {
             if let Ok(id) = result {
                 self.inflight.remove(&id);
@@ -73,110 +138,161 @@ impl Worker {
                     return;
                 }
                 state.expire();
-                self.attempts.retain(|id, _| state.devices.contains_key(id));
+                state.expire_dispatch(at);
+                state
+                    .live_sessions
+                    .retain(|_, last| at.saturating_duration_since(*last) < SESSION_IDLE);
                 state
                     .connection_requests
                     .retain(|id, _| configs.get(id).is_some_and(|c| c.enabled));
-                let candidates: Vec<_> = configs
-                    .iter()
-                    .filter(|(id, config)| {
-                        config.enabled
-                            && !self.inflight.contains(*id)
-                            && state.devices.contains_key(*id)
-                            && self.attempts.get(*id).is_none_or(|(last, queued)| {
-                                let accepted = state
-                                    .connection_requests
-                                    .get(*id)
-                                    .is_some_and(|s| matches!(s.outcome, Outcome::Accepted { .. }));
-                                let next_batch = accepted
-                                    && state
-                                        .tasks
-                                        .values()
-                                        .find(|t| t.device == **id && t.state == TaskState::Queued)
-                                        .is_some_and(|t| t.id != *queued);
-                                next_batch
-                                    || at.duration_since(*last)
-                                        >= if accepted { ACCEPTED_WAIT } else { COOLDOWN }
-                            })
-                            && state
-                                .tasks
-                                .values()
-                                .any(|t| t.device == **id && t.state == TaskState::Queued)
-                            && !state
-                                .tasks
-                                .values()
-                                .any(|t| t.device == **id && t.state == TaskState::Sent)
+                for (id, config) in configs.iter().filter(|(_, config)| {
+                    config.enabled
+                        && !config.defaults
+                        && config.credentials_available()
+                        && config
+                            .authorization
+                            .load(std::sync::atomic::Ordering::Acquire)
+                }) {
+                    if state.wakeup_due(id, at)
+                        && state.devices.get(id).is_some_and(|device| {
+                            endpoint::active_source(server, &device.endpoint_id).is_some()
+                                && proof::target(device, config).is_ok()
+                        })
+                    {
+                        super::recovery::schedule(&mut state, id);
+                    }
+                }
+                let mut heads = BTreeMap::new();
+                let mut sent = BTreeSet::new();
+                for task in state.tasks.values() {
+                    match task.state {
+                        TaskState::Queued => {
+                            heads.entry(task.device.as_str()).or_insert(task.id);
+                        }
+                        TaskState::Sent => {
+                            sent.insert(task.device.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                let mut candidates: Vec<_> = heads
+                    .into_iter()
+                    .filter_map(|(id, queued)| {
+                        let config = configs.get(id)?;
+                        let device = state.devices.get(id)?;
+                        let previous = state.connection_requests.get(id);
+                        if !config.enabled
+                            || self.inflight.contains(id)
+                            || sent.contains(id)
+                            || state.live_sessions.contains_key(id)
+                            || previous.is_some_and(|s| at < s.retry_at)
+                        {
+                            return None;
+                        }
+                        let source = endpoint::active_source(server, &device.endpoint_id)?;
+                        Some((
+                            previous.map(|s| s.started),
+                            queued,
+                            id.to_owned(),
+                            config,
+                            source,
+                        ))
                     })
                     .collect();
-                for (id, _) in &candidates {
-                    state.dispatch_demand(id);
-                }
-                let candidate = candidates
-                    .into_iter()
-                    .filter(|(id, _)| state.schedule_device(id))
-                    .min_by_key(|(id, _)| self.attempts.get(*id).copied());
-                let Some((id, config)) = candidate else {
-                    return;
-                };
-                let device = &state.devices[id];
-                let target = device.inform["parameters"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|p| {
-                        matches!(
-                            p["name"].as_str(),
-                            Some(
-                                "InternetGatewayDevice.ManagementServer.ConnectionRequestURL"
-                                    | "Device.ManagementServer.ConnectionRequestURL"
-                            )
-                        )
-                    })
-                    .and_then(|p| p["value"].as_str())
-                    .ok_or(Outcome::InvalidUrl)
-                    .and_then(|url| Target::parse(url, &device.peer));
-                let queued = state
-                    .tasks
-                    .values()
-                    .find(|t| t.device == *id && t.state == TaskState::Queued)
-                    .unwrap()
-                    .id;
-                self.attempts.insert(id.clone(), (at, queued));
-                if let Some(proof) =
-                    super::connection_request_proof::Proof::new(&state.devices[id], config)
-                {
+                candidates.sort_unstable_by_key(|(last, queued, _, _, _)| (*last, *queued));
+                let mut job = None;
+                for (_, queued, id, config, source) in candidates {
+                    if let Err(reason) = state.dispatch_allowed(&state.tasks[&queued]) {
+                        state.fail_dispatch(queued, &reason);
+                        continue;
+                    }
+                    let misses = state.connection_requests.get(&id).map_or(0, |s| {
+                        if s.inform_at.is_some() {
+                            0
+                        } else {
+                            s.misses.saturating_add(1)
+                        }
+                    });
+                    let target = if config.defaults {
+                        Err(Outcome::DefaultCredentialsUnavailable)
+                    } else if !config.credentials_available()
+                        || !config
+                            .authorization
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        Err(Outcome::MissingCredentials)
+                    } else {
+                        proof::target(&state.devices[&id], config)
+                    };
+                    let mut status = Status::new(at, queued, misses);
+                    let target = match target {
+                        Ok(target) => target,
+                        Err(outcome) => {
+                            status.finish(outcome, at);
+                            state.connection_requests.insert(id, status);
+                            continue;
+                        }
+                    };
+                    if !state.schedule_device(&id) {
+                        continue;
+                    }
+                    let proof = proof::Proof::new(&state.devices[&id], config, target.clone(), at);
                     state.connection_request_proofs.insert(id.clone(), proof);
-                } else {
-                    state.connection_request_proofs.remove(id);
+                    state.connection_requests.insert(id.clone(), status);
+                    job = Some((id, queued, config.clone(), target, source));
+                    break;
                 }
-                state.connection_requests.insert(
-                    id.clone(),
-                    Status {
-                        attempted_at: now(),
-                        finished_at: None,
-                        outcome: Outcome::Requesting,
-                    },
-                );
-                (id.clone(), config.clone(), target)
+                job
             };
-            let (id, credentials, target) = job;
+            let Some((id, queued, credentials, target, source)) = job else {
+                return;
+            };
             self.inflight.insert(id.clone());
             let server = server.clone();
             self.jobs.spawn(async move {
-                let outcome = match target {
-                    Ok(target) => {
-                        connection_request_http::request_async(&target, &credentials).await
-                    }
-                    Err(outcome) => outcome,
-                };
+                let outcome = connection_request_http::request_async(
+                    &target,
+                    &credentials,
+                    |sending_credentials| {
+                        let mut state = server.state.lock().unwrap();
+                        let needed = endpoint::active(&source)
+                            && !state.live_sessions.contains_key(&id)
+                            && state
+                                .connection_requests
+                                .get(&id)
+                                .is_some_and(|s| s.started == at && s.inform_at.is_none())
+                            && state.tasks.get(&queued).is_some_and(|t| {
+                                t.state == TaskState::Queued && state.dispatch_allowed(t).is_ok()
+                            })
+                            && state.devices.get(&id).is_some_and(|device| {
+                                device.endpoint_id == source.endpoint_id
+                                    && proof::target(device, &credentials).as_ref() == Ok(&target)
+                            });
+                        if needed && sending_credentials {
+                            if let Some(proof) = state.connection_request_proofs.get_mut(&id) {
+                                proof.sending_credentials();
+                            }
+                        }
+                        needed
+                    },
+                )
+                .await;
                 let mut state = server.state.lock().unwrap();
+                let accepted = matches!(outcome, Outcome::Accepted { .. });
                 if let Some(proof) = state.connection_request_proofs.get_mut(&id) {
-                    proof.authenticated(matches!(outcome, Outcome::Accepted { .. }));
+                    proof.authenticated(at, accepted);
                 }
-                if let Some(status) = state.connection_requests.get_mut(&id) {
-                    status.finished_at = Some(now());
-                    status.outcome = outcome;
+                if let Some(status) = state
+                    .connection_requests
+                    .get_mut(&id)
+                    .filter(|s| s.started == at)
+                {
+                    status.finish(outcome, Instant::now().max(at));
+                    if !accepted && status.inform_at.is_none() {
+                        state.withdraw_wakeup(&id, queued);
+                    }
                 }
+                wake();
                 id
             });
         }
@@ -201,7 +317,8 @@ pub(super) fn start() {
                 worker.poll_async(&server, &configs, Instant::now()).await;
                 tokio::select! {
                     _ = WAKE.notified() => (),
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => (),
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => (),
+                    _ = crate::runtime::cancelled() => break,
                 }
             }
         });

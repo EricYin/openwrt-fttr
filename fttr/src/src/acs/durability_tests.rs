@@ -285,12 +285,9 @@ fn response_plus_next_save_failure_never_requeues_the_already_emitted_write() {
     assert!(headers.starts_with("HTTP/1.1 503"));
     assert!(body.is_empty());
     let state = fixture.0.state.lock().unwrap();
-    assert_eq!(state.tasks[&1].state, TaskState::Completed);
-    let result: Value =
-        serde_json::to_value(state.tasks[&1].result.as_ref().unwrap().get()).unwrap();
-    assert_eq!(result["status"], "0");
+    assert_eq!(state.tasks[&1].state, TaskState::Unknown);
     assert_eq!(state.tasks[&2].state, TaskState::Queued);
-    assert!(state.intents.is_empty());
+    assert!(state.intents.contains_key(&1));
     drop(state);
     let mut restarted = State::load(&fixture.0.state_file).unwrap();
     assert_eq!(restarted.tasks[&1].state, TaskState::Unknown);
@@ -298,5 +295,76 @@ fn response_plus_next_save_failure_never_requeues_the_already_emitted_write() {
     assert_eq!(restarted.tasks[&2].state, TaskState::Fault);
     fixture.repair_save();
     let (_, next) = fixture.exchange("");
-    assert_eq!(soap::parse(&next).unwrap().id, "fttr-2");
+    assert!(!next.contains("SetParameterValues"));
+}
+
+#[test]
+fn matching_recovery_read_never_settles_or_retains_values() {
+    const NAME: &str = "InternetGatewayDevice.LANDevice.1.Test";
+    const KEY: &str = "InternetGatewayDevice.ManagementServer.ParameterKey";
+    const VALUE: &str = "test-write-recovery-value";
+    let fixture = Fixture::new();
+    assert_eq!(fixture.0.execute_small(json!({"op":"queue","device":DEVICE,"method":"SetParameterValues","args":{"parameters":[{"name":NAME,"value":VALUE}]}}))["id"], 1);
+    assert_eq!(
+        soap::parse(&fixture.exchange("").1).unwrap().method,
+        "SetParameterValues"
+    );
+    let response = soap::envelope(
+        NS,
+        "fttr-1",
+        "<cwmp:SetParameterValuesResponse><Status>1</Status></cwmp:SetParameterValuesResponse>",
+    );
+    let read = soap::parse(&fixture.exchange(&response).1).unwrap();
+    assert_eq!(read.method, "GetParameterValues");
+    let key = fixture.0.state.lock().unwrap().intents[&1]
+        .parameter_key
+        .clone();
+    let readback = soap::envelope(NS, &read.id, &format!("<cwmp:GetParameterValuesResponse xmlns:t=\"http://www.w3.org/2001/XMLSchema\"><ParameterList><ParameterValueStruct><Name>{KEY}</Name><Value xsi:type=\"t:string\">{key}</Value></ParameterValueStruct><ParameterValueStruct><Name>{NAME}</Name><Value xsi:type=\"t:string\">{VALUE}</Value></ParameterValueStruct></ParameterList></cwmp:GetParameterValuesResponse>"));
+    assert!(fixture.exchange(&readback).0.starts_with("HTTP/1.1 204"));
+
+    let status = fixture.0.execute_small(json!({"op":"devices"}));
+    assert_eq!(
+        status["write_observations"]["1"]["evidence"]["observed"],
+        "matching"
+    );
+    assert!(fixture.queue()["error"].is_string());
+    let state = fixture.0.state.lock().unwrap();
+    assert_eq!(state.tasks[&1].state, TaskState::AcceptedPendingApply);
+    assert_eq!(state.tasks.len(), 1);
+    assert!(state.intents[&1].deferred.is_some());
+    assert!(!fs::read_to_string(&fixture.0.state_file)
+        .unwrap()
+        .contains(VALUE));
+}
+
+#[test]
+fn deferred_add_instance_survives_process_restart_as_unresolved() {
+    let fixture = Fixture::new();
+    let object = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+    assert_eq!(
+        fixture.0.execute_small(
+            json!({"op":"queue","device":DEVICE,"method":"AddObject","args":{"object":object}})
+        )["id"],
+        1
+    );
+    assert_eq!(
+        soap::parse(&fixture.exchange("").1).unwrap().method,
+        "AddObject"
+    );
+    let response = soap::envelope(NS, "fttr-1", "<cwmp:AddObjectResponse><InstanceNumber>17</InstanceNumber><Status>1</Status></cwmp:AddObjectResponse>");
+    assert!(fixture.exchange(&response).0.starts_with("HTTP/1.1 204"));
+    let state = fixture.0.state.lock().unwrap();
+    let bytes = serde_json::to_vec(&super::persistence::restart_state(&state)).unwrap();
+    let restored = State::restore_checkpoint(&bytes).unwrap();
+    assert_eq!(restored.tasks[&1].state, TaskState::Unknown);
+    assert_eq!(
+        restored.intents[&1]
+            .deferred
+            .as_ref()
+            .unwrap()
+            .instance
+            .unwrap()
+            .get(),
+        17
+    );
 }

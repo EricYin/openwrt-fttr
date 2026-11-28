@@ -9,6 +9,15 @@ use std::io;
 pub(super) struct Intent {
     pub(super) parameter_key: String,
     pub(super) action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deferred: Option<Deferred>,
+}
+
+/// A correlated Status=1 receipt, not evidence that the change was applied.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Deferred {
+    pub(super) instance: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,12 +61,16 @@ impl Intent {
         Ok(Self {
             parameter_key: super::token()?,
             action,
+            deferred: None,
         })
     }
 
     pub(super) fn matches_method(&self, method: &str) -> bool {
         if self.parameter_key.len() != 32
             || !self.parameter_key.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.deferred.as_ref().is_some_and(|receipt| {
+                receipt.instance.is_some() != matches!(self.action, Action::Add { .. })
+            })
         {
             return false;
         }
@@ -81,10 +94,8 @@ impl Intent {
         }
     }
 
-    /// Exercise lexical comparison before a recovery consumer is wired up.
-    /// A matching key and values do not settle an operation or authorize replay.
-    #[cfg(test)]
-    fn observe_set(
+    /// Compare complete, typed, lexical evidence. Matching does not settle a write.
+    pub(super) fn observe_set(
         &self,
         key_name: &str,
         data: &crate::cwmp::response::Data,
@@ -112,18 +123,22 @@ impl Intent {
         let mut observed_key = None;
         let mut observed = [None; soap::MAX_SET_PARAMETERS];
         for row in rows {
-            let crate::cwmp::response::Row::Value { name, value, .. } = row else {
+            let crate::cwmp::response::Row::Value { name, value, kind } = row else {
                 return Ok(Observation::Incomplete);
             };
             let (Some(name), Some(value)) = (name.as_str(), value.as_str()) else {
                 return Ok(Observation::Incomplete);
             };
             if name == key_name {
-                if observed_key.replace(value).is_some() {
+                if kind != "xsd:string" || observed_key.replace(value).is_some() {
                     return Ok(Observation::Incomplete);
                 }
             } else if let Some(index) = parameters.iter().position(|p| p.name == name) {
-                if observed[index].replace(value).is_some() {
+                if kind.as_str().and_then(|k| k.strip_prefix("xsd:"))
+                    != Some(&parameters[index].value_type)
+                    || value.len() > 4096
+                    || observed[index].replace(value).is_some()
+                {
                     return Ok(Observation::Incomplete);
                 }
             } else {
@@ -147,9 +162,9 @@ impl Intent {
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-enum Observation {
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Observation {
     Incomplete,
     Different,
     Matching,
@@ -208,7 +223,7 @@ mod tests {
         let row = |name: &str, value: &str| crate::cwmp::response::Row::Value {
             name: json!(name),
             value: json!(value),
-            kind: serde_json::Value::Null,
+            kind: json!("xsd:string"),
         };
         let data = |rows| crate::cwmp::response::Data {
             parameters: Some(rows),

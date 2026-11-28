@@ -89,8 +89,23 @@ impl Session {
                 self.cookie = cookie.map(str::to_owned);
             }
         }
+        if req
+            .message
+            .as_ref()
+            .is_none_or(|message| message.method != "Inform")
+            && self.device.as_ref().is_some_and(|id| {
+                state
+                    .devices
+                    .get(id)
+                    .is_none_or(|device| device.endpoint_id != policy.endpoint_id)
+            })
+        {
+            return Ok(Reply::empty(400));
+        }
         let mut cookie = None;
         let mut dispatch = None;
+        let mut write_response = None;
+        let mut dispatch_error = None;
         let mut changed = false;
         let response = if req.message.is_none() {
             let Some(device) = &self.device else {
@@ -100,6 +115,7 @@ impl Session {
                 return Ok(Reply::empty(400));
             };
             let namespace = known.namespace.clone();
+            super::recovery::schedule(&mut state, device);
             state.next(device, &namespace)?.map(|rpc| {
                 dispatch = Some(rpc.undo);
                 changed = true;
@@ -126,6 +142,9 @@ impl Session {
                     }
                     state.sessions.retain(|_, (id, _, _)| *id != device);
                     state.sessions.insert(key.clone(), (device.clone(), self.peer.clone(), now()));
+                    state.note_cwmp_activity(&device, true);
+                    state.release_terminal_dispatches();
+                    super::recovery::prune(&mut state);
                     cookie = Some(format!("fttr_session={key}; Path={}; HttpOnly; SameSite=Strict", super::cookie_path(policy)));
                     state.devices.insert(device.clone(), Device {
                         serial: message.serial, oui: message.oui, product_class: message.product,
@@ -153,12 +172,22 @@ impl Session {
                 _ => {
                     let Some(device) = &self.device else { return Ok(Reply::empty(400)); };
                     let namespace = message.namespace.clone();
-                    state.response(device, message)?;
+                    if !super::recovery::consume(&mut state, device, self.cookie.as_deref(), &policy.endpoint_id, &message)? {
+                        write_response = message.id.strip_prefix("fttr-").and_then(|id| id.parse::<u64>().ok()).and_then(|id| {
+                            state.tasks.get(&id).filter(|task| task.device == *device && task.checkpoint_write())?;
+                            Some((id, state.intents.get(&id).cloned()))
+                        });
+                        state.response(device, message)?;
+                    }
                     if let Some(session) = &self.cookie {
                         connection_request_proof::completed(&mut state, device, session);
                     }
                     changed = true;
-                    state.next(device, &namespace)?.map(|rpc| { dispatch = Some(rpc.undo); rpc.xml })
+                    super::recovery::schedule(&mut state, device);
+                    match state.next(device, &namespace) {
+                        Ok(rpc) => rpc.map(|rpc| { dispatch = Some(rpc.undo); rpc.xml }),
+                        Err(error) => { dispatch_error = Some(error); None }
+                    }
                 }
             }
         };
@@ -166,10 +195,38 @@ impl Session {
             if let Some(undo) = dispatch {
                 undo.restore(&mut state);
             }
+            if let Some((id, intent)) = write_response {
+                if let Some(intent) = intent {
+                    state.intents.insert(id, intent);
+                }
+                let task = state
+                    .tasks
+                    .get_mut(&id)
+                    .expect("responding task retained under lock");
+                task.state = TaskState::Unknown;
+                task.result = Some(error_result(
+                    "write response observed, but its checkpoint could not be committed",
+                ));
+                state
+                    .results
+                    .insert(id, super::retention::ResultInfo::protected());
+                super::connection_request::wake();
+            }
             return Ok(Reply::empty(503));
+        }
+        if let Some(error) = dispatch_error {
+            return Err(error);
         }
         if let (Some(device), Some(session), Some(undo)) = (&self.device, &self.cookie, &dispatch) {
             connection_request_proof::dispatched(&mut state, device, session, undo.id);
+            super::recovery::dispatched(&mut state, undo.id, session);
+        }
+        if let Some(device) = &self.device {
+            if response.is_none() {
+                state.close_cwmp_activity(device);
+            } else {
+                state.note_cwmp_activity(device, false);
+            }
         }
         let close = response.is_none()
             || self.requests >= 64

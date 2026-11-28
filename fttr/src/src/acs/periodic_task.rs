@@ -1,7 +1,7 @@
 use super::{json, now, Server, State, Task, TaskState, Value};
 use crate::provisioning::model::ConnectionRequest;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Root {
     Igd,
     Device,
