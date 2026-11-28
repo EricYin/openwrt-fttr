@@ -65,11 +65,10 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
         if !reachable {
             return;
         }
-        if acs(Command::Busy {
+        let availability = acs(Command::Busy {
             device: op.device.cwmp_id.clone(),
-        })["busy"]
-            == true
-        {
+        });
+        if availability["busy"] == true {
             return;
         }
         if op.apply
@@ -116,6 +115,21 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
                 ItemOutcome::Verified,
                 "device contract bridges all endpoints; no binding parameters required",
             );
+            return;
+        }
+        // Apply keeps its targeted, live name/writability check before every
+        // item. A plan may skip it, but never uses cached parameter values.
+        if !op.apply
+            && availability["tree_revision"]
+                .as_u64()
+                .is_some_and(|revision| {
+                    op.capabilities.covers_writable(
+                        revision,
+                        op.item().parameters.iter().map(|p| p.name.as_str()),
+                    )
+                })
+        {
+            queue_read(op, OperationPhase::Reading);
             return;
         }
         op.roots = roots(op.item());

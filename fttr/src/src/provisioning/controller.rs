@@ -1179,6 +1179,50 @@ mod tests {
         json!({"state":"completed","result":{"parameters":[{"name":"InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID","value":value}]}})
     }
     #[test]
+    #[cfg(all(feature = "device-hwtc", feature = "device-hl202"))]
+    fn only_readonly_plan_with_current_names_skips_gpn_and_still_uses_live_gpv() {
+        use crate::cwmp::runtime::{tests as discovery, Discovery};
+
+        let mut capabilities = Discovery::new("auto");
+        discovery::run(&mut capabilities, discovery::identity(91), false);
+        for (apply, revision, missing, expected) in [
+            (false, 7, false, OperationPhase::Reading),
+            (false, 8, false, OperationPhase::Discovering),
+            (false, 7, true, OperationPhase::Discovering),
+            (true, 7, false, OperationPhase::Discovering),
+        ] {
+            let mut op = operation(OperationPhase::Waiting, false);
+            op.apply = apply;
+            op.task = None;
+            op.capabilities = capabilities.clone();
+            if missing {
+                op.device.items[0].parameters[0].name.push_str("Missing");
+            }
+            responses(vec![
+                json!({"busy":false,"tree_revision":revision}),
+                json!({"id":2}),
+                readback("actual"),
+            ]);
+            advance(&mut op, true);
+            assert_eq!(op.stage, expected);
+            RPC.with(|r| {
+                let sent = &r.borrow().1;
+                assert_eq!(sent.len(), 2);
+                if expected == OperationPhase::Reading {
+                    assert_eq!(sent[1]["method"], "GetParameterValues");
+                    assert_eq!(sent[1]["args"]["names"], json!([discovery::SSID]));
+                } else {
+                    assert_eq!(sent[1]["method"], "GetParameterNames");
+                }
+            });
+            if expected == OperationPhase::Reading {
+                advance(&mut op, true);
+                assert_eq!(op.results["wifi"]["state"], "drift");
+            }
+        }
+        crate::cwmp::cache::invalidate_record("HWTC0000005B");
+    }
+    #[test]
     #[cfg_attr(not(feature = "device-hl202"), ignore = "requires HL202 contract")]
     fn unknown_write_is_read_before_any_retry() {
         let mut o = operation(OperationPhase::Writing, false);

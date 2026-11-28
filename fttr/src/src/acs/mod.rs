@@ -76,6 +76,8 @@ struct Device {
     #[serde(default)]
     endpoint_id: String,
     inform: Value,
+    #[serde(skip)]
+    tree_revision: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
@@ -128,6 +130,8 @@ struct TaskMetadata<'a> {
     #[serde(flatten)]
     result_info: Option<&'a retention::ResultInfo>,
     queue_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree_revision: Option<u64>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathPolicy {
@@ -329,7 +333,14 @@ impl Server {
                 json!({"reset":true})
             }
             Command::Busy { device } => {
-                json!({"busy":state.tasks.values().any(|t| t.device == device && t.state.is_active())})
+                let busy = state
+                    .tasks
+                    .values()
+                    .any(|t| t.device == device && t.state.is_active());
+                let revision = (internal && !busy)
+                    .then(|| state.tree_revision(&device))
+                    .flatten();
+                json!({"busy":busy,"tree_revision":revision})
             }
             Command::Queue {
                 device,
@@ -452,6 +463,7 @@ pub fn transact(command: crate::cwmp::transport::Command) -> crate::cwmp::transp
                         created: task.created,
                         sent: task.sent,
                         result_info: state.results.get(&id),
+                        tree_revision: state.results.get(&id).and_then(|info| info.tree_revision),
                         queue_state: if state.waiting_capacity(id) {
                             "waiting_capacity"
                         } else if task.state == TaskState::Queued {

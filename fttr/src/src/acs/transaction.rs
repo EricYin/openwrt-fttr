@@ -116,6 +116,7 @@ impl Server {
                 for (id, _) in &tasks {
                     state.release_dispatch(*id);
                 }
+                state.invalidate_tree(device);
                 state.close_cwmp_activity(device);
                 state.connection_requests.remove(device);
                 state.connection_request_proofs.remove(device);

@@ -15,6 +15,8 @@ pub(super) struct ResultInfo {
     /// Compact safety evidence outlives the ordinary raw-response cache.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub management_services: std::collections::BTreeMap<String, bool>,
+    #[serde(skip)]
+    pub tree_revision: Option<u64>,
 }
 impl ResultInfo {
     pub fn protected() -> Self {

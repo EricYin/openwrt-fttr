@@ -293,10 +293,18 @@ impl Session {
                     state.release_terminal_dispatches();
                     super::recovery::prune(&mut state);
                     cookie = Some(format!("fttr_session={key}; Path={}; HttpOnly; SameSite=Strict", super::cookie_path(policy)));
+                    let tree_revision = state.devices.get(&device).map_or(0, |old| {
+                        let changed = old.endpoint_id != policy.endpoint_id || old.peer != self.peer
+                            || message.data["events"].as_array().is_some_and(|events| events.iter().any(|event| {
+                                matches!(event.as_str(), Some("0 BOOTSTRAP" | "1 BOOT" | "4 VALUE CHANGE"))
+                            }));
+                        old.tree_revision + u64::from(changed)
+                    });
                     state.devices.insert(device.clone(), Device {
                         serial: message.serial, oui: message.oui, product_class: message.product,
                         peer: self.peer.clone(), namespace: message.namespace.clone(), last_inform: now(),
                         endpoint_id: policy.endpoint_id.clone(), inform: serde_json::to_value(message.data).map_err(io::Error::other)?,
+                        tree_revision,
                     });
                     if let Some(mut proof) = state.connection_request_proofs.remove(&device) {
                         if let Some(attempt) = proof.inform(&state.devices[&device], &key) {
