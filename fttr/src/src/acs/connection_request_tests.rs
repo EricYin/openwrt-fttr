@@ -31,26 +31,26 @@ fn accept_with_timeout(listener: &TcpListener) -> TcpStream {
     }
 }
 
+fn read_headers(stream: &TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        headers.push_str(&line);
+        if line == "\r\n" {
+            return headers;
+        }
+    }
+}
+
 pub(super) fn mock_cpe(response: String) -> (String, std::thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/tr69", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
-        let read_headers = |stream: &TcpStream| {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut headers = String::new();
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                headers.push_str(&line);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            headers
-        };
         let mut stream = accept_with_timeout(&listener);
         assert!(!read_headers(&stream).contains("Authorization:"));
         write!(stream, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"realm@ecntcwmp\", nonce=\"test-nonce\", qop=\"auth\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
@@ -114,18 +114,26 @@ fn targets_reject_destinations_other_than_inform_peer() {
     assert!(Target::parse("https://[::1]:7547/tr69?x=1", "::1").is_ok());
 }
 
+fn wake_status(state: &State, at: Instant) -> Option<fttr_api::AcsWakeStatus> {
+    state.connection_requests[DEVICE].view(&state.devices[DEVICE].endpoint_id, at)
+}
+
 #[test]
 fn digest_acceptance_does_not_deliver_rpc_and_stale_cookie_does_not_suppress_wakeup() {
     let (url, cpe) = mock_cpe(
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
     );
     let fixture = fixture(&url);
+    let mut configs = configs(&url);
+    configs.get_mut(DEVICE).unwrap().manage_periodic_inform = false;
+    super::periodic_policy::poll(&fixture.0, &configs);
+    assert!(fixture.0.state.lock().unwrap().tasks.is_empty());
     assert!(fixture.exchange("").0.starts_with("HTTP/1.1 204"));
     assert_eq!(fixture.queue()["id"], 1);
     let mut worker = Worker::default();
     let at = Instant::now();
 
-    worker.poll(&fixture.0, &configs(&url), at);
+    worker.poll(&fixture.0, &configs, at);
 
     let auth = cpe.join().unwrap();
     assert!(
@@ -142,7 +150,13 @@ fn digest_acceptance_does_not_deliver_rpc_and_stale_cookie_does_not_suppress_wak
         State::load(&fixture.0.state_file).unwrap().tasks[&1].state,
         TaskState::Queued
     );
-    worker.poll(&fixture.0, &configs(&url), at + Duration::from_secs(1));
+    assert_eq!(
+        wake_status(&fixture.0.state.lock().unwrap(), Instant::now())
+            .unwrap()
+            .state,
+        fttr_api::AcsWakeState::WaitingCallback
+    );
+    worker.poll(&fixture.0, &configs, at + Duration::from_secs(1));
     assert_eq!(
         fixture.0.execute_small(json!({"op":"devices"}))["connection_requests"][DEVICE]["state"],
         "accepted"
@@ -165,6 +179,10 @@ fn digest_acceptance_does_not_deliver_rpc_and_stale_cookie_does_not_suppress_wak
             "6 CONNECTION REQUEST"
         );
         assert_eq!(state.tasks[&1].state, TaskState::Queued);
+        assert_eq!(
+            wake_status(&state, Instant::now()).unwrap().state,
+            fttr_api::AcsWakeState::CallbackObserved
+        );
         let session = state.sessions.remove(&cookie).unwrap();
         state.sessions.insert("cookie".into(), session);
     }
@@ -287,12 +305,37 @@ fn request_failures_keep_durable_queue_and_restart_uses_latest_inform() {
 
     cpe.join().unwrap();
     let view = fixture.0.execute_small(json!({"op":"devices"}));
-    assert_eq!(view["connection_requests"][DEVICE]["state"], "rejected");
+    assert_eq!(
+        view["connection_requests"][DEVICE]["state"],
+        "authentication_rejected"
+    );
     assert_eq!(view["connection_requests"][DEVICE]["http_status"], 401);
     assert!(!view.to_string().contains("cr-pass"));
     assert_eq!(
         State::load(&fixture.0.state_file).unwrap().tasks[&1].state,
         TaskState::Queued
+    );
+}
+
+#[test]
+fn first_401_without_digest_is_a_challenge_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tr69", listener.local_addr().unwrap());
+    let cpe = std::thread::spawn(move || {
+        let mut stream = accept_with_timeout(&listener);
+        assert!(!read_headers(&stream)
+            .to_ascii_lowercase()
+            .contains("authorization:"));
+        write!(stream, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let outcome = request(
+        &Target::parse(&url, "127.0.0.1").unwrap(),
+        &configs(&url)[DEVICE],
+    );
+    cpe.join().unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::DigestChallengeUnavailable { http_status: 401 }
     );
 }
 
@@ -312,6 +355,15 @@ fn no_callback_releases_provisional_rpc_capacity_during_backoff() {
     state.expire_dispatch(Instant::now() + Duration::from_secs(11));
     assert_eq!(state.resources_view()["rpc_effects"], 0);
     assert_eq!(state.tasks[&1].state, TaskState::Queued);
+    // A regular Inform registers session activity but does not prove this wake-up.
+    state.note_cwmp_activity(DEVICE, true);
+    let expired = Instant::now() + Duration::from_secs(11);
+    assert_eq!(
+        wake_status(&state, expired).unwrap().state,
+        fttr_api::AcsWakeState::CallbackNotObserved
+    );
+    config[DEVICE].authorization.store(false, Ordering::Release);
+    assert!(wake_status(&state, expired).is_none());
 }
 
 #[test]

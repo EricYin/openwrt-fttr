@@ -79,6 +79,7 @@ impl Server {
         }
         match self.save(state) {
             Ok(()) => {
+                state.notify_followup(&state.tasks[&id].device);
                 super::connection_request::wake();
                 crate::provisioning::controller::wake_device(&state.tasks[&id].device);
                 json!(state.tasks[&id])

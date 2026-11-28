@@ -95,6 +95,8 @@ struct State {
     #[serde(skip)]
     live_sessions: BTreeMap<String, std::time::Instant>,
     #[serde(skip)]
+    followups: BTreeMap<String, std::sync::Weak<tokio::sync::Notify>>,
+    #[serde(skip)]
     recovery: recovery::Recovery,
     #[serde(skip)]
     load_failure: Option<String>,
@@ -401,6 +403,7 @@ pub(crate) fn observations() -> (
         return (Default::default(), listener);
     }
     state.expire();
+    let at = std::time::Instant::now();
     let devices = state
         .devices
         .iter()
@@ -418,6 +421,10 @@ pub(crate) fn observations() -> (
                     boot,
                     endpoint_id: device.endpoint_id.clone(),
                     last_inform: device.last_inform,
+                    acs_wake: state
+                        .connection_requests
+                        .get(id)
+                        .and_then(|status| status.view(&device.endpoint_id, at)),
                 },
             )
         })

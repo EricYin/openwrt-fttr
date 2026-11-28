@@ -244,6 +244,20 @@ pub(super) fn poll(server: &std::sync::Arc<Server>, configs: &BTreeMap<String, C
         {
             state.connection_request_proofs.remove(id);
         }
+        if !config.manage_periodic_inform {
+            if let Some(task) = state
+                .periodic_inform
+                .remove(id)
+                .and_then(|policy| policy.pending)
+                .and_then(|id| state.tasks.get_mut(&id))
+                .filter(|task| task.state == TaskState::Queued)
+            {
+                task.state = TaskState::Expired;
+                let task_id = task.id;
+                state.interval_authorizations.remove(&task_id);
+            }
+            continue;
+        }
         let mut policy = state
             .periodic_inform
             .remove(id)

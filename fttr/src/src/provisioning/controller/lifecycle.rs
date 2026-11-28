@@ -55,6 +55,7 @@ impl Controller {
             && previous.bootstrap_adapter == next.bootstrap_adapter
             && previous.provisioning_adapter == next.provisioning_adapter
             && a.enabled == b.enabled
+            && a.manage_periodic_inform == b.manage_periodic_inform
             && a.defaults == b.defaults
             && a.username == b.username
             && a.password == b.password

@@ -313,6 +313,8 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
         let connection_request = super::model::ConnectionRequest {
             enabled: boolean(s.get("connection_request"), true)
                 .map_err(|error| format!("{id}: connection_request: {error}"))?,
+            manage_periodic_inform: boolean(s.get("manage_periodic_inform"), true)
+                .map_err(|error| format!("{id}: manage_periodic_inform: {error}"))?,
             defaults: use_defaults,
             username: s.get("connection_request_username").into(),
             password: s.get("connection_request_password").into(),

@@ -118,7 +118,13 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
         } else {
             "offline_or_stale"
         };
-        c.management.insert(d.id.clone(), json!({"cwmp_id":d.cwmp_id,"product_class":observed.map(|d| &d.product_class),"state":state,"optical_online":online.contains(&d.optical_sn),"last_inform":at,"age_seconds":at.map(|at| time.saturating_sub(at))}));
+        let mut management = json!({"cwmp_id":d.cwmp_id,"product_class":observed.map(|d| &d.product_class),"state":state,"optical_online":online.contains(&d.optical_sn),"last_inform":at,"age_seconds":at.map(|at| time.saturating_sub(at))});
+        if let Some(observed) = observed.filter(|_| d.cwmp_enabled() && at.is_some()) {
+            if let Some(wake_status) = acs_wake_status(d, observed) {
+                management["acs_wake"] = json!(wake_status);
+            }
+        }
+        c.management.insert(d.id.clone(), management);
         let mqtt_reachable = online.contains(&d.optical_sn)
             && crate::mqtt_identity::shared()
                 .lock()
@@ -346,6 +352,31 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
             .map_or(10, |at| at.saturating_sub(time).min(10))
             .max(1),
     )
+}
+
+fn acs_wake_status(
+    device: &Device,
+    observed: &crate::cwmp::observations::DeviceObservation,
+) -> Option<fttr_api::AcsWakeStatus> {
+    use fttr_api::{AcsWakeState, AcsWakeStatus};
+    if !device.connection_request.enabled {
+        return None;
+    }
+    let state = if device.connection_request.defaults
+        && crate::devices::cwmp_credentials(&observed.product_class).is_none()
+    {
+        AcsWakeState::DefaultCredentialsUnavailable
+    } else if !device.connection_request.defaults
+        && !device.connection_request.credentials_available()
+    {
+        AcsWakeState::MissingCredentials
+    } else {
+        return observed.acs_wake;
+    };
+    Some(AcsWakeStatus {
+        state,
+        http_status: None,
+    })
 }
 
 fn bootstrap_free_consumers_ready(

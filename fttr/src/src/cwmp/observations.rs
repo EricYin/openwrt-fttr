@@ -12,6 +12,7 @@ pub(crate) struct DeviceObservation {
     pub boot: bool,
     pub endpoint_id: String,
     pub last_inform: u64,
+    pub acs_wake: Option<fttr_api::AcsWakeStatus>,
 }
 
 pub(crate) type DeviceObservations = BTreeMap<String, DeviceObservation>;
@@ -87,6 +88,7 @@ pub(crate) fn from_fixture(input: &serde_json::Value) -> DeviceObservations {
                     boot,
                     endpoint_id: string("endpoint_id"),
                     last_inform: row["last_inform"].as_u64().unwrap_or_default(),
+                    ..Default::default()
                 },
             )
         })
