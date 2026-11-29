@@ -128,34 +128,51 @@ fn populate_uci_config(status: &mut NpuStatus, config_path: &Path) {
     }
 }
 
-fn populate_ppe_config(status: &mut NpuStatus, ppe_debug_path: &Path) {
+fn populate_ppe_config(status: &mut NpuStatus, ppe_debug_path: &Path) -> Option<bool> {
+    let mut flow_stats_enabled = None;
     if let Ok(ppe_cfg) = fs::read_to_string(ppe_debug_path.join("config")) {
         status.engine_attached = ppe_cfg.lines().any(|l| l.trim() == "npu_attached: 1");
         status.engine_valid = ppe_cfg
             .lines()
             .any(|l| matches!(l.trim(), "npu_attached: 0" | "npu_attached: 1"));
+        flow_stats_enabled = ppe_cfg.lines().find_map(|l| match l.trim() {
+            "flow_stats_enabled: 0" => Some(false),
+            "flow_stats_enabled: 1" => Some(true),
+            _ => None,
+        });
     }
     if !status.engine_valid {
         status
             .errors
             .push("PPE config: missing or invalid npu_attached".into());
     }
+    flow_stats_enabled
 }
 
-fn populate_ppe_flows(status: &mut NpuStatus, ppe_debug_path: &Path) {
+fn populate_ppe_flows(
+    status: &mut NpuStatus,
+    ppe_debug_path: &Path,
+    flow_stats_enabled: Option<bool>,
+) {
+    let counters_disabled = flow_stats_enabled == Some(false);
+    let legacy_direction_only = flow_stats_enabled.is_none()
+        && status.admission_model == Some(NpuAdmissionModel::DirectionOnly);
     if let Ok(bind_content) = fs::read_to_string(ppe_debug_path.join("bind")) {
         status.flows_valid = true;
-        status.counters_valid = true;
+        status.counters_valid = !counters_disabled;
         for line in bind_content.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            if let Some(entry) = parse_ppe_entry(line) {
+            if let Some(mut entry) = parse_ppe_entry(line) {
                 if entry.state != "BND" {
                     status.flows_valid = false;
                     continue;
                 }
+                // Older DirectionOnly kernels print zero placeholders without a capability bit.
+                entry.counters_valid &= !(counters_disabled
+                    || (legacy_direction_only && entry.packets == 0 && entry.bytes == 0));
                 status.counters_valid &= entry.counters_valid;
                 match (
                     status.total_packets.checked_add(entry.packets),
@@ -178,9 +195,11 @@ fn populate_ppe_flows(status: &mut NpuStatus, ppe_debug_path: &Path) {
         status.errors.push("PPE bind: read or parse failed".into());
     }
     if !status.counters_valid {
-        status
-            .errors
-            .push("PPE counters: unavailable, invalid or overflowing".into());
+        status.errors.push(if counters_disabled {
+            "PPE counters: disabled in kernel".into()
+        } else {
+            "PPE counters: unavailable, invalid or overflowing".into()
+        });
     }
     status.total_packets_exact = status.total_packets.to_string();
     status.total_bytes_exact = status.total_bytes.to_string();
@@ -252,7 +271,7 @@ pub fn status_from(
     let mut status = new_status(NpuAdmissionModel::PortMask);
 
     populate_uci_config(&mut status, config_path);
-    populate_ppe_config(&mut status, ppe_debug_path);
+    let flow_stats_enabled = populate_ppe_config(&mut status, ppe_debug_path);
 
     if let Ok(val) = fs::read_to_string(module_params_path.join("bridge_offload_mask")) {
         if let Ok(mask) = val.trim().parse::<u16>() {
@@ -300,7 +319,7 @@ pub fn status_from(
             .push("bridge_offload_debug: read or parse failed".into());
     }
 
-    populate_ppe_flows(&mut status, ppe_debug_path);
+    populate_ppe_flows(&mut status, ppe_debug_path, flow_stats_enabled);
     status
 }
 
@@ -314,7 +333,7 @@ pub fn status_from_direction_only(
     let mut status = new_status(NpuAdmissionModel::DirectionOnly);
 
     populate_uci_config(&mut status, config_path);
-    populate_ppe_config(&mut status, ppe_debug_path);
+    let flow_stats_enabled = populate_ppe_config(&mut status, ppe_debug_path);
 
     if let Ok(val) = fs::read_to_string(airoha_params_path.join("fttr_offload_directions")) {
         if let Ok(mask) = val.trim().parse::<u8>() {
@@ -346,7 +365,7 @@ pub fn status_from_direction_only(
         }
     }
 
-    populate_ppe_flows(&mut status, ppe_debug_path);
+    populate_ppe_flows(&mut status, ppe_debug_path, flow_stats_enabled);
     status
 }
 
@@ -529,13 +548,32 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(s.active_ports, vec!["fttr1", "fttr2"]);
 
+        fs::write(
+            ppe_dir.join("bind"),
+            "003b0 BND IPv4 5T orig=192.0.2.1:1->192.0.2.2:2 packets=0 bytes=0\n",
+        )
+        .unwrap();
+        for (config, valid) in [
+            ("npu_attached: 1\n", false),
+            ("npu_attached: 1\nflow_stats_enabled: 0\n", false),
+            ("npu_attached: 1\nflow_stats_enabled: 1\n", true),
+        ] {
+            fs::write(ppe_dir.join("config"), config).unwrap();
+            let s = status_from_direction_only(&cfg_path, &ppe_dir, &airoha_dir, &net_dir);
+            assert!(s.flows_valid);
+            assert_eq!(s.bound_entries, 1);
+            assert_eq!(s.bound_flows[0].counters_valid, valid);
+            assert_eq!(s.counters_valid, valid);
+        }
+
         fs::write(airoha_dir.join("fttr_offload_directions"), "9\n").unwrap();
         let bad = status_from_direction_only(&cfg_path, &ppe_dir, &airoha_dir, &net_dir);
         assert!(!bad.direction_mask_valid);
-        assert!(bad
-            .errors
-            .iter()
-            .any(|e| e.contains("fttr_offload_directions")));
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.contains("fttr_offload_directions"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
