@@ -1145,7 +1145,7 @@ pub(crate) fn status_snapshot(
         services,
         (&devices, provisioning),
         crate::platform::status::Hardware {
-            switch_port_count: super::active_resources().onu_ids.len() as u8,
+            downstream: network::status(),
             // initialize_hardware publishes the session-enforced pin set to the
             // engine, so the pinning report distinguishes the enforced set from
             // the desired configuration (pending_restart on divergence) instead
@@ -1493,7 +1493,7 @@ fn ipc_handler(
 ) -> impl Fn(UnixStream, &str) + Send + Sync + 'static {
     move |mut stream, line| {
         if line == "BRIDGE SETUP" {
-            let response = match network::setup_bridge(super::active_resources(), "br-lan") {
+            let response = match network::setup_bridge() {
                 Ok(()) => serde_json::json!({"status": "success"}),
                 Err(error) => serde_json::json!({"status": "error", "error": error.to_string()}),
             };
@@ -1819,6 +1819,13 @@ async fn run_async(platform: PlatformContext) {
 
     let hardware_ready = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
+    network::start(
+        network::PortActivation::OpticalGate,
+        super::active_resources(),
+        super::vport::is_downstream_port,
+        hardware_ready.clone(),
+        stopping.clone(),
+    );
     let (optical_requests, optical_receiver) = mpsc::sync_channel(2);
     let shutdown_client = OpticalClient {
         platform,

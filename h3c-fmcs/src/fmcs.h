@@ -113,12 +113,9 @@ enum fmcs_fpga_status {
 
 #define FMCS_MAX_FTTR_PORTS 16
 
-/* Number of downstream fttrX netdevs actually created at probe time.
- * This is the knob for how many FTTR ports exist in the system; it must be
- * >= 1 and <= FMCS_MAX_FTTR_PORTS. Slots beyond N stay NULL and every loop
- * already guards on a non-NULL dev. Build-time constant, no runtime change. */
+/* Number of downstream fttrX netdevs created at probe time. */
 #ifndef FMCS_ACTIVE_FTTR_PORTS
-#define FMCS_ACTIVE_FTTR_PORTS 2
+#define FMCS_ACTIVE_FTTR_PORTS FMCS_MAX_FTTR_PORTS
 #endif
 #if FMCS_ACTIVE_FTTR_PORTS < 1 || FMCS_ACTIVE_FTTR_PORTS > FMCS_MAX_FTTR_PORTS
 #error "FMCS_ACTIVE_FTTR_PORTS must be between 1 and FMCS_MAX_FTTR_PORTS"

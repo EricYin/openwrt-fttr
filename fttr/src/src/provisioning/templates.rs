@@ -183,6 +183,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     // Share its validation so config check and optical startup accept the same input.
     crate::optical::settings_from_view(view).map_err(|error| error.to_string())?;
     crate::optical::calibration_from_view(view).map_err(|error| error.to_string())?;
+    crate::platform::openwrt::network::validate_config(view)?;
     let all = config::sections_from_view(view)?;
     let fiberhome: Vec<_> = all.iter().filter(|(_, s)| s.kind == "fiberhome").collect();
     if fiberhome.len() > 1 || fiberhome.first().is_some_and(|(id, _)| id != "fiberhome") {
@@ -205,22 +206,6 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     if let Some((_, s)) = fiberhome.first() {
         if !matches!(s.get("rx_snapshot"), "" | "0" | "1" | "false" | "true") {
             return Err("fiberhome rx_snapshot must be 0 or 1".into());
-        }
-    }
-    // H3C HM2004-DU local port count: one named `h3c` section, lan_ports 1..=16.
-    // Kept as a listener-style option (like fiberhome) so it never gates
-    // business sync.
-    let h3c: Vec<_> = all.iter().filter(|(_, s)| s.kind == "h3c").collect();
-    if h3c.len() > 1 || h3c.first().is_some_and(|(id, _)| id != "h3c") {
-        return Err("h3c requires one named h3c section".into());
-    }
-    if let Some((_, s)) = h3c.first() {
-        let value = s.get("lan_ports");
-        if !value.is_empty() {
-            match value.parse::<u8>() {
-                Ok(n) if (1..=16).contains(&n) => {}
-                _ => return Err("h3c lan_ports must be 1..16".into()),
-            }
         }
     }
     if all.iter().filter(|(_, s)| s.kind == "management").count() > 1 {
@@ -249,6 +234,10 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     let acs_bridge = parse_acs_bridge(&all)?;
     // Validate every template, including ones not assigned to a group yet.
     for (id, s) in &all {
+        if s.kind == "downstream" {
+            // The same parser already validated the complete host bridge policy.
+            continue;
+        }
         if !matches!(
             s.kind.as_str(),
             "optical"
@@ -268,13 +257,11 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 | "acs_redirect"
                 | "omci_auth"
                 | "fiberhome"
-                | "h3c"
         ) {
             return Err(format!("unsupported section: {}", s.kind));
         }
         let allowed: &[&str] = match s.kind.as_str() {
             "fiberhome" => &["onu_count", "rx_snapshot"],
-            "h3c" => &["lan_ports"],
             "mqtt_bridge" => &["enabled"],
             "acs_bridge" => &["enabled", "management_gateway"],
             "acs_redirect" => &[
@@ -670,7 +657,10 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     let mut canonical = String::new();
     let mut business_canonical = String::new();
     for (id, s) in &all {
-        if !matches!(s.kind.as_str(), "optical" | "calibration" | "fiberhome" | "h3c") {
+        if !matches!(
+            s.kind.as_str(),
+            "optical" | "calibration" | "fiberhome" | "downstream"
+        ) {
             let mut business = s.clone();
             if business.kind == "device" {
                 business.options.remove("onu_id");
@@ -678,7 +668,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             canonical_section(&mut canonical, id, &business);
             if !matches!(
                 business.kind.as_str(),
-                "management" | "acs" | "omci_auth" | "mqtt_bridge" | "acs_bridge" | "acs_redirect" | "h3c"
+                "management" | "acs" | "omci_auth" | "mqtt_bridge" | "acs_bridge" | "acs_redirect"
             ) {
                 if business.kind == "device" {
                     business.options.retain(|key, _| {
@@ -774,6 +764,21 @@ mod tests {
             );
         }
         assert!(super::compile("config fiberhome 'other'\n option onu_count '32'\n").is_err());
+    }
+
+    #[test]
+    fn downstream_bridge_is_independent_of_provisioning_revisions() {
+        let default = super::compile("").unwrap();
+        let configured = super::compile(
+            "config downstream 'downstream'\noption bridge 'br-fttr'\noption bridge_ports '2'\n",
+        )
+        .unwrap();
+        assert_eq!(default.revision, configured.revision);
+        assert_eq!(default.business_revision(), configured.business_revision());
+        assert!(
+            super::compile("config downstream 'downstream'\noption bridge_ports '129'\n").is_err()
+        );
+        assert!(super::compile("config h3c 'h3c'\noption lan_ports '2'\n").is_err());
     }
 
     #[test]

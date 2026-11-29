@@ -22,9 +22,13 @@ pub(crate) fn snapshot(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let switch_ports = (1..=hardware.switch_port_count)
-        .map(|port| {
-            let interface = format!("fttr{port}");
+    let switch_ports = hardware
+        .downstream
+        .iter()
+        .flat_map(|status| &status.ports)
+        .map(|downstream| {
+            let port = downstream.number;
+            let interface = downstream.interface.clone();
             let onu = engine.active_onus.iter().find(|onu| onu.onu_id == port - 1);
             let carrier = onu.is_some_and(|onu| onu.state == OnuState::O5Operation)
                 && fs::read_to_string(format!("/sys/class/net/{interface}/carrier"))
@@ -235,6 +239,7 @@ pub(crate) fn snapshot(
         pon_mac: hardware.pon_mac,
         optical_transceiver: hardware.optical_transceiver,
         switch_ports,
+        downstream: hardware.downstream,
         sub_gateways,
         telemetry_gateways,
         npu: hardware.npu,
@@ -242,7 +247,7 @@ pub(crate) fn snapshot(
 }
 
 pub(crate) struct Hardware {
-    pub switch_port_count: u8,
+    pub downstream: Option<fttr_api::DownstreamStatus>,
     pub supports_pinning: bool,
     pub ranging_source: fn(u8) -> String,
     pub has_pon_mac_fec: bool,
