@@ -1,6 +1,7 @@
 use super::{command, command_transport};
 use crate::mqtt::session::CommandSession;
 use crate::mqtt_identity::{Registry, Selection};
+use command_transport::PublicationState;
 pub use fttr_api::HlOperation as SelectedResult;
 use std::{
     io,
@@ -81,14 +82,35 @@ pub async fn execute_async(
         )
     };
     save(&intent)?;
-    let result = execute_transaction_async(&transaction, selection, script, timeout).await?;
-    if result.binding_current
-        && result.result.status == command::CommandStatus::Executed
-        && result.result.exit_code == Some(0)
-    {
-        crate::provisioning::storage::remove_registry(&path).map_err(io::Error::other)?;
+    let outcome = execute_request_async(
+        &transaction,
+        selection,
+        command::request_id(),
+        script,
+        timeout,
+    )
+    .await;
+    finish_external(&path, outcome)
+}
+
+fn finish_external(
+    path: &str,
+    outcome: Result<(SelectedResult, PublicationState), (io::Error, PublicationState)>,
+) -> io::Result<SelectedResult> {
+    // A correlated terminal reply settles dispatch even if the script failed.
+    // After enqueue, loss of the reply does not prove the script stopped.
+    let settled = match &outcome {
+        Ok((reply, _)) => {
+            reply.binding_current
+                && reply.result.status == command::CommandStatus::Executed
+                && reply.result.exit_code.is_some()
+        }
+        Err((_, publication)) => *publication == PublicationState::NotEnqueued,
+    };
+    if settled {
+        crate::provisioning::storage::remove_registry(path).map_err(io::Error::other)?;
     }
-    Ok(result)
+    outcome.map(|(reply, _)| reply).map_err(|(error, _)| error)
 }
 
 pub(super) fn ensure_no_pending(serial: &str) -> io::Result<()> {
@@ -141,10 +163,7 @@ pub(super) async fn execute_request_async(
     request_id: String,
     script: &str,
     timeout: Duration,
-) -> Result<
-    (SelectedResult, command_transport::PublicationState),
-    (io::Error, command_transport::PublicationState),
-> {
+) -> Result<(SelectedResult, PublicationState), (io::Error, PublicationState)> {
     execute_at_async(
         "127.0.0.1:1883".parse().unwrap(),
         crate::mqtt_identity::shared(),
@@ -191,11 +210,10 @@ async fn execute_at_async(
     timeout: Duration,
     clock: impl Fn() -> u64,
     transaction: Option<&command::Transaction>,
-) -> Result<(SelectedResult, command_transport::PublicationState), command_transport::TransportError>
-{
+) -> Result<(SelectedResult, PublicationState), command_transport::TransportError> {
     let not_enqueued = |error| command_transport::TransportError {
         error,
-        publication: command_transport::PublicationState::NotEnqueued,
+        publication: PublicationState::NotEnqueued,
     };
     let target = registry
         .lock()
@@ -281,6 +299,72 @@ mod tests {
             crate::provisioning::storage::write_atomic(&path, b"{\"pending\":false}", true)
                 .unwrap();
             ensure_no_pending(serial).unwrap();
+        }
+    }
+
+    #[test]
+    fn external_intent_settles_only_on_current_terminal_reply_or_no_enqueue() {
+        use crate::provisioning::{runtime_store::Record, storage};
+        use command::CommandStatus;
+
+        let serial = "TEST00000018";
+        let path = Record::External.path(serial);
+        let reply = |status, exit_code, binding_current| SelectedResult {
+            target: fttr_api::MqttSource {
+                mqtt_mac: "020000000018".into(),
+                optical_sn: Some(serial.into()),
+                onu_id: Some(8),
+                binding_generation: "fixture".into(),
+                last_seen: 100,
+                reason: "ready".into(),
+            },
+            result: command::CommandResult {
+                target: "020000000018".into(),
+                status,
+                request_id: Some("fixture".into()),
+                exit_code,
+                output: None,
+                output_truncated: false,
+                error: None,
+            },
+            binding_current,
+        };
+
+        for (status, code, current, settled) in [
+            (CommandStatus::Executed, Some(0), true, true),
+            (CommandStatus::Executed, Some(7), true, true),
+            (CommandStatus::Executed, Some(7), false, false),
+            (CommandStatus::Executed, None, true, false),
+            (CommandStatus::Timeout, None, true, false),
+        ] {
+            storage::write_atomic(&path, b"{\"pending\":true}", true).unwrap();
+            let result = finish_external(
+                &path,
+                Ok((
+                    reply(status, code, current),
+                    PublicationState::FlushConfirmed,
+                )),
+            )
+            .unwrap();
+            assert_eq!(result.result.status, status);
+            assert_eq!(result.result.exit_code, code);
+            assert_eq!(ensure_no_pending(serial).is_ok(), settled);
+        }
+
+        for (publication, settled) in [
+            (PublicationState::Enqueued, false),
+            (PublicationState::FlushConfirmed, false),
+            (PublicationState::NotEnqueued, true),
+        ] {
+            storage::write_atomic(&path, b"{\"pending\":true}", true).unwrap();
+            let error = io::Error::new(io::ErrorKind::ConnectionReset, "fixture transport error");
+            assert_eq!(
+                finish_external(&path, Err((error, publication)))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            assert_eq!(ensure_no_pending(serial).is_ok(), settled);
         }
     }
 
