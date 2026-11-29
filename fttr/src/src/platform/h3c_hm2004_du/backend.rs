@@ -37,10 +37,14 @@ impl PlatformBackend for Hm2004Du {
             downstream_fec: true,
         }
     }
-    fn transport(&self, id: u8) -> io::Result<Box<dyn OmciTransport>> {
+    fn transport(&self, id: u8, _epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>> {
         Ok(Box::new(omci::fmcs::FmcsTransport::open(id)?))
     }
-    fn management_lease(&self, id: u8) -> io::Result<Box<dyn ManagementLease>> {
+    fn management_lease(
+        &self,
+        id: u8,
+        _epoch: Option<u64>,
+    ) -> io::Result<Box<dyn ManagementLease>> {
         Ok(Box::new(omci::leases::StockOmccLease::open(id)?))
     }
     fn channel(&self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
@@ -49,7 +53,7 @@ impl PlatformBackend for Hm2004Du {
     fn exchange_channel(&self, id: u8, channel: u16) -> io::Result<u16> {
         fmcs::exchange_omci_channel(id, channel)
     }
-    fn send_ploam(&self, frame: &PloamFrame) -> io::Result<()> {
+    fn send_ploam(&self, frame: &PloamFrame, _epoch: Option<u64>) -> io::Result<()> {
         fmcs::send_ploam_msg(&frame.to_bytes())
     }
     fn run(&self, platform: PlatformContext) -> Result<(), SelectionError> {
@@ -62,7 +66,7 @@ impl PlatformBackend for Hm2004Du {
     fn health_diagnostic(&self, platform: PlatformContext) -> io::Result<()> {
         health::diagnostic(platform)
     }
-    fn revoke_business(&self, id: u8) -> io::Result<()> {
+    fn revoke_business(&self, id: u8, _epoch: Option<u64>) -> io::Result<()> {
         fmcs::set_fttr_carrier(u32::from(id), false)
     }
     fn watch(

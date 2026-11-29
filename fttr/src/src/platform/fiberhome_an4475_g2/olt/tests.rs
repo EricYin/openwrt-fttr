@@ -990,7 +990,7 @@ fn receive_and_ack_failures_preserve_unrelated_frames_and_alarms() {
 #[test]
 fn reused_slot_rejects_the_old_generation_even_for_the_same_serial() {
     use crate::controller::service::State;
-    use crate::platform::fiberhome_an4475_g2::runtime::live_registration;
+    use crate::platform::fiberhome_an4475_g2::runtime::{checked_epoch, live_registration};
     let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
     session.initialize(&mut no_sleep).unwrap();
     let onu = active_onu(0, *b"TEST\x00\x00\x00\x44");
@@ -1012,6 +1012,7 @@ fn reused_slot_rejects_the_old_generation_even_for_the_same_serial() {
     assert!(live_registration(&session, 0, serial, 3, &states).is_err());
     session.publish_registration(0, 4);
     assert_ne!(session.registration_epoch(0), Some(first_epoch));
+    assert!(checked_epoch(&session, 0, Some(first_epoch)).is_err());
     assert!(live_registration(&session, 0, serial, 3, &states).is_err());
     states.get_mut(&0).unwrap().generation = 4;
     assert!(live_registration(&session, 0, serial, 4, &states).is_ok());

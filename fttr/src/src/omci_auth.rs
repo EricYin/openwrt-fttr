@@ -105,9 +105,7 @@ fn registry() -> &'static Mutex<Registry> {
 /// offloaded business forwarding; OMCC stays available for reads and authentication.
 pub(crate) fn configure(config: &Config) -> Result<(), String> {
     let mut r = registry().lock().unwrap();
-    configure_registry(&mut r, config, |id, platform| {
-        platform.backend().revoke_business(id)
-    })
+    configure_registry(&mut r, config, |id, platform| platform.revoke_business(id))
 }
 fn configure_registry(
     r: &mut Registry,
@@ -139,7 +137,7 @@ fn configure_registry(
 pub(crate) fn forget(id: u8) {
     if let Some(grant) = registry().lock().unwrap().grants.remove(&id) {
         grant.token.store(true, Ordering::Release);
-        let _ = grant.platform.backend().revoke_business(id);
+        let _ = grant.platform.revoke_business(id);
     }
 }
 fn permitted(g: &Grant) -> bool {
@@ -216,6 +214,12 @@ pub(crate) fn authenticate(
         .ok_or_else(|| io::Error::other("OMCI authentication identity unavailable"))?;
     let policy = {
         let mut r = registry().lock().unwrap();
+        if token.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "OMCI authentication invalidated",
+            ));
+        }
         let policy = r
             .config
             .as_ref()
@@ -251,7 +255,7 @@ pub(crate) fn authenticate(
     let result = (|| {
         // Also retire forwarding left by an earlier daemon/registration before
         // exchanging credentials. A new grant must never inherit carrier.
-        platform.backend().revoke_business(id)?;
+        platform.revoke_business(id)?;
         let exchange = (|| {
             let _lock = crate::platform::openwrt::onu_lock::lock_onu(id)?;
             let mut session = OmciSession::new(platform.transport(id)?);

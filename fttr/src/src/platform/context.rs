@@ -14,6 +14,7 @@ use std::io;
 #[derive(Clone, Copy, Debug)]
 pub struct PlatformContext {
     backend: &'static dyn PlatformBackend,
+    registration: Option<(u8, u64)>,
 }
 
 pub trait ManagementLease {
@@ -53,7 +54,10 @@ impl PlatformContext {
             .resources()
             .validate()
             .map_err(|reason| SelectionError::InvalidResources(backend.descriptor().id, reason))?;
-        Ok(Self { backend })
+        Ok(Self {
+            backend,
+            registration: None,
+        })
     }
     pub fn detect() -> Result<Self, SelectionError> {
         Self::resolve(super::runtime::detect()?)
@@ -91,13 +95,38 @@ impl PlatformContext {
         self.backend
     }
 
+    /// Capture the hardware registration before launching a service worker.
+    pub(crate) fn for_registration(mut self, id: u8) -> io::Result<Self> {
+        self.resources().onu(id)?;
+        if self.registration.is_none() {
+            self.registration = self
+                .backend
+                .registration_epoch(id)?
+                .map(|epoch| (id, epoch));
+        } else {
+            self.epoch_for(id)?;
+        }
+        Ok(self)
+    }
+
+    fn epoch_for(self, id: u8) -> io::Result<Option<u64>> {
+        match self.registration {
+            Some((owner, epoch)) if owner == id => Ok(Some(epoch)),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "operation targets a different ONU",
+            )),
+            None => Ok(None),
+        }
+    }
+
     pub fn transport(self, id: u8) -> io::Result<Transport> {
         self.resources().onu(id)?;
-        Ok(Transport(self.backend.transport(id)?))
+        Ok(Transport(self.backend.transport(id, self.epoch_for(id)?)?))
     }
     pub fn management_lease(self, id: u8) -> io::Result<Box<dyn ManagementLease>> {
         self.resources().onu(id)?;
-        self.backend.management_lease(id)
+        self.backend.management_lease(id, self.epoch_for(id)?)
     }
     pub fn channel(self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
         self.resources().onu(id)?;
@@ -108,7 +137,12 @@ impl PlatformContext {
         self.backend.exchange_channel(id, channel)
     }
     pub fn send_ploam(self, frame: &PloamFrame) -> io::Result<()> {
-        self.backend.send_ploam(frame)
+        self.backend
+            .send_ploam(frame, self.epoch_for(frame.onu_id)?)
+    }
+
+    pub(crate) fn revoke_business(self, id: u8) -> io::Result<()> {
+        self.backend.revoke_business(id, self.epoch_for(id)?)
     }
 }
 

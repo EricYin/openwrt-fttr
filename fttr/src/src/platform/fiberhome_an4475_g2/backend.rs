@@ -38,12 +38,16 @@ impl PlatformBackend for An4475G2 {
         }
     }
 
-    fn transport(&self, id: u8) -> io::Result<Box<dyn OmciTransport>> {
-        Ok(Box::new(runtime::FslOmciTransport::new(id)?))
+    fn registration_epoch(&self, id: u8) -> io::Result<Option<u64>> {
+        runtime::open_epoch(id, None).map(Some)
     }
 
-    fn management_lease(&self, id: u8) -> io::Result<Box<dyn ManagementLease>> {
-        Ok(Box::new(runtime::FslManagementLease::open(id)?))
+    fn transport(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>> {
+        Ok(Box::new(runtime::FslOmciTransport::new(id, epoch)?))
+    }
+
+    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>> {
+        Ok(Box::new(runtime::FslManagementLease::open(id, epoch)?))
     }
 
     fn channel(&self, _id: u8, _channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
@@ -54,12 +58,12 @@ impl PlatformBackend for An4475G2 {
         Ok(channel)
     }
 
-    fn send_ploam(&self, frame: &PloamFrame) -> io::Result<()> {
-        runtime::send_ploam(frame)
+    fn send_ploam(&self, frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()> {
+        runtime::send_ploam(frame, epoch)
     }
 
-    fn revoke_business(&self, id: u8) -> io::Result<()> {
-        runtime::revoke_business(id)
+    fn revoke_business(&self, id: u8, epoch: Option<u64>) -> io::Result<()> {
+        runtime::revoke_business_for_epoch(id, epoch)
     }
 
     fn watch(

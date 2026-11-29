@@ -94,10 +94,10 @@ impl Services {
         }
     }
     pub fn stop(&mut self, id: u8) {
-        crate::omci_auth::forget(id);
         if let Some(token) = self.tokens.remove(&id) {
             token.store(true, Ordering::Release);
         }
+        crate::omci_auth::forget(id);
         if let Some(state) = self.states.lock().unwrap().get_mut(&id) {
             state.phase = BusinessPhase::Offline;
             state.mib = None;
@@ -128,6 +128,13 @@ impl Services {
     }
     pub fn start(&mut self, id: u8, vendor: String) {
         self.stop(id);
+        let platform = match self.platform.for_registration(id) {
+            Ok(platform) => platform,
+            Err(error) => {
+                eprintln!("[-] ONU {id}: cannot bind service worker to registration: {error}");
+                return;
+            }
+        };
         let generation = self
             .states
             .lock()
@@ -147,7 +154,6 @@ impl Services {
         let token = Arc::new(AtomicBool::new(false));
         self.tokens.insert(id, token.clone());
         let states = self.states.clone();
-        let platform = self.platform;
         let _ = thread::Builder::new()
             .name(format!("onu-{id}-svc"))
             .stack_size(256 * 1024)
