@@ -268,14 +268,20 @@ pub fn clear_interrupt<B: Bus>(fsl: &mut Fsl<B>, kind: GponInterrupt) -> io::Res
 
 /// Polls status and mask registers, clears every unmasked pending interrupt in
 /// `fslstack_gpon_interrupt_dispatch` priority order, and returns the cleared events.
-pub fn poll_and_clear_pending<B: Bus>(fsl: &mut Fsl<B>) -> io::Result<Vec<GponInterrupt>> {
+pub fn poll_and_clear_pending<B: Bus>(
+    fsl: &mut Fsl<B>,
+    mut on_clear_error: impl FnMut(GponInterrupt, io::Error),
+) -> io::Result<Vec<GponInterrupt>> {
     let status = read_status(fsl)?;
     let mask = read_mask(fsl)?;
-    let pending = status.dispatch_list(mask);
-    for &kind in &pending {
-        clear_interrupt(fsl, kind)?;
+    let mut acknowledged = Vec::new();
+    for kind in status.dispatch_list(mask) {
+        match clear_interrupt(fsl, kind) {
+            Ok(()) => acknowledged.push(kind),
+            Err(error) => on_clear_error(kind, error),
+        }
     }
-    Ok(pending)
+    Ok(acknowledged)
 }
 
 /// Reads one 128-bit per-ONU alarm bitmap register

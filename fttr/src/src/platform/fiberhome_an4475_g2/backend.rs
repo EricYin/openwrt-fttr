@@ -39,7 +39,7 @@ impl PlatformBackend for An4475G2 {
     }
 
     fn transport(&self, id: u8) -> io::Result<Box<dyn OmciTransport>> {
-        Ok(Box::new(runtime::FslOmciTransport::new(id)))
+        Ok(Box::new(runtime::FslOmciTransport::new(id)?))
     }
 
     fn management_lease(&self, id: u8) -> io::Result<Box<dyn ManagementLease>> {

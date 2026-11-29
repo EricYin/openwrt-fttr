@@ -47,20 +47,14 @@ const NNI_INTERFACE: &str = "fttr0";
 const SERIAL_NUMBER_ONU_MSG_ID: u8 = 1;
 const PLOAM_MSG_DYING_GASP: u8 = 3;
 
-fn deactivate_session_onu(session: &mut FslOltSession<Device>, id: u8) -> io::Result<bool> {
-    if session.onu(id).is_none() {
-        return Ok(false);
-    }
+fn cleanup_retired_onu(session: &mut FslOltSession<Device>, id: u8) -> io::Result<()> {
     let res = super::active_resources().onu(id)?;
     let max_onus = session.config().init.max_onu_id.min(128) as u8;
-    let extra_tconts = alloc_to_tcont(res.alloc_id, 0, max_onus, 0)
-        .map(|t| vec![t])
-        .unwrap_or_default();
-    session.deactivate_onu(id, &extra_tconts, &[res.gem_id], &mut |delay| {
+    let tcont = alloc_to_tcont(res.alloc_id, 0, max_onus, 0)?;
+    session.cleanup_retired_onu(id, &[tcont], &[res.gem_id], &mut |delay| {
         thread::sleep(delay);
         Ok(())
-    })?;
-    Ok(true)
+    })
 }
 
 /// Bounded owner-only readback, including the counter banks read by stock
@@ -102,6 +96,8 @@ struct FslRuntimeState {
     session: Mutex<Option<FslOltSession<Device>>>,
     omci_rx: Mutex<BTreeMap<u8, VecDeque<BaselineFrame>>>,
     cleanup_pending: AtomicBool,
+    revoke_failed: AtomicBool,
+    status: Mutex<Arc<StatusSample>>,
 }
 
 static RUNTIME: OnceLock<FslRuntimeState> = OnceLock::new();
@@ -111,6 +107,8 @@ fn runtime_state() -> &'static FslRuntimeState {
         session: Mutex::new(None),
         omci_rx: Mutex::new(BTreeMap::new()),
         cleanup_pending: AtomicBool::new(false),
+        revoke_failed: AtomicBool::new(false),
+        status: Mutex::default(),
     })
 }
 
@@ -128,20 +126,51 @@ fn with_session<T>(f: impl FnOnce(&mut FslOltSession<Device>) -> io::Result<T>) 
     f(session)
 }
 
+fn session_fault(session: &FslOltSession<Device>) -> Option<&'static str> {
+    session.bus().fault().or_else(|| {
+        (session.needs_reconciliation()
+            || session.has_pending_cleanup()
+            || runtime_state().revoke_failed.load(Ordering::Acquire))
+        .then_some("hardware state requires full reinitialization")
+    })
+}
+
+fn require_usable(session: &FslOltSession<Device>) -> io::Result<()> {
+    session_fault(session).map_or(Ok(()), |fault| Err(io::Error::other(fault)))
+}
+
 pub(crate) struct FslOmciTransport {
     onu_id: u8,
+    epoch: u64,
     deadline: Option<Instant>,
     request: Option<BaselineFrame>,
 }
 
 impl FslOmciTransport {
-    pub(crate) fn new(onu_id: u8) -> Self {
-        Self {
+    pub(crate) fn new(onu_id: u8) -> io::Result<Self> {
+        Ok(Self {
             onu_id,
+            epoch: open_epoch(onu_id)?,
             deadline: None,
             request: None,
-        }
+        })
     }
+
+    fn check_epoch(&self, session: Option<&FslOltSession<Device>>) -> io::Result<()> {
+        let session = session
+            .filter(|session| session.registration_epoch(self.onu_id) == Some(self.epoch))
+            .ok_or_else(registration_mismatch)?;
+        require_usable(session)
+    }
+}
+
+fn open_epoch(id: u8) -> io::Result<u64> {
+    with_session(|session| {
+        require_usable(session)?;
+        session
+            .registration_epoch(id)
+            .ok_or_else(registration_mismatch)
+    })
 }
 
 // A poll slice may expire after the irreversible submit write. Finish observing
@@ -214,6 +243,8 @@ impl OmciTransport for FslOmciTransport {
 
     fn send(&mut self, frame: &BaselineFrame) -> io::Result<()> {
         let bytes = frame.to_bytes();
+        let mut guard = lock_before(&runtime_state().session, self.deadline)?;
+        self.check_epoch(guard.as_ref())?;
         if self.request.as_ref().is_none_or(|previous| {
             previous.transaction_id != frame.transaction_id
                 || previous.message_type != frame.message_type
@@ -225,13 +256,7 @@ impl OmciTransport for FslOmciTransport {
                 queue.retain(|reply| !reply.answers(frame));
             }
         }
-        let mut guard = lock_before(&runtime_state().session, self.deadline)?;
-        let session = guard.as_mut().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                "FSL runtime session is not initialized",
-            )
-        })?;
+        let session = guard.as_mut().unwrap(); // Validated under the session lock.
         let mut checkpoint = OmciSendCheckpoint {
             preparation: self.deadline,
             completion: None,
@@ -253,6 +278,8 @@ impl OmciTransport for FslOmciTransport {
     }
 
     fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
+        let guard = lock_before(&runtime_state().session, self.deadline)?;
+        self.check_epoch(guard.as_ref())?;
         let mut queues = lock_before(&runtime_state().omci_rx, self.deadline)?;
         Ok(queues
             .get_mut(&self.onu_id)
@@ -370,6 +397,7 @@ mod omci_response_tests {
 
 pub(crate) struct FslManagementLease {
     onu_id: u8,
+    epoch: u64,
     disarmed: bool,
     business_modified: bool,
 }
@@ -384,6 +412,7 @@ impl FslManagementLease {
         }
         Ok(Self {
             onu_id,
+            epoch: open_epoch(onu_id)?,
             disarmed: false,
             business_modified: false,
         })
@@ -439,9 +468,13 @@ mod commit_tests {
     }
 }
 
-fn configure_business_datapath(onu_id: u8, floor_bytes: Option<u16>) -> io::Result<()> {
+fn configure_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>) -> io::Result<()> {
     let res = super::active_resources().onu(onu_id)?;
     with_session(|session| {
+        require_usable(session)?;
+        if session.registration_epoch(onu_id) != Some(epoch) {
+            return Err(registration_mismatch());
+        }
         let onu = session
             .onu(onu_id)
             .copied()
@@ -481,9 +514,9 @@ impl ManagementLease for FslManagementLease {
         // A read-only management lease must not revoke persistent business.
         self.business_modified = true;
         if bytes == 0 {
-            revoke_business(self.onu_id)
+            revoke_business_for_epoch(self.onu_id, Some(self.epoch))
         } else {
-            configure_business_datapath(self.onu_id, Some(bytes))
+            configure_business_datapath(self.onu_id, self.epoch, Some(bytes))
         }
     }
 
@@ -493,7 +526,7 @@ impl ManagementLease for FslManagementLease {
 
     fn disarm(&mut self) -> io::Result<()> {
         commit_business(&mut self.business_modified, &mut self.disarmed, || {
-            configure_business_datapath(self.onu_id, None)
+            configure_business_datapath(self.onu_id, self.epoch, None)
         })
     }
 }
@@ -501,7 +534,7 @@ impl ManagementLease for FslManagementLease {
 impl Drop for FslManagementLease {
     fn drop(&mut self) {
         if self.business_modified && !self.disarmed {
-            let _ = revoke_business(self.onu_id);
+            let _ = revoke_business_for_epoch(self.onu_id, Some(self.epoch));
         }
     }
 }
@@ -553,27 +586,59 @@ struct DatapathStageCommand {
     sequence: Option<u16>,
 }
 
+fn registration_mismatch() -> io::Error {
+    io::Error::other("ONU identity/registration generation mismatch")
+}
+
+fn registration_serial(raw: &[u8; 8]) -> String {
+    let [a, b, c, d] = raw[4..] else {
+        unreachable!()
+    };
+    format!(
+        "{}{:02X}{:02X}{:02X}{:02X}",
+        String::from_utf8_lossy(&raw[..4]),
+        a,
+        b,
+        c,
+        d
+    )
+}
+
+pub(super) fn live_registration<B: Bus>(
+    session: &FslOltSession<B>,
+    id: u8,
+    serial: &str,
+    generation: u64,
+    states: &BTreeMap<u8, service::State>,
+) -> io::Result<super::olt::ManagedOnu> {
+    if !session
+        .first_service_generation(id)
+        .is_some_and(|first| generation >= first)
+        || !states.get(&id).is_some_and(|state| {
+            state.generation == generation && state.phase != fttr_api::BusinessPhase::Offline
+        })
+    {
+        return Err(registration_mismatch());
+    }
+    session
+        .onu(id)
+        .copied()
+        .filter(|onu| {
+            onu.state == FslOnuState::Active && registration_serial(&onu.serial_number) == serial
+        })
+        .ok_or_else(registration_mismatch)
+}
+
 fn datapath_stage(
     cmd: DatapathStageCommand,
     states: &service::States,
 ) -> io::Result<serde_json::Value> {
-    if !crate::controller::attribute_probe::identity_current(
-        states,
-        cmd.onu_id,
-        &cmd.serial,
-        cmd.generation,
-    ) {
-        return Err(io::Error::other(
-            "ONU identity/registration generation mismatch",
-        ));
-    }
     let res = super::active_resources().onu(cmd.onu_id)?;
     with_session(|session| {
-        let onu = session
-            .onu(cmd.onu_id)
-            .copied()
-            .filter(|onu| onu.state == FslOnuState::Active)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ONU not active in FSL"))?;
+        // Hold the service generation stable until this transaction completes.
+        require_usable(session)?;
+        let states = states.lock().map_err(|_| registration_mismatch())?;
+        let onu = live_registration(session, cmd.onu_id, &cmd.serial, cmd.generation, &states)?;
         let max_onus = session.config().init.max_onu_id.min(128) as u8;
         let tcont = alloc_to_tcont(res.alloc_id, 0, max_onus, 0)?;
         let (losi_count, lofi_count) = session.alarm_counts(cmd.onu_id);
@@ -694,23 +759,7 @@ fn datapath_stage(
                 }))
             }
             DatapathStage::Revoke => {
-                configure_gem_port(session.fsl_mut(), onu.onu_index, 0, res.gem_id, false)?;
-                let disable_alloc = GdbaAllocConfig {
-                    tcont,
-                    onu_index: onu.onu_index,
-                    enable: false,
-                    fixed_bw: 0,
-                    assured_bw: 0,
-                    max_bw: 0,
-                    alloc_type: 0,
-                    priority: 0,
-                    weight: 0,
-                    ds_period: 0,
-                    ds_flag: false,
-                    ds_bw_flag: false,
-                    ds_tail_flag: false,
-                };
-                let _ = session.configure_tcont_alloc(&disable_alloc);
+                revoke_session_business(session, onu.onu_index, res.gem_id, tcont)?;
                 println!(
                     "[*] FSL staged revoke: onu={} gem={:#x} tcont={tcont}",
                     cmd.onu_id, res.gem_id
@@ -734,22 +783,10 @@ fn pon_stats(
     cmd: fttr_api::PonStatsRequest,
     states: &service::States,
 ) -> io::Result<serde_json::Value> {
-    if !crate::controller::attribute_probe::identity_current(
-        states,
-        cmd.onu_id,
-        &cmd.serial,
-        cmd.generation,
-    ) {
-        return Err(io::Error::other(
-            "ONU identity/registration generation mismatch",
-        ));
-    }
     with_session(|session| {
-        let onu = session
-            .onu(cmd.onu_id)
-            .copied()
-            .filter(|onu| onu.state == FslOnuState::Active)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ONU not active in FSL"))?;
+        require_usable(session)?;
+        let states = states.lock().map_err(|_| registration_mismatch())?;
+        let onu = live_registration(session, cmd.onu_id, &cmd.serial, cmd.generation, &states)?;
         let snapshot = super::diagnostics::read_pon_stats(session.fsl_mut(), onu.onu_index)?;
         Ok(serde_json::json!({
             "status": "success",
@@ -763,33 +800,58 @@ fn pon_stats(
 /// Revokes only the ONU's business data GEM port and data T-CONT without
 /// deactivating the ONU's O5 registration or OMCC management channel.
 pub(crate) fn revoke_business(id: u8) -> io::Result<()> {
+    revoke_business_for_epoch(id, None)
+}
+
+fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
     let res = super::active_resources().onu(id)?;
     with_session(|session| {
+        if epoch.is_some() && session.registration_epoch(id) != epoch {
+            return Ok(()); // The departing registration is cleaned up by its owner.
+        }
         let Some(onu) = session.onu(id).copied() else {
             return Ok(());
         };
-        configure_gem_port(session.fsl_mut(), onu.onu_index, 0, res.gem_id, false)?;
+        require_usable(session)?;
         let max_onus = session.config().init.max_onu_id.min(128) as u8;
-        if let Ok(tcont) = alloc_to_tcont(res.alloc_id, 0, max_onus, 0) {
-            let disable_alloc = GdbaAllocConfig {
-                tcont,
-                onu_index: onu.onu_index,
-                enable: false,
-                fixed_bw: 0,
-                assured_bw: 0,
-                max_bw: 0,
-                alloc_type: 0,
-                priority: 0,
-                weight: 0,
-                ds_period: 0,
-                ds_flag: false,
-                ds_bw_flag: false,
-                ds_tail_flag: false,
-            };
-            let _ = session.configure_tcont_alloc(&disable_alloc);
-        }
-        Ok(())
+        let tcont = alloc_to_tcont(res.alloc_id, 0, max_onus, 0)?;
+        revoke_session_business(session, onu.onu_index, res.gem_id, tcont)
     })
+}
+
+fn revoke_session_business(
+    session: &mut FslOltSession<Device>,
+    onu_index: u16,
+    gem_id: u16,
+    tcont: u8,
+) -> io::Result<()> {
+    let gem = configure_gem_port(session.fsl_mut(), onu_index, 0, gem_id, false);
+    let alloc = session.configure_tcont_alloc(&GdbaAllocConfig {
+        tcont,
+        onu_index,
+        enable: false,
+        fixed_bw: 0,
+        assured_bw: 0,
+        max_bw: 0,
+        alloc_type: 0,
+        priority: 0,
+        weight: 0,
+        ds_period: 0,
+        ds_flag: false,
+        ds_bw_flag: false,
+        ds_tail_flag: false,
+    });
+    match (gem, alloc) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (gem, alloc) => {
+            runtime_state().revoke_failed.store(true, Ordering::Release);
+            let error = io::Error::other(format!(
+                "FSL business revoke failed: GEM={gem:?}; T-CONT={alloc:?}"
+            ));
+            eprintln!("[-] {error}");
+            Err(error)
+        }
+    }
 }
 
 struct RuntimeOptics<'a> {
@@ -851,7 +913,14 @@ impl OpticalBackend for RuntimeOptics<'_> {
                 enabled && settings.fec_enabled,
             ),
             || self.quiesce(),
-            |tx, fec| with_session(|session| session.fsl_mut().set_downstream(tx, fec)),
+            |tx, fec| {
+                with_session(|session| {
+                    if tx {
+                        require_usable(session)?;
+                    }
+                    session.fsl_mut().set_downstream(tx, fec)
+                })
+            },
         )?;
         if !calibrated {
             return Err(io::Error::other(
@@ -877,8 +946,29 @@ impl OpticalBackend for RuntimeOptics<'_> {
         if let Some(npu) = self.npu {
             npu.withdraw();
         }
-        self.services.stop_all();
         let mut errors = Vec::new();
+        let retired = match with_session(|session| {
+            let already_quarantined = session.has_pending_cleanup();
+            let ids = session.managed_ids();
+            for &id in &ids {
+                session.retire_onu(id);
+            }
+            if already_quarantined {
+                return Err(io::Error::other(
+                    "FSL session already has quarantined slots",
+                ));
+            }
+            Ok(ids)
+        }) {
+            Ok(ids) => ids,
+            Err(error) => {
+                errors.push(error.to_string());
+                Vec::new()
+            }
+        };
+        if let Ok(mut status) = runtime_state().status.lock() {
+            *status = Arc::default();
+        }
         // Software activation evidence must be withdrawn even if SPI inventory
         // or hardware deactivation fails. A frozen management queue is not O5.
         match self.engine.lock() {
@@ -894,29 +984,25 @@ impl OpticalBackend for RuntimeOptics<'_> {
             Ok(mut queues) => queues.clear(),
             Err(error) => errors.push(error.to_string()),
         }
-        let active: Vec<u8> =
-            match with_session(|session| Ok(session.active_onus().map(|onu| onu.onu_id).collect()))
-            {
-                Ok(active) => active,
-                Err(error) => {
-                    errors.push(error.to_string());
-                    Vec::new()
-                }
-            };
-        for id in active {
-            if let Err(error) =
-                with_session(|session| deactivate_session_onu(session, id).map(|_| ()))
-            {
-                errors.push(format!("ONU {id} deactivate: {error}"));
-            }
-        }
+        self.services.stop_all();
         if let Err(error) = super::vport::bring_all_ports_down() {
             errors.push(error.to_string());
         }
+        for id in retired {
+            if !self.ready {
+                break; // Fault shutdown relies on the next session's full hardware reset.
+            }
+            if let Err(error) = with_session(|session| cleanup_retired_onu(session, id)) {
+                errors.push(format!("ONU {id} deactivate: {error}"));
+                break;
+            }
+        }
         if errors.is_empty() {
-            runtime_state()
-                .cleanup_pending
-                .store(false, Ordering::Release);
+            if self.ready {
+                runtime_state()
+                    .cleanup_pending
+                    .store(false, Ordering::Release);
+            }
             Ok(())
         } else {
             Err(io::Error::other(errors.join("; ")))
@@ -940,6 +1026,9 @@ impl OpticalBackend for RuntimeOptics<'_> {
         }
         let settings = crate::optical::settings();
         let result = with_session(|session| {
+            if enabled {
+                require_usable(session)?;
+            }
             session.fsl_mut().set_downstream(
                 enabled && settings.downstream_tx_enabled,
                 enabled && settings.fec_enabled,
@@ -1110,28 +1199,14 @@ pub(crate) fn status_snapshot(
     services: &service::States,
     provisioning: fttr_api::SyncStatusReply,
 ) -> Result<fttr_api::StatusReply, i32> {
-    let ready = optics.hardware_ready.load(Ordering::Acquire);
-    // Same discipline as data_path: never wait for the session lock in the
-    // status path — a busy fsl-loop transaction (PLOAM/OMCI bursts, deactivate)
-    // would otherwise stall the single IPC STATUS worker. An unavailable
-    // sample beats blocking; committed state remains visible via pon_mac.
-    let (tx_enabled, onu_us_fec) = runtime_state()
-        .session
-        .try_lock()
-        .ok()
-        .and_then(|mut guard| {
-            guard.as_mut().map(|session| {
-                (
-                    session.fsl_mut().is_tx_enabled().ok(),
-                    session.read_onu_us_fec_states().unwrap_or_default(),
-                )
-            })
-        })
-        .unwrap_or((None, BTreeMap::new()));
     let calibration = super::calibration::info().application;
     let (measurements, measurement_evidence) = super::transceiver::snapshot();
     let devices = devices.lock().map_err(|_| UBUS_ERROR_INTERNAL)?;
     let engine = pon_engine.lock().map_err(|_| UBUS_ERROR_INTERNAL)?;
+    let status = status_sample();
+    let ready = optics.hardware_ready.load(Ordering::Acquire);
+    let sample = (ready && status.fresh()).then_some(status.as_ref());
+    let onu_us_fec = sample.map_or_else(BTreeMap::new, |sample| sample.onu_us_fec.clone());
     let phy_rate_uplink_gbps = if engine.active_onus.iter().any(|onu| {
         onu.state == crate::pon_engine::ploam::OnuState::O5Operation
             && onu.upstream_phy_rate_gbps == Some(2.488)
@@ -1154,7 +1229,7 @@ pub(crate) fn status_snapshot(
             ranging_source: |_| "FSL upstream ranging time / calculated EqD".into(),
             has_pon_mac_fec: true,
             onu_us_fec,
-            data_path,
+            data_path: &|id, serial, inventory| data_path(id, serial, inventory, sample),
             fpga_status: if ready { "ready" } else { "not_ready" }.into(),
             pon_mac: Some(crate::controller::pon_mac::snapshot()),
             optical_transceiver: fttr_api::OpticalTransceiverStatus {
@@ -1169,7 +1244,7 @@ pub(crate) fn status_snapshot(
                 laser_bias_current_ma: measurements[2],
                 temperature_celsius: measurements[0],
                 vcc_voltage: measurements[1],
-                tx_enabled,
+                tx_enabled: sample.and_then(|sample| sample.tx_enabled),
                 measurements: measurement_evidence,
             },
             npu: {
@@ -1188,10 +1263,133 @@ pub(crate) fn status_snapshot(
     ))
 }
 
+#[derive(Clone)]
 struct PortCounters {
     at: Instant,
+    epoch: u64,
+    serial: String,
     tx: Option<u64>,
     rx: Option<u64>,
+    tx_kbps: Option<f64>,
+    rx_kbps: Option<f64>,
+    measurements: fttr_api::Measurements,
+}
+
+const STATUS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const STATUS_MAX_AGE: Duration = Duration::from_secs(3);
+use super::initialization::defaults::{NNI_ETH_TPID_CFG, NNI_GEMPORT_OFFSET_CFG, VLAN_TYPE_CFG};
+
+#[derive(Clone, Default)]
+struct StatusSample {
+    at: Option<Instant>,
+    tx_enabled: Option<bool>,
+    onu_us_fec: BTreeMap<u8, bool>,
+    nni: [Option<u32>; 3],
+    ports: BTreeMap<u8, PortCounters>,
+}
+
+impl StatusSample {
+    fn fresh(&self) -> bool {
+        self.at.is_some_and(|at| at.elapsed() < STATUS_MAX_AGE)
+    }
+}
+
+fn status_sample() -> Arc<StatusSample> {
+    runtime_state()
+        .status
+        .lock()
+        .map(|sample| Arc::clone(&sample))
+        .unwrap_or_default()
+}
+
+fn forget_status_port(id: u8) {
+    if let Ok(mut sample) = runtime_state().status.lock() {
+        let sample = Arc::make_mut(&mut sample);
+        sample.ports.remove(&id);
+        sample.onu_us_fec.remove(&id);
+    }
+}
+
+fn refresh_status_sample() {
+    let at = Instant::now();
+    let Ok((tx_enabled, mut onu_us_fec, nni, live)) = with_session(|session| {
+        require_usable(session)?;
+        let live = session
+            .active_onus()
+            .filter_map(|onu| {
+                Some((
+                    onu.onu_id,
+                    session.registration_epoch(onu.onu_id)?,
+                    onu.serial_number,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let tx_enabled = session.fsl_mut().is_tx_enabled().ok();
+        let onu_us_fec = if live.is_empty() {
+            BTreeMap::new()
+        } else {
+            session.read_onu_us_fec_states().unwrap_or_default()
+        };
+        let nni = [NNI_ETH_TPID_CFG, VLAN_TYPE_CFG, NNI_GEMPORT_OFFSET_CFG]
+            .map(|address| session.fsl_mut().read_register(address).ok());
+        require_usable(session)?;
+        Ok((tx_enabled, onu_us_fec, nni, live))
+    }) else {
+        return;
+    };
+    let previous = status_sample();
+    let mut ports = BTreeMap::new();
+    for (id, epoch, serial) in live {
+        let Some(interface) = super::active_resources().interface(id) else {
+            continue;
+        };
+        let base = Path::new("/sys/class/net")
+            .join(interface)
+            .join("statistics");
+        let (tx, tx_ev) = read_sysfs_counter(&base.join("tx_bytes"));
+        let (rx, rx_ev) = read_sysfs_counter(&base.join("rx_bytes"));
+        let (_, tx_packets) = read_sysfs_counter(&base.join("tx_packets"));
+        let (_, rx_packets) = read_sysfs_counter(&base.join("rx_packets"));
+        let sampled_at = Instant::now();
+        let baseline = previous
+            .ports
+            .get(&id)
+            .filter(|sample| sample.epoch == epoch && sample.at.elapsed() < STATUS_MAX_AGE);
+        let rates = |current, prior, time| {
+            counter_rate_kbps(current, prior, sampled_at.duration_since(time))
+        };
+        ports.insert(
+            id,
+            PortCounters {
+                at: sampled_at,
+                epoch,
+                serial: registration_serial(&serial),
+                tx,
+                rx,
+                tx_kbps: baseline.and_then(|sample| rates(tx, sample.tx, sample.at)),
+                rx_kbps: baseline.and_then(|sample| rates(rx, sample.rx, sample.at)),
+                measurements: [
+                    ("tx_bytes", tx_ev),
+                    ("rx_bytes", rx_ev),
+                    ("tx_packets", tx_packets),
+                    ("rx_packets", rx_packets),
+                ]
+                .into_iter()
+                .map(|(key, evidence)| (key.into(), evidence))
+                .collect(),
+            },
+        );
+    }
+    onu_us_fec.retain(|id, _| ports.contains_key(id));
+    if let Ok(mut sample) = runtime_state().status.lock() {
+        *sample = Arc::new(StatusSample {
+            at: Some(at),
+            tx_enabled,
+            onu_us_fec,
+            nni,
+            ports,
+        });
+    }
 }
 
 fn read_sysfs_counter(path: &Path) -> (Option<u64>, fttr_api::MeasurementEvidence) {
@@ -1247,8 +1445,8 @@ fn data_path(
     id: u8,
     registration: &str,
     inventory: Option<fttr_api::OnuOmciInventory>,
+    sample: Option<&StatusSample>,
 ) -> fttr_api::DataPathStatus {
-    static SAMPLES: OnceLock<Mutex<BTreeMap<String, PortCounters>>> = OnceLock::new();
     let interface = super::active_resources()
         .interface(id)
         .unwrap_or("unmapped")
@@ -1256,45 +1454,38 @@ fn data_path(
     let base = Path::new("/sys/class/net")
         .join(&interface)
         .join("statistics");
-    let mut measurements = fttr_api::Measurements::new();
+    let port = sample
+        .and_then(|sample| sample.ports.get(&id))
+        .filter(|port| port.serial == registration && port.at.elapsed() < STATUS_MAX_AGE);
+    let mut measurements = port.map(|p| p.measurements.clone()).unwrap_or_default();
+    for (name, unit) in [
+        ("tx_bytes", "bytes"),
+        ("rx_bytes", "bytes"),
+        ("tx_packets", "packets"),
+        ("rx_packets", "packets"),
+    ] {
+        let evidence = measurements.entry(name.into()).or_insert_with(|| {
+            fttr_api::MeasurementEvidence::unavailable(
+                base.join(name).display().to_string(),
+                unit,
+                "no_fresh_registration_sample",
+            )
+        });
+        evidence.age_seconds = port.map(|port| port.at.elapsed().as_secs());
+    }
     measurements.insert(
         "interface_scope".into(),
         fttr_api::MeasurementEvidence::observed("FSL 802.1ad VPORT", "scope", "per_onu_vport"),
     );
-    let (tx_bytes, tx_ev) = read_sysfs_counter(&base.join("tx_bytes"));
-    let (rx_bytes, rx_ev) = read_sysfs_counter(&base.join("rx_bytes"));
-    let (_tx_packets, tx_pkts_ev) = read_sysfs_counter(&base.join("tx_packets"));
-    let (_rx_packets, rx_pkts_ev) = read_sysfs_counter(&base.join("rx_packets"));
-    measurements.insert("tx_bytes".into(), tx_ev);
-    measurements.insert("rx_bytes".into(), rx_ev);
-    measurements.insert("tx_packets".into(), tx_pkts_ev);
-    measurements.insert("rx_packets".into(), rx_pkts_ev);
-
-    let mut current_tx_kbps = None;
-    let mut current_rx_kbps = None;
-    if let Ok(mut samples) = SAMPLES.get_or_init(|| Mutex::new(BTreeMap::new())).lock() {
-        let key = format!("{interface}:{registration}");
-        let previous = samples.get(&key);
-        if let Some(previous) = previous {
-            current_tx_kbps = counter_rate_kbps(tx_bytes, previous.tx, previous.at.elapsed());
-            current_rx_kbps = counter_rate_kbps(rx_bytes, previous.rx, previous.at.elapsed());
-        }
-        if previous.is_none_or(|sample| sample.at.elapsed() >= Duration::from_secs(1)) {
-            samples.insert(
-                key,
-                PortCounters {
-                    at: Instant::now(),
-                    tx: tx_bytes,
-                    rx: rx_bytes,
-                },
-            );
-        }
-    }
+    let tx_bytes = port.and_then(|port| port.tx);
+    let rx_bytes = port.and_then(|port| port.rx);
+    let current_tx_kbps = port.and_then(|port| port.tx_kbps);
+    let current_rx_kbps = port.and_then(|port| port.rx_kbps);
     for (name, value) in [
         ("current_tx_kbps", current_tx_kbps),
         ("current_rx_kbps", current_rx_kbps),
     ] {
-        let evidence = match value {
+        let mut evidence = match value {
             Some(value) => fttr_api::MeasurementEvidence::observed(
                 format!("{}/counter_delta", base.display()),
                 "kbit/s",
@@ -1306,6 +1497,7 @@ fn data_path(
                 "requires_two_valid_monotonic_samples_at_least_one_second_apart",
             ),
         };
+        evidence.age_seconds = port.map(|port| port.at.elapsed().as_secs());
         measurements.insert(name.into(), evidence);
     }
 
@@ -1328,22 +1520,6 @@ fn data_path(
             super::initialization::defaults::DEFAULT_NNI_GEMPORT_OFFSET.to_string(),
         ),
     );
-    // The session is also used by OMCI and the activation worker. Never wait
-    // for it while status holds the engine/device locks: an unavailable sample
-    // is preferable to blocking or inverting the hardware lock order.
-    use super::initialization::defaults::{
-        NNI_ETH_TPID_CFG, NNI_GEMPORT_OFFSET_CFG, VLAN_TYPE_CFG,
-    };
-    let register_values = runtime_state()
-        .session
-        .try_lock()
-        .ok()
-        .and_then(|mut guard| {
-            guard.as_mut().map(|session| {
-                [NNI_ETH_TPID_CFG, VLAN_TYPE_CFG, NNI_GEMPORT_OFFSET_CFG]
-                    .map(|address| session.fsl_mut().read_register(address).ok())
-            })
-        });
     for (index, name, address, mask, unit) in [
         (0, "nni_tpid_readback", NNI_ETH_TPID_CFG, 0xffff, "hex"),
         (1, "nni_vlan_type_readback", VLAN_TYPE_CFG, 0xffff, "hex"),
@@ -1356,7 +1532,7 @@ fn data_path(
         ),
     ] {
         let source = format!("shared FSL register {address:#x}; readback");
-        let evidence = match register_values.and_then(|values| values[index]) {
+        let mut evidence = match sample.and_then(|sample| sample.nni[index]) {
             Some(value) if unit == "hex" => fttr_api::MeasurementEvidence::observed(
                 source,
                 unit,
@@ -1365,12 +1541,13 @@ fn data_path(
             Some(value) => {
                 fttr_api::MeasurementEvidence::observed(source, unit, (value & mask).to_string())
             }
-            None => fttr_api::MeasurementEvidence::unavailable(
-                source,
-                unit,
-                "session_busy_or_register_unavailable",
-            ),
+            None => {
+                fttr_api::MeasurementEvidence::unavailable(source, unit, "no_fresh_register_sample")
+            }
         };
+        evidence.age_seconds = sample
+            .and_then(|sample| sample.at)
+            .map(|at| at.elapsed().as_secs());
         measurements.insert(name.into(), evidence);
     }
 
@@ -1933,53 +2110,55 @@ async fn run_async(platform: PlatformContext) {
             };
             let mut mac_poll = crate::controller::pon_mac::Poll::default();
             let mut next_transceiver_sample = Instant::now();
+            let mut next_status_sample = Instant::now();
             let mut last_unknown_source_log = Instant::now();
             let mut unknown_source_total = 0usize;
 
-            let mut session_probe_failures = 0u32;
+            let mut health_failures = 0u8;
+            let mut next_health_check = Instant::now();
+            let mut poll_failures = 0u8;
+            let mut control_failures = 0u8;
             while permanent_fault.is_none() && !stopping_loop.load(Ordering::Acquire) {
-                match with_session(|session| Ok(session.needs_reconciliation())) {
-                    Ok(true) => {
-                        // Never clear the software flag or replay the uncertain frame.
-                        // Withdraw activation, attempt TX off, and let procd create a
-                        // fresh process that performs full reset/calibration/registration.
-                        let mut backend = RuntimeOptics {
-                            ready: ready_loop.load(Ordering::Acquire),
-                            services: &mut services,
-                            engine: &pon_engine_loop,
-                            stopping: &stopping_loop,
-                            #[cfg(feature = "npu")]
-                            npu: Some(&npu_handle),
-                        };
-                        let response = optics.handle(OpticalCommand::Shutdown, &mut backend);
-                        ready_loop.store(false, Ordering::Release);
-                        if let Some(sender) = fault_sender.take() {
-                            let _ = sender.send(format!(
-                                "FSL management requires full reinitialization; shutdown: {response}"
-                            ));
-                        }
-                        break;
-                    }
-                    Ok(false) => session_probe_failures = 0,
-                    Err(error) if ready_loop.load(Ordering::Acquire) => {
-                        // A session that was published and now cannot be probed
-                        // (poisoned mutex or withdrawn slot) has no in-process
-                        // recovery: the poll loop below would spin on errors.
-                        session_probe_failures += 1;
-                        if session_probe_failures >= 3 {
-                            eprintln!(
-                                "[-] FSL session probe failed {session_probe_failures} times: {error}"
-                            );
-                            ready_loop.store(false, Ordering::Release);
-                            if let Some(sender) = fault_sender.take() {
-                                let _ = sender.send(format!(
-                                    "FSL session unreachable after being ready: {error}"
-                                ));
+                let mut fault = match with_session(|session| Ok(session_fault(session))) {
+                    Ok(reason) => reason.map(str::to_owned),
+                    Err(error) => Some(error.to_string()),
+                };
+                if fault.is_none() && poll_failures >= 3 {
+                    fault = Some("three consecutive receive poll failures".into());
+                }
+                if fault.is_none() && control_failures >= 3 {
+                    fault = Some("three consecutive GPON control failures".into());
+                }
+                if fault.is_none() && Instant::now() >= next_health_check {
+                    next_health_check = Instant::now() + Duration::from_millis(250);
+                    match with_session(|session| session.fsl_mut().pon_mac_readback()) {
+                        Ok(_) => health_failures = 0,
+                        Err(error) => {
+                            health_failures += 1;
+                            if error.raw_os_error() == Some(libc::ENODEV) || health_failures >= 3 {
+                                fault = Some(format!("hardware readback failed: {error}"));
                             }
-                            break;
                         }
                     }
-                    Err(_) => session_probe_failures = 0,
+                }
+                if let Some(reason) = fault {
+                    ready_loop.store(false, Ordering::Release);
+                    optics.state = OpticalState::Unknown;
+                    let mut backend = RuntimeOptics {
+                        ready: false,
+                        services: &mut services,
+                        engine: &pon_engine_loop,
+                        stopping: &stopping_loop,
+                        #[cfg(feature = "npu")]
+                        npu: Some(&npu_handle),
+                    };
+                    let cleanup = backend.quiesce();
+                    let reset = backend.set_tx(false);
+                    let readback = backend.read_tx();
+                    if let Some(sender) = fault_sender.take() {
+                        let _ = sender.send(format!("FSL {reason}; withdrawal={cleanup:?}; TX off={reset:?}; TX readback={readback:?}"));
+                    }
+                    break;
                 }
                 {
                     let mut backend = RuntimeOptics {
@@ -1994,18 +2173,31 @@ async fn run_async(platform: PlatformContext) {
                         let response = optics.dispatch(&request, &mut backend, &stopping_loop);
                         let _ = request.reply.send(response);
                     }
-                    if backend.ready() && !stopping_loop.load(Ordering::Acquire) && mac_poll.due() {
-                        if let Err(error) = optics.reconcile(&mut backend) {
-                            eprintln!("[-] FSL GPON controls: {error}");
+                    if health_failures == 0 && backend.ready() && !stopping_loop.load(Ordering::Acquire) && mac_poll.due() {
+                        match optics.reconcile(&mut backend) {
+                            Ok(()) => control_failures = 0,
+                            Err(error) => {
+                                control_failures += 1;
+                                eprintln!("[-] FSL GPON controls: {error}");
+                            }
                         }
                     }
                 }
                 if stopping_loop.load(Ordering::Acquire) {
                     break;
                 }
+                if control_failures >= 3
+                    || with_session(|session| Ok(session_fault(session).is_some())).unwrap_or(true)
+                {
+                    continue;
+                }
                 if ready_loop.load(Ordering::Acquire) && Instant::now() >= next_transceiver_sample {
                     super::transceiver::refresh();
                     next_transceiver_sample = Instant::now() + Duration::from_secs(5);
+                }
+                if health_failures == 0 && Instant::now() >= next_status_sample {
+                    refresh_status_sample();
+                    next_status_sample = Instant::now() + STATUS_SAMPLE_INTERVAL;
                 }
                 if !ready_loop.load(Ordering::Acquire) || optics.state != OpticalState::Enabled
                     || crate::controller::pon_mac::snapshot().tx_enabled != Some(true) {
@@ -2015,10 +2207,14 @@ async fn run_async(platform: PlatformContext) {
 
                 let run_timeouts = last_timeout_check.elapsed() >= Duration::from_secs(1);
                 let poll_result = with_session(|session| {
+                    require_usable(session)?;
                     let report = session.poll_once(16, 16, &mut |delay| {
                         thread::sleep(delay);
                         Ok(())
                     })?;
+                    for (kind, phase, error) in &report.errors {
+                        eprintln!("[-] FSL {kind:?} {phase}: {error}");
+                    }
                     observation_counts.0 += report.interrupts.len();
                     observation_counts.1 += report.ploams.len();
                     observation_counts.2 += report.flagged_ploams;
@@ -2071,26 +2267,19 @@ async fn run_async(platform: PlatformContext) {
                     }
 
                     let mut deactivated = Vec::new();
-                    match session.evaluate_alarm_interrupts(&report.interrupts) {
-                        Ok(offline) => {
-                            for (onu_id, reason) in offline {
-                                println!(
-                                    "[*] FSL offline alarm ({reason}) for ONU {onu_id} -> deactivating"
-                                );
-                                match deactivate_session_onu(session, onu_id) {
-                                    Ok(true) => deactivated.push(onu_id),
-                                    Ok(false) => {}
-                                    Err(err) => eprintln!(
-                                        "[-] FSL deactivate failed for ONU {onu_id} ({reason}): {err}"
-                                    ),
-                                }
-                            }
+                    for (onu_id, reason) in report.offline {
+                        println!("[*] FSL offline alarm ({reason}) for ONU {onu_id} -> deactivating");
+                        if session.retire_onu(onu_id) {
+                            deactivated.push(onu_id);
                         }
-                        Err(err) => eprintln!("[-] FSL alarm evaluation failed: {err}"),
                     }
 
                     let mut newly_active = Vec::new();
                     for record in &report.ploams {
+                        // No further protocol writes once the transport has failed.
+                        if session.bus().fault().is_some() || session.needs_reconciliation() {
+                            break;
+                        }
                         if record.message_id() == SERIAL_NUMBER_ONU_MSG_ID {
                             let Some(rate) = OnuUpstreamRate::from_metadata(record.rate_metadata())
                             else {
@@ -2111,15 +2300,10 @@ async fn run_async(platform: PlatformContext) {
                                                     "[*] O3 SN rediscovery for active ONU {} -> deactivating stale registration",
                                                     existing.onu_id
                                                 );
-                                                match deactivate_session_onu(session, existing.onu_id)
-                                                {
-                                                    Ok(true) => deactivated.push(existing.onu_id),
-                                                    Ok(false) => {}
-                                                    Err(err) => eprintln!(
-                                                        "[-] Stale ONU {} deactivation failed: {err}",
-                                                        existing.onu_id
-                                                    ),
+                                                if session.retire_onu(existing.onu_id) {
+                                                    deactivated.push(existing.onu_id);
                                                 }
+                                                continue;
                                             }
                                         }
                                         match session.process_o3_sn_discovery(
@@ -2176,12 +2360,8 @@ async fn run_async(platform: PlatformContext) {
                                     println!(
                                         "[*] ONU {onu_id} sent Dying_Gasp PLOAM -> deactivating"
                                     );
-                                    match deactivate_session_onu(session, onu_id) {
-                                        Ok(true) => deactivated.push(onu_id),
-                                        Ok(false) => {}
-                                        Err(err) => eprintln!(
-                                            "[-] Dying_Gasp deactivate failed for ONU {onu_id}: {err}"
-                                        ),
+                                    if session.retire_onu(onu_id) {
+                                        deactivated.push(onu_id);
                                     }
                                 }
                             }
@@ -2228,7 +2408,9 @@ async fn run_async(platform: PlatformContext) {
                         }
                     }
 
-                    if run_timeouts {
+                    if run_timeouts && !session.has_pending_cleanup()
+                        && session.bus().fault().is_none() && !session.needs_reconciliation()
+                    {
                         last_timeout_check = Instant::now();
                         match session.check_timeouts(&mut |delay| {
                             thread::sleep(delay);
@@ -2257,20 +2439,40 @@ async fn run_async(platform: PlatformContext) {
                                 && current.serial_number == candidate.serial_number
                         })
                     });
-                    Ok((deactivated, newly_active))
+                    Ok((deactivated, newly_active, report.errors.is_empty()))
                 });
 
                 match poll_result {
-                    Ok((deactivated, newly_active)) => {
-                        for id in deactivated {
-                            services.stop(id);
+                    Ok((deactivated, newly_active, clean_poll)) => {
+                        poll_failures = if clean_poll { 0 } else { poll_failures + 1 };
+                        for &id in &deactivated {
+                            forget_status_port(id);
                             if let Ok(mut engine) = pon_engine_loop.lock() {
                                 engine.mark_offline(id);
                             }
                             if let Ok(mut queues) = runtime_state().omci_rx.lock() {
                                 queues.remove(&id);
                             }
-                            let _ = super::vport::set_port_up(id, false);
+                            services.stop(id);
+                            if let Err(error) = super::vport::set_port_up(id, false) {
+                                eprintln!("[-] FSL ONU {id} VPORT withdrawal failed: {error}");
+                                runtime_state().revoke_failed.store(true, Ordering::Release);
+                            }
+                        }
+                        for id in deactivated {
+                            if let Err(error) = with_session(|session| {
+                                if session.bus().fault().is_some() || session.needs_reconciliation() {
+                                    return Err(io::Error::other("FSL session requires a reset before cleanup"));
+                                }
+                                cleanup_retired_onu(session, id)
+                            }) {
+                                eprintln!("[-] FSL ONU {id} cleanup failed: {error}");
+                                break;
+                            }
+                        }
+                        if poll_failures >= 3 || with_session(|session| Ok(session_fault(session).is_some())).unwrap_or(true)
+                        {
+                            continue;
                         }
                         for onu in newly_active {
                             let mut vendor = [0u8; 4];
@@ -2300,11 +2502,24 @@ async fn run_async(platform: PlatformContext) {
                             for id in displaced {
                                 services.stop(id);
                             }
+                            if let Err(error) = with_session(|session| {
+                                require_usable(session)?;
+                                // Services::start is called only by the owner and advances this
+                                // generation. Reject the old worker even before start runs.
+                                let states = services.states.lock().map_err(|_| registration_mismatch())?;
+                                let generation = states.get(&onu.onu_id).map_or(1, |state| state.generation + 1);
+                                session.publish_registration(onu.onu_id, generation);
+                                Ok(())
+                            }) {
+                                eprintln!("[-] Cannot publish FSL registration: {error}");
+                                continue;
+                            }
                             let vendor_str = String::from_utf8_lossy(&vendor).into_owned();
                             services.start(onu.onu_id, vendor_str);
                         }
                     }
                     Err(err) => {
+                        poll_failures += 1;
                         eprintln!("[-] FSL poll error: {err}");
                         thread::sleep(Duration::from_millis(50));
                     }
