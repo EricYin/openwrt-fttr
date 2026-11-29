@@ -2,9 +2,29 @@
 //! controller so execution can mutate its operation without exposing internals.
 use super::super::model::{ItemOutcome, TaskOutcome};
 use super::{acs, now, Item, ItemKind, Operation, OperationPhase, Parameter, ParameterKind};
+use crate::cwmp::response::Row;
 use crate::cwmp::transport::Command;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Index;
+
+const MAX_PLAN_ITEMS: usize = 8;
+const MAX_PLAN_NAMES: usize = 32;
+const MAX_PLAN_NAME_BYTES: usize = 8 * 1024;
+
+pub(super) struct PlanReads {
+    revision: u64,
+    scopes: Vec<Vec<String>>,
+}
+
+struct ScopedRow<'a>(&'a Row);
+impl Index<&str> for ScopedRow<'_> {
+    type Output = Value;
+
+    fn index(&self, name: &str) -> &Value {
+        &self.0[name]
+    }
+}
 
 fn queue(op: &mut Operation, method: &str, args: Value, stage: OperationPhase) {
     op.submission = Some(crate::cwmp::transport::Pending {
@@ -26,6 +46,10 @@ fn submit(op: &mut Operation) {
         op.stage = op.submission.take().unwrap().stage;
     } else if crate::cwmp::transport::backpressure(&reply) {
         op.task = None;
+    } else if op.plan_reads.take().is_some() {
+        op.submission = None;
+        op.plan_batch_disabled = true;
+        queue_read(op, OperationPhase::Reading);
     } else {
         op.submission = None;
         op.finish_item(
@@ -119,18 +143,13 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
         }
         // Apply keeps its targeted, live name/writability check before every
         // item. A plan may skip it, but never uses cached parameter values.
-        if !op.apply
-            && availability["tree_revision"]
-                .as_u64()
-                .is_some_and(|revision| {
-                    op.capabilities.covers_writable(
-                        revision,
-                        op.item().parameters.iter().map(|p| p.name.as_str()),
-                    )
-                })
-        {
-            queue_read(op, OperationPhase::Reading);
-            return;
+        if let Some(revision) = availability["tree_revision"].as_u64().filter(|_| !op.apply) {
+            if covers_item(op, revision, op.item()) {
+                if !queue_plan_reads(op, revision) {
+                    queue_read(op, OperationPhase::Reading);
+                }
+                return;
+            }
         }
         op.roots = roots(op.item());
         let root = op.roots.remove(0);
@@ -148,6 +167,20 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
     let task = acs(Command::Task { id });
     let state = TaskOutcome::from_task(&task);
     if matches!(state, TaskOutcome::Queued | TaskOutcome::Sent) {
+        return;
+    }
+    if let Some(batch) = op.plan_reads.take() {
+        if state == TaskOutcome::Completed
+            && task["tree_revision"].as_u64() == Some(batch.revision)
+            && apply_plan_reads(op, id, batch, task.result().rows().unwrap_or_default())
+        {
+            return;
+        }
+        // Retry the same items through the normal discovery/read path. A CPE
+        // rejecting one combined read should not fail otherwise healthy items.
+        op.plan_batch_disabled = true;
+        op.task = None;
+        op.stage = OperationPhase::Waiting;
         return;
     }
     if op.stage == OperationPhase::Disabling {
@@ -288,6 +321,10 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
         queue_read(op, OperationPhase::Reading);
         return;
     }
+    apply_values(op, values);
+}
+
+fn apply_values<T: for<'a> Index<&'a str, Output = Value>>(op: &mut Operation, values: &[T]) {
     let item = op.item().clone();
     if op.stage == OperationPhase::DisablingRead {
         let disabled = item
@@ -310,7 +347,7 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
     }
     if let Some(guard) = &item.guard {
         if let Some((root, _)) = guard.rsplit_once('.') {
-            if crate::cwmp::observed::protected(&values, &format!("{root}.")) {
+            if crate::cwmp::observed::protected(values, &format!("{root}.")) {
                 op.finish_item(
                     ItemOutcome::Blocked,
                     "cross-contract readback identifies a management/fallback WAN",
@@ -492,15 +529,100 @@ pub(super) fn advance(op: &mut Operation, reachable: bool) {
         OperationPhase::Writing,
     );
 }
+fn covers_item(op: &Operation, revision: u64, item: &Item) -> bool {
+    item.blocked.is_none()
+        && !item.parameters.is_empty()
+        && op
+            .capabilities
+            .covers_writable(revision, item.parameters.iter().map(|p| p.name.as_str()))
+}
+
+fn queue_plan_reads(op: &mut Operation, revision: u64) -> bool {
+    if op.plan_batch_disabled {
+        return false;
+    }
+    let mut scopes = Vec::new();
+    let mut names = BTreeSet::new();
+    for item in op.device.items.iter().skip(op.index).take(MAX_PLAN_ITEMS) {
+        // Keep WAN/binding reads and their management guards on the original
+        // path. Adjacent resolved SSID comparisons have no ordering dependency.
+        if item.kind != ItemKind::Ssid || item.guard.is_some() || !covers_item(op, revision, item) {
+            break;
+        }
+        let scope = read_names(op, item);
+        if scope.is_empty()
+            || scope
+                .iter()
+                .any(|name| !name.contains(".WLANConfiguration.") || name.ends_with('.'))
+        {
+            break;
+        }
+        let more: Vec<_> = scope.iter().filter(|name| !names.contains(*name)).collect();
+        if names.len() + more.len() > MAX_PLAN_NAMES
+            || names
+                .iter()
+                .chain(more.iter().copied())
+                .map(String::len)
+                .sum::<usize>()
+                > MAX_PLAN_NAME_BYTES
+        {
+            break;
+        }
+        names.extend(more.into_iter().cloned());
+        scopes.push(scope);
+    }
+    if scopes.len() < 2 {
+        return false;
+    }
+    op.plan_reads = Some(PlanReads { revision, scopes });
+    queue(
+        op,
+        "GetParameterValues",
+        json!({"names":names}),
+        OperationPhase::Reading,
+    );
+    true
+}
+
+fn apply_plan_reads(op: &mut Operation, id: u64, batch: PlanReads, rows: &[Row]) -> bool {
+    // Validate the *entire* reply before publishing any result; each item then
+    // sees only the rows it would have requested on its own.
+    let expected: BTreeSet<_> = batch.scopes.iter().flatten().map(String::as_str).collect();
+    if rows.len() != expected.len() {
+        return false;
+    }
+    let mut by_name = BTreeMap::new();
+    for row in rows {
+        let Some(name) = row["name"].as_str() else {
+            return false;
+        };
+        if !expected.contains(name)
+            || !row["value"].is_string()
+            || by_name.insert(name, row).is_some()
+        {
+            return false;
+        }
+    }
+    for scope in batch.scopes {
+        let scoped: Vec<_> = scope
+            .iter()
+            .map(|name| ScopedRow(by_name[name.as_str()]))
+            .collect();
+        op.task = Some(id);
+        op.stage = OperationPhase::Reading;
+        apply_values(op, &scoped);
+    }
+    true
+}
+
 fn queue_read(op: &mut Operation, stage: OperationPhase) {
-    let mut names: Vec<_> = op
-        .item()
-        .parameters
-        .iter()
-        .map(|p| p.name.clone())
-        .collect();
-    if let Some(guard) = op
-        .item()
+    let names = read_names(op, op.item());
+    queue(op, "GetParameterValues", json!({"names":names}), stage);
+}
+
+fn read_names(op: &Operation, item: &Item) -> Vec<String> {
+    let mut names: Vec<_> = item.parameters.iter().map(|p| p.name.clone()).collect();
+    if let Some(guard) = item
         .guard
         .as_ref()
         .filter(|g| g.contains(".WANConnectionDevice."))
@@ -520,7 +642,7 @@ fn queue_read(op: &mut Operation, stage: OperationPhase) {
             names.push(format!("{root}.{}", field.name));
         }
     }
-    if let Some(g) = &op.item().guard {
+    if let Some(g) = &item.guard {
         if !g.is_empty() && !names.contains(g) {
             names.push(g.clone());
         }
@@ -528,7 +650,7 @@ fn queue_read(op: &mut Operation, stage: OperationPhase) {
     names.retain(|s| !s.is_empty());
     names.sort();
     names.dedup();
-    queue(op, "GetParameterValues", json!({"names":names}), stage);
+    names
 }
 pub(super) fn equivalent(p: &Parameter, observed: &str) -> bool {
     if p.kind == ParameterKind::Boolean {

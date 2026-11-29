@@ -322,7 +322,7 @@ impl State {
             let evidence = super::readback::service_evidence(&message.data);
             self.results.entry(id).or_default().management_services = evidence;
         }
-        if method == "GetParameterNames" && completed {
+        if matches!(method.as_str(), "GetParameterNames" | "GetParameterValues") && completed {
             let revision = self.tree_revision(device);
             self.results.entry(id).or_default().tree_revision = revision;
         }

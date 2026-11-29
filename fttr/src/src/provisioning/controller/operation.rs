@@ -59,6 +59,9 @@ impl Operation {
                 ),
                 index: 0,
                 task: None,
+                last_rpc: None,
+                plan_reads: None,
+                plan_batch_disabled: false,
                 submission: None,
                 wan: wan::Reconciler::new(&device, BTreeMap::new(), false),
                 wifi: wifi::Reconciler::new(&device, wifi::Registry::default(), false),
@@ -134,6 +137,7 @@ impl Operation {
     pub(super) fn complete(&mut self, time: u64) {
         if let Execution::Acs(state) = &mut self.execution {
             state.submission = None;
+            state.plan_reads = None;
         }
         self.stage = OperationPhase::Completed;
         self.completed_at.get_or_insert(time);

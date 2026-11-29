@@ -97,7 +97,7 @@ struct State {
     #[serde(skip)]
     live_sessions: BTreeMap<String, std::time::Instant>,
     #[serde(skip)]
-    followups: BTreeMap<String, std::sync::Weak<tokio::sync::Notify>>,
+    followups: BTreeMap<String, session::PendingFollowup>,
     #[serde(skip)]
     recovery: recovery::Recovery,
     #[serde(skip)]
@@ -441,6 +441,10 @@ pub(crate) fn observations() -> (
         })
         .collect();
     (devices, listener)
+}
+
+pub(crate) fn finish_followup(device: &str, task: u64) {
+    init().state.lock().unwrap().finish_followup(device, task);
 }
 
 pub fn transact(command: crate::cwmp::transport::Command) -> crate::cwmp::transport::Reply {

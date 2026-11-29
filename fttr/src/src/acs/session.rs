@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 const FOLLOWUP_WINDOW: Duration = Duration::from_millis(600);
+const CAPACITY_RETRY: Duration = Duration::from_millis(50);
 const MAX_FOLLOWUPS: usize = 8;
 
 pub(super) enum Action {
@@ -33,28 +34,39 @@ pub(super) struct Followup {
     deadline: tokio::time::Instant,
 }
 
+#[derive(Clone)]
+pub(super) struct PendingFollowup {
+    task: u64,
+    ready: std::sync::Weak<Notify>,
+}
+
 impl Followup {
-    pub(super) async fn wait(&self) {
+    pub(super) async fn wait(&self, waiting_capacity: bool) {
+        let until = if waiting_capacity {
+            self.deadline
+                .min(tokio::time::Instant::now() + CAPACITY_RETRY)
+        } else {
+            self.deadline
+        };
         tokio::select! {
             _ = self.ready.notified() => (),
-            _ = tokio::time::sleep_until(self.deadline) => (),
+            _ = tokio::time::sleep_until(until) => (),
             _ = crate::runtime::cancelled() => (),
         }
     }
 
-    pub(super) fn resume(self, server: &Server) -> Reply {
+    pub(super) fn resume(self, server: &Server) -> Action {
         let mut state = server.state.lock().unwrap();
         // A new Inform, endpoint change, or reset must not let an old HTTP
         // request dispatch into (or end) the replacement session.
         if !state
             .followups
             .get(&self.device)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(|current| current.ready.upgrade())
             .is_some_and(|current| Arc::ptr_eq(&current, &self.ready))
         {
-            return Reply::empty(204);
+            return Reply::empty(204).into();
         }
-        state.followups.remove(&self.device);
         let stopping = server.stopping.load(Ordering::Acquire)
             || self
                 .legacy
@@ -66,24 +78,25 @@ impl Followup {
             .get(&self.device)
             .filter(|d| d.endpoint_id == self.endpoint)
         else {
-            return Reply::empty(204);
+            state.followups.remove(&self.device);
+            return Reply::empty(204).into();
         };
         if !state
             .sessions
             .get(&self.cookie)
             .is_some_and(|(device, _, _)| *device == self.device)
         {
-            return Reply::empty(204);
+            state.followups.remove(&self.device);
+            return Reply::empty(204).into();
         }
         let namespace = known.namespace.clone();
-        // On timeout, give a concurrently enqueued head one final chance.
-        // There is no second wait, even if capacity is currently unavailable.
-        let response = if stopping
-            || !state
-                .tasks
-                .values()
-                .any(|task| task.device == self.device && task.state == TaskState::Queued)
-        {
+        let head = state
+            .tasks
+            .values()
+            .find(|task| task.device == self.device && task.state == TaskState::Queued)
+            .map(|task| task.id);
+        // Real queued work takes priority over both operation completion and timeout.
+        let response = if stopping || head.is_none() {
             Ok(None)
         } else {
             state.next(&self.device, &namespace)
@@ -93,8 +106,9 @@ impl Followup {
                 if server.save(&state).is_err() {
                     rpc.undo.restore(&mut state);
                     state.close_cwmp_activity(&self.device);
-                    return Reply::empty(503);
+                    return Reply::empty(503).into();
                 }
+                state.followups.remove(&self.device);
                 state.note_rpc_dispatch(&self.device, &self.cookie, rpc.undo.id);
                 state.note_cwmp_activity(&self.device, false);
                 Reply {
@@ -103,10 +117,18 @@ impl Followup {
                     cookie: None,
                     close: self.close,
                 }
+                .into()
+            }
+            Ok(None)
+                if !stopping
+                    && tokio::time::Instant::now() < self.deadline
+                    && head.is_some_and(|id| state.waiting_capacity(id)) =>
+            {
+                Action::Followup(self)
             }
             result => {
                 state.close_cwmp_activity(&self.device);
-                Reply::empty(if result.is_ok() { 204 } else { 400 })
+                Reply::empty(if result.is_ok() { 204 } else { 400 }).into()
             }
         }
     }
@@ -117,10 +139,25 @@ impl State {
         if let Some(ready) = self
             .followups
             .get(device)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(|pending| pending.ready.upgrade())
         {
             ready.notify_one();
         }
+    }
+
+    pub(super) fn finish_followup(&self, device: &str, task: u64) -> bool {
+        // A completed RPC ID belongs to at most one parked response. An old
+        // operation cannot wake a later response after a new Inform or RPC.
+        let Some(ready) = self
+            .followups
+            .get(device)
+            .filter(|pending| pending.task == task)
+            .and_then(|pending| pending.ready.upgrade())
+        else {
+            return false;
+        };
+        ready.notify_one();
+        true
     }
 
     pub(super) fn cancel_followup(&mut self, device: &str) {
@@ -234,7 +271,7 @@ impl Session {
                 state
                     .followups
                     .get(device)
-                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(|pending| pending.ready.upgrade())
                     .is_some()
             }) {
                 return Ok(Reply::empty(409).into());
@@ -251,7 +288,7 @@ impl Session {
         let mut dispatch = None;
         let mut write_response = None;
         let mut dispatch_error = None;
-        let mut followup = false;
+        let mut followup = None;
         let mut changed = false;
         let response = if req.message.is_none() {
             let Some(device) = &self.device else {
@@ -336,30 +373,30 @@ impl Session {
                      }
                      if matches!(recovery, super::recovery::Consumed::No) {
                           let id = message.id.strip_prefix("fttr-").and_then(|id| id.parse::<u64>().ok());
-                          write_response = id.and_then(|id| {
-                             state.tasks.get(&id).filter(|task| task.device == *device && task.checkpoint_write())?;
-                             Some((id, state.intents.get(&id).cloned()))
+                         write_response = id.and_then(|id| {
+                            state.tasks.get(&id).filter(|task| task.device == *device && task.checkpoint_write())?;
+                            Some((id, state.intents.get(&id).cloned()))
                           });
                           state.response(device, message)?;
                           if let Some((id, _)) = &write_response {
                               super::recovery::bind_receipt(&mut state, *id, device, self.cookie.as_deref());
                           }
                           changed = true;
-                          followup = id.is_some_and(|id| {
-                              state.results.get(&id).is_some_and(|info| info.protected)
-                                  && state.tasks.get(&id).is_some_and(|task| {
+                          followup = id.filter(|id| {
+                              state.results.get(id).is_some_and(|info| info.protected)
+                                  && state.tasks.get(id).is_some_and(|task| {
                                      matches!(task.state, TaskState::Completed | TaskState::Fault)
                                  })
-                          });
-                     }
-                     if let Some(session) = &self.cookie {
-                         connection_request_proof::completed(&mut state, device, session);
-                     }
+                         });
+                    }
+                    if let Some(session) = &self.cookie {
+                        connection_request_proof::completed(&mut state, device, session);
+                    }
                      super::recovery::schedule(&mut state, device, self.cookie.as_deref());
                      match state.next(device, &namespace) {
                          Ok(rpc) => rpc.map(|rpc| { changed = true; dispatch = Some(rpc.undo); rpc.xml }),
-                         Err(error) => { dispatch_error = Some(error); None }
-                     }
+                        Err(error) => { dispatch_error = Some(error); None }
+                    }
                 }
             }
         };
@@ -397,18 +434,31 @@ impl Session {
                 .headers
                 .get("connection")
                 .is_some_and(|v| v.eq_ignore_ascii_case("close"));
-        if response.is_none()
-            && followup
-            && !server.stopping.load(Ordering::Acquire)
-            && !policy.stopping.load(Ordering::Acquire)
-        {
-            state.followups.retain(|_, ready| ready.strong_count() != 0);
+        if let Some(task) = followup.filter(|_| {
+            response.is_none()
+                && !server.stopping.load(Ordering::Acquire)
+                && !policy.stopping.load(Ordering::Acquire)
+        }) {
+            state
+                .followups
+                .retain(|_, pending| pending.ready.strong_count() != 0);
             if let (Some(device), Some(session)) = (&self.device, &self.cookie) {
                 if state.followups.len() < MAX_FOLLOWUPS {
                     let ready = Arc::new(Notify::new());
-                    state
-                        .followups
-                        .insert(device.clone(), Arc::downgrade(&ready));
+                    state.followups.insert(
+                        device.clone(),
+                        PendingFollowup {
+                            task,
+                            ready: Arc::downgrade(&ready),
+                        },
+                    );
+                    if state
+                        .tasks
+                        .values()
+                        .any(|t| t.device == *device && t.state == TaskState::Queued)
+                    {
+                        ready.notify_one();
+                    }
                     state.note_cwmp_activity(device, false);
                     return Ok(Action::Followup(Followup {
                         device: device.clone(),
