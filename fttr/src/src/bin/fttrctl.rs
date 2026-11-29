@@ -97,6 +97,14 @@ fn hardware() -> HardwareDiagnostics {
     })
 }
 
+fn offload_reading(value: impl std::fmt::Display, valid: bool) -> String {
+    if valid {
+        value.to_string()
+    } else {
+        "unavailable".into()
+    }
+}
+
 fn handle_offload(args: &[String]) {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("status");
     let is_json = args.iter().any(|a| a == "--json" || a == "-j");
@@ -110,18 +118,15 @@ fn handle_offload(args: &[String]) {
                 );
             } else {
                 println!("[*] NPU & Hardware Offload Status:");
+                if !status.supported {
+                    println!("    NPU hardware offload is unsupported on this target.");
+                    return;
+                }
+                let flag = |value, valid| offload_reading(if value { "YES" } else { "NO" }, valid);
                 println!(
-                    "    Engine attached: {} | Offload enabled: {}",
-                    if status.engine_attached {
-                        "YES (Ready)"
-                    } else {
-                        "NO"
-                    },
-                    if status.bridge_offload_enabled {
-                        "YES"
-                    } else {
-                        "NO"
-                    }
+                    "    Engine attached: {} | Saved FTTR policy enabled: {}",
+                    flag(status.engine_attached, status.engine_valid),
+                    flag(status.bridge_offload_enabled, status.config_valid)
                 );
                 let active_ports = if status.active_ports.is_empty() {
                     "none".into()
@@ -129,55 +134,91 @@ fn handle_offload(args: &[String]) {
                     status.active_ports.join(", ")
                 };
                 if status.admission_model == Some(fttr_api::NpuAdmissionModel::DirectionOnly) {
-                    let dir = if status.direction_mask_valid {
-                        format!("0x{:x} ({})", status.direction_mask, status.direction_mask)
-                    } else {
-                        "unavailable".into()
-                    };
+                    let mask = status.direction_mask;
+                    let dirs: Vec<_> = [
+                        (1, "ONU -> external"),
+                        (2, "external -> ONU"),
+                        (4, "ONU -> ONU"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(bit, name)| (mask & bit != 0).then_some(name))
+                    .collect();
+                    let dir = offload_reading(
+                        format!(
+                            "0x{mask:x} ({})",
+                            if dirs.is_empty() {
+                                "none".into()
+                            } else {
+                                dirs.join(", ")
+                            }
+                        ),
+                        status.direction_mask_valid,
+                    );
                     println!(
                         "    Bridge: {} | Direction mask: {} | Eligible ports: {}",
-                        status.bridge, dir, active_ports
+                        offload_reading(&status.bridge, status.config_valid),
+                        dir,
+                        offload_reading(
+                            &active_ports,
+                            status.direction_mask_valid && status.config_valid
+                        )
                     );
                     println!(
                         "    PPE debug: {} | Hooks ready: {}",
-                        if status.bridge_offload_debug {
-                            "YES"
-                        } else {
-                            "NO"
-                        },
-                        if status.fw4_hooks_ready { "YES" } else { "NO" }
+                        flag(status.bridge_offload_debug, status.debug_valid),
+                        flag(status.fw4_hooks_ready, status.hooks_valid)
                     );
                 } else {
                     println!(
-                        "    Bridge: {} | Mask: 0x{:04x} ({}) | Active ports: {}",
-                        status.bridge,
-                        status.bridge_offload_mask,
-                        status.bridge_offload_mask,
-                        active_ports
+                        "    Bridge: {} | Mask: {} | Active ports: {}",
+                        offload_reading(&status.bridge, status.config_valid),
+                        offload_reading(
+                            format!("0x{:04x}", status.bridge_offload_mask),
+                            status.mask_valid
+                        ),
+                        offload_reading(
+                            &active_ports,
+                            status.mask_valid || status.routed_mask_valid
+                        )
                     );
                     println!(
-                        "    Routed mask: 0x{:04x} | Driver debug: {} | Hooks ready: {}",
-                        status.routed_offload_mask,
-                        if status.bridge_offload_debug {
-                            "YES"
-                        } else {
-                            "NO"
-                        },
-                        if status.fw4_hooks_ready { "YES" } else { "NO" }
+                        "    Routed mask: {} | Driver debug: {} | Hooks ready: {}",
+                        offload_reading(
+                            format!("0x{:04x}", status.routed_offload_mask),
+                            status.routed_mask_valid
+                        ),
+                        flag(status.bridge_offload_debug, status.debug_valid),
+                        flag(status.fw4_hooks_ready, status.hooks_valid)
                     );
                 }
                 println!(
-                    "    FOE Entries: total {} | bound {} (IPv4: {}, IPv6: {}) | Offload traffic: {} pkts, {} bytes",
-                    status.total_entries,
-                    status.bound_entries,
-                    status.bound_ipv4_entries,
-                    status.bound_ipv6_entries,
-                    status.total_packets,
-                    status.total_bytes
+                    "    FOE entries: total {} | bound {}",
+                    offload_reading(status.total_entries, status.entries_valid),
+                    offload_reading(
+                        format!(
+                            "{} (IPv4: {}, IPv6: {})",
+                            status.bound_entries,
+                            status.bound_ipv4_entries,
+                            status.bound_ipv6_entries
+                        ),
+                        status.flows_valid
+                    )
                 );
-                if !status.bound_flows.is_empty() {
+                println!(
+                    "    Current bound-flow counters (driver snapshot): {}",
+                    offload_reading(
+                        format!(
+                            "{} pkts, {} bytes",
+                            status.total_packets, status.total_bytes
+                        ),
+                        status.counters_valid
+                    )
+                );
+                if status.flows_valid && !status.bound_flows.is_empty() {
                     println!("    Active Bound Flows ({}):", status.bound_flows.len());
                     for flow in &status.bound_flows {
+                        let counters_valid =
+                            flow.counters_valid && status.engine_valid && status.engine_attached;
                         println!(
                             "      [{}] {} orig={} eth={} vlan={} pkts={} bytes={}",
                             flow.index,
@@ -185,8 +226,8 @@ fn handle_offload(args: &[String]) {
                             flow.orig_tuple,
                             flow.eth,
                             flow.vlan,
-                            flow.packets,
-                            flow.bytes
+                            offload_reading(flow.packets, counters_valid),
+                            offload_reading(flow.bytes, counters_valid)
                         );
                     }
                 }
