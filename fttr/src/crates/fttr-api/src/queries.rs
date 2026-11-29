@@ -68,6 +68,9 @@ pub struct StatusReply {
     pub provisioning: Option<SyncStatusReply>,
     pub optical_transceiver: crate::OpticalTransceiverStatus,
     pub switch_ports: Vec<crate::SwitchPortStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub downstream: Option<DownstreamStatus>,
     pub sub_gateways: Vec<crate::SubGatewayStatus>,
     pub telemetry_gateways: Vec<crate::TelemetryGatewayInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +79,29 @@ pub struct StatusReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub ipc: Option<crate::IpcStats>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DownstreamStatus {
+    pub bridge: String,
+    pub bridge_ports: Option<u8>,
+    pub bridge_available: bool,
+    pub pending_restart: bool,
+    pub config_error: Option<String>,
+    pub apply_error: Option<String>,
+    pub ports: Vec<DownstreamPort>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DownstreamPort {
+    pub number: u8,
+    pub interface: String,
+    pub selected: bool,
+    pub master: Option<String>,
+    pub managed: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

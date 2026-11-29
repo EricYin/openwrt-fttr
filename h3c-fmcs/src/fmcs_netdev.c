@@ -279,7 +279,7 @@ static int fmcs_lower_link(struct fmcs_priv *priv, struct net_device *lower)
 		if (port->mtu > lower->mtu) {
 			ret = dev_set_mtu(port, lower->mtu);
 			if (ret) {
-				i = FMCS_MAX_FTTR_PORTS;
+				i = FMCS_ACTIVE_FTTR_PORTS;
 				goto rollback;
 			}
 		}
@@ -288,7 +288,7 @@ static int fmcs_lower_link(struct fmcs_priv *priv, struct net_device *lower)
 	}
 	ret = netdev_rx_handler_register(lower, fmcs_handle_frame, priv);
 	if (ret) {
-		i = FMCS_MAX_FTTR_PORTS;
+		i = FMCS_ACTIVE_FTTR_PORTS;
 		goto rollback;
 	}
 	dev_hold(lower);

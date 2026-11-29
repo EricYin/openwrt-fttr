@@ -5,6 +5,7 @@
 //! each ONU onto its own `fttr1..fttr128` netdev while preserving inner `0x8100` business/TR-069 VLANs.
 use super::active_resources;
 use crate::platform::openwrt::command::run_sync;
+use crate::platform::openwrt::network::{network_references_interface, owns_membership};
 use std::{
     fs, io,
     path::Path,
@@ -18,7 +19,6 @@ use std::{
 
 /// Enough room for 1500B payload + 4B inner 802.1Q tag + 4B outer 802.1ad VPORT tag.
 pub const NNI_MTU: u16 = 1508;
-const DEFAULT_BRIDGE: &str = "br-lan";
 const PORT_ALIAS: &str = "fttrd:fiberhome-vport";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 // Serialize all VPORT netlink/ip-link mutations so concurrent PortGate watchdogs
@@ -39,30 +39,6 @@ pub fn gem_to_vid(gem_id: u16, offset: u16) -> io::Result<u16> {
         ));
     }
     Ok(vid)
-}
-
-fn valid_interface_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 15
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-pub fn configured_bridge() -> String {
-    let Ok(view) = crate::config::load() else {
-        return DEFAULT_BRIDGE.into();
-    };
-    let name = view
-        .option("offload", "bridge")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if valid_interface_name(&name) {
-        name
-    } else {
-        DEFAULT_BRIDGE.into()
-    }
 }
 
 fn run_ip_link(args: &[&str]) -> io::Result<()> {
@@ -142,14 +118,16 @@ fn verify_existing_port(iface: &str, nni: &str, vid: u16) -> io::Result<()> {
     }
 }
 
-fn attach_bridge(iface: &str, bridge: &str) -> io::Result<()> {
-    if !Path::new(&format!("/sys/class/net/{bridge}/bridge")).is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("bridge {bridge} is unavailable"),
-        ));
-    }
-    run_ip_link(&["set", iface, "master", bridge])
+pub(super) fn is_downstream_port(iface: &str, number: u8) -> bool {
+    active_resources()
+        .onu(number.saturating_sub(1))
+        .is_ok_and(|entry| {
+            gem_to_vid(
+                entry.gem_id,
+                super::initialization::defaults::DEFAULT_NNI_GEMPORT_OFFSET,
+            )
+            .is_ok_and(|vid| verify_existing_port_fast(iface, "fttr0", vid).is_ok())
+        })
 }
 
 fn verify_no_link_children(net: &Path, iface: &str, index: &str) -> io::Result<()> {
@@ -178,7 +156,7 @@ fn verify_no_link_children(net: &Path, iface: &str, index: &str) -> io::Result<(
     Ok(())
 }
 
-fn verify_no_dependencies(iface: &str, bridge: &str) -> io::Result<()> {
+fn verify_no_dependencies(iface: &str) -> io::Result<()> {
     let network = fs::read_to_string("/etc/config/network")?;
     if network_references_interface(&network, iface) {
         return Err(io::Error::other(format!(
@@ -192,7 +170,7 @@ fn verify_no_dependencies(iface: &str, bridge: &str) -> io::Result<()> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(upper) = name.strip_prefix("upper_") {
-            if upper != bridge {
+            if !owns_membership(iface, upper) {
                 return Err(io::Error::other(format!(
                     "{iface} has dependent interface {upper}"
                 )));
@@ -200,17 +178,6 @@ fn verify_no_dependencies(iface: &str, bridge: &str) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn network_references_interface(network: &str, iface: &str) -> bool {
-    network
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-        .any(|word| {
-            word == iface
-                || word
-                    .strip_prefix(iface)
-                    .is_some_and(|suffix| suffix.starts_with('.'))
-        })
 }
 
 pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) -> io::Result<()> {
@@ -231,7 +198,6 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
         }
     }
     // First inspect every owned out-of-range port; foreign interfaces are never removed.
-    let bridge = configured_bridge();
     let mut stale = Vec::new();
     for entry in &super::RESOURCES.allocations[active_resources().allocations.len()..] {
         if stopping.load(Ordering::Acquire) {
@@ -247,7 +213,7 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
             continue;
         }
         verify_existing_port(iface, nni, gem_to_vid(entry.gem_id, gem_offset)?)?;
-        verify_no_dependencies(iface, &bridge)?;
+        verify_no_dependencies(iface)?;
         stale.push(iface);
     }
     for iface in stale {
@@ -258,7 +224,7 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
             .find(|entry| entry.interface == Some(iface))
             .expect("AN4475 port mapping");
         verify_existing_port(iface, nni, gem_to_vid(entry.gem_id, gem_offset)?)?;
-        verify_no_dependencies(iface, &bridge)?;
+        verify_no_dependencies(iface)?;
         run_ip_link(&["delete", iface])?;
     }
     let mtu = NNI_MTU.to_string();
@@ -302,7 +268,6 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
             run_ip_link(&["set", iface, "alias", PORT_ALIAS])?;
         }
         run_ip_link(&["set", iface, "mtu", "1500", "down"])?;
-        attach_bridge(iface, &bridge)?;
     }
     Ok(())
 }
@@ -335,8 +300,6 @@ fn set_port_up_locked(onu_id: u8, up: bool) -> io::Result<()> {
     )?;
     if up {
         verify_existing_port(iface, "fttr0", vid)?;
-        let bridge = configured_bridge();
-        attach_bridge(iface, &bridge)?;
         run_ip_link(&["set", iface, "up"])
     } else {
         // Verify VPORT ownership via sysfs + procfs without spawning `ip -d link show`.
@@ -378,16 +341,6 @@ mod tests {
         assert!(gem_to_vid(255, 255).is_err());
         assert!(gem_to_vid(254, 255).is_err());
         assert!(gem_to_vid(4095, 0).is_err());
-    }
-
-    #[test]
-    fn interface_name_validation_rejects_traversal_and_spaces() {
-        assert!(valid_interface_name("br-lan"));
-        assert!(valid_interface_name("br_fttr.1"));
-        assert!(!valid_interface_name(""));
-        assert!(!valid_interface_name("../br-lan"));
-        assert!(!valid_interface_name("br lan"));
-        assert!(!valid_interface_name("0123456789abcdef"));
     }
 
     #[test]

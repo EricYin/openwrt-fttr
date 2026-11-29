@@ -77,6 +77,7 @@ fn status(onus: Vec<SubGatewayStatus>) -> StatusReply {
         fpga_status: "Ready".into(),
         pon_mac: None,
         switch_ports: Vec::new(),
+        downstream: None,
         sub_gateways: onus,
         telemetry_gateways: Vec::new(),
         optical_transceiver: OpticalTransceiverStatus {

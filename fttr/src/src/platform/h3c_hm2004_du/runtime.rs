@@ -109,25 +109,13 @@ impl OpticalBackend for RuntimeOptics<'_> {
     }
 }
 
-/// Number of fttr downstream ports to bridge, from UCI
-/// `fttr.h3c.lan_ports` (1..=16). An absent or invalid value means "all",
-/// preserving the stock behaviour. Ports beyond the kmod's active-port count
-/// do not exist and are skipped by setup_bridge_limited.
-fn configured_lan_ports() -> usize {
-    const DEFAULT: usize = 16;
-    let Ok(view) = crate::config::load() else {
-        return DEFAULT;
-    };
-    let raw = view.option("h3c", "lan_ports").unwrap_or_default();
-    match raw.trim().parse::<usize>() {
-        Ok(n) if (1..=16).contains(&n) => n,
-        _ => DEFAULT,
-    }
-}
+use crate::platform::openwrt::network;
 
-fn setup_bridge() -> io::Result<()> {
-    let ports = configured_lan_ports();
-    crate::platform::openwrt::network::setup_bridge_limited(&super::RESOURCES, "br-lan", ports)
+fn is_downstream_port(iface: &str, _: u8) -> bool {
+    // FMCS links its driver-created netdevs as uppers of the shared NNI.
+    // Exclude standard VLAN devices (e.g. leftovers from another platform).
+    std::path::Path::new(&format!("/sys/class/net/fttr0/upper_{iface}")).exists()
+        && !std::path::Path::new(&format!("/proc/net/vlan/{iface}")).exists()
 }
 
 fn start_ipc_server(
@@ -299,7 +287,7 @@ pub(crate) fn ipc_handler(
 ) -> impl Fn(std::os::unix::net::UnixStream, &str) + Send + Sync + 'static {
     move |mut stream, line| {
         if line == "BRIDGE SETUP" {
-            let response = match setup_bridge() {
+            let response = match network::setup_bridge() {
                 Ok(()) => serde_json::json!({"status":"success"}),
                 Err(error) => serde_json::json!({"status":"error","error":error.to_string()}),
             };
@@ -518,7 +506,9 @@ fn initialize_hardware(stopping: &AtomicBool) -> io::Result<OpticalState> {
                     .map_err(|error| io::Error::other(error.to_string())),
             );
             applied?;
-            setup_bridge()?;
+            if let Err(error) = network::prepare_management(&super::RESOURCES) {
+                eprintln!("[-] FTTR management interfaces: {error}");
+            }
             for &id in crate::platform::h3c_hm2004_du::RESOURCES.onu_ids {
                 clear_offline_hardware(id)?;
             }
@@ -559,6 +549,13 @@ async fn run_async(platform: PlatformContext) {
     crate::provisioning::start(pon_engine.clone());
     let hardware_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
+    network::start(
+        network::PortActivation::BridgeService,
+        &super::RESOURCES,
+        is_downstream_port,
+        hardware_ready.clone(),
+        stopping.clone(),
+    );
     let (optical_requests, optical_receiver) = mpsc::sync_channel(2);
     let shutdown = OpticalClient {
         platform,
