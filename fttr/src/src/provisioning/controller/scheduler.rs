@@ -94,6 +94,7 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
         return Duration::from_secs(10);
     }
     let mut history_changed = false;
+    let mut finished_sessions = Vec::new();
     for d in &config.devices {
         if !crate::omci_auth::allowed(&d.optical_sn) {
             continue;
@@ -198,6 +199,7 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                 .get(&d.id)
                 .is_some_and(|op| op.revision != config.device_revision(&d.id));
         if let Some(op) = c.operations.get_mut(&d.id) {
+            let was_active = op.stage != OperationPhase::Completed;
             if op.stage == OperationPhase::Completed
                 && (new_boot
                     || op
@@ -244,6 +246,12 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                     op.wan.progress(),
                     op.wifi.progress(),
                 );
+                // A stage can clear its task before a later tick completes the
+                // operation. Retain its newest RPC ID as the session fence.
+                op.last_rpc = [op.last_rpc, before.2, before.4 .1, before.5 .1, before.6 .1]
+                    .into_iter()
+                    .flatten()
+                    .max();
                 op.work_started = true;
                 let publish = reconcile(
                     op,
@@ -265,6 +273,11 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                     wake_device(&d.cwmp_id);
                 }
                 if !publish {
+                    if op.stage == OperationPhase::Completed {
+                        if let Some(task) = op.last_rpc {
+                            finished_sessions.push((op.device.cwmp_id.clone(), task));
+                        }
+                    }
                     continue;
                 }
             }
@@ -282,6 +295,11 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                     json!({"state":"blocked","reason":error}),
                 );
                 op.complete(now());
+            }
+            if was_active && op.stage == OperationPhase::Completed {
+                if let Some(task) = op.last_rpc {
+                    finished_sessions.push((op.device.cwmp_id.clone(), task));
+                }
             }
             let wifi_owned = op.wifi.registry.clone();
             c.wifi_owned.insert(d.cwmp_id.clone(), wifi_owned);
@@ -330,28 +348,35 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
             false,
         )
     });
-    if c.activate_pending_config() {
+    let delay = if c.activate_pending_config() {
         // Do not wait for the periodic sweep after the final old operation finishes.
         wake();
-        return Duration::ZERO;
+        Duration::ZERO
+    } else {
+        // State remains authoritative; the low-frequency sweep also detects optical
+        // changes from backends that do not publish CWMP events.
+        let deadline = c
+            .operations
+            .values()
+            .flat_map(|op| match &op.execution {
+                Execution::Acs(state) => [state.verify_after, state.capabilities.deadline()],
+                _ => [0, 0],
+            })
+            .chain(c.next_retry_at.values().copied())
+            .filter(|at| *at > time)
+            .min();
+        Duration::from_secs(
+            deadline
+                .map_or(10, |at| at.saturating_sub(time).min(10))
+                .max(1),
+        )
+    };
+    drop(c);
+    #[cfg(feature = "acs")]
+    for (device, task) in finished_sessions {
+        crate::acs::finish_followup(&device, task);
     }
-    // State remains authoritative; the low-frequency sweep also detects optical
-    // changes from backends that do not publish CWMP events.
-    let deadline = c
-        .operations
-        .values()
-        .flat_map(|op| match &op.execution {
-            Execution::Acs(state) => [state.verify_after, state.capabilities.deadline()],
-            _ => [0, 0],
-        })
-        .chain(c.next_retry_at.values().copied())
-        .filter(|at| *at > time)
-        .min();
-    Duration::from_secs(
-        deadline
-            .map_or(10, |at| at.saturating_sub(time).min(10))
-            .max(1),
-    )
+    delay
 }
 
 fn acs_wake_status(

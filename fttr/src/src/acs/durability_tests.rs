@@ -580,6 +580,87 @@ fn provisioning_can_enqueue_a_committed_followup_on_the_same_cwmp_session() {
 }
 
 #[test]
+fn operation_completion_wakes_only_its_own_parked_response() {
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let response = open_followup(&fixture);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let fixture = &fixture;
+        scope.spawn(move || tx.send(fixture.exchange(&response)).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut state = fixture.0.state.lock().unwrap();
+            if state.followups.contains_key(DEVICE) {
+                assert!(!state.finish_followup(DEVICE, 2));
+                assert!(!state.finish_followup("other-cpe", 1));
+                assert!(state.ack_result(1));
+                assert!(state.finish_followup(DEVICE, 1));
+                break;
+            }
+            drop(state);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (headers, body) = rx.recv_timeout(Duration::from_millis(450)).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 204"));
+        assert!(body.is_empty());
+        let state = fixture.0.state.lock().unwrap();
+        assert!(!state.finish_followup(DEVICE, 1));
+        assert!(!state.live_sessions.contains_key(DEVICE));
+    });
+}
+
+#[test]
+fn queued_followup_can_reuse_session_when_capacity_frees_up() {
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let response = open_followup(&fixture);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let fixture = &fixture;
+        scope.spawn(move || tx.send(fixture.exchange(&response)).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let held = loop {
+            let mut state = fixture.0.state.lock().unwrap();
+            if state.followups.contains_key(DEVICE) && state.dispatch.parsing.is_empty() {
+                assert!(state.ack_result(1));
+                let held = state
+                    .budget
+                    .reserve(
+                        super::resources::RESULT_BYTES,
+                        super::resources::RESULT_BYTES,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fixture.0.enqueue_owned(&mut state, record(2), true)["id"],
+                    2
+                );
+                assert!(state.finish_followup(DEVICE, 1));
+                break held;
+            }
+            drop(state);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(held);
+        let (headers, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let next = soap::parse(&body).unwrap();
+        assert_eq!(next.method, "SetParameterValues");
+        assert_eq!(next.id, "fttr-2");
+        let saved = State::load(&fixture.0.state_file).unwrap();
+        assert!(body.contains(&saved.intents[&2].parameter_key));
+    });
+}
+
+#[test]
 fn idle_followup_ends_session_without_leasing_rpc_capacity() {
     let fixture = Fixture::new();
     let response = open_followup(&fixture);

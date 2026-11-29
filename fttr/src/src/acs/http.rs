@@ -234,13 +234,22 @@ pub(super) async fn serve(server: Arc<Server>, stream: TcpStream) -> io::Result<
                         .await
                     {
                         Ok(Action::Reply(reply)) => reply,
-                        Ok(Action::Followup(followup)) => {
+                        Ok(Action::Followup(mut followup)) => {
                             // The request/parser permits and actor are free while
                             // provisioning consumes the result and queues its next step.
-                            followup.wait().await;
-                            actor::response(move || followup.resume(&server))
-                                .await
-                                .unwrap_or_else(|_| Reply::empty(503))
+                            let mut waiting_capacity = false;
+                            loop {
+                                followup.wait(waiting_capacity).await;
+                                let listener = server.clone();
+                                match actor::response(move || followup.resume(&listener)).await {
+                                    Ok(Action::Reply(reply)) => break reply,
+                                    Ok(Action::Followup(pending)) => {
+                                        followup = pending;
+                                        waiting_capacity = true;
+                                    }
+                                    Err(()) => break Reply::empty(503),
+                                }
+                            }
                         }
                         Err(()) => Reply::empty(503),
                     }

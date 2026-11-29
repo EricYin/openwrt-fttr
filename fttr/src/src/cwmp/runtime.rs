@@ -719,6 +719,15 @@ pub(crate) mod tests {
         }
     }
     pub(crate) fn run(discovery: &mut Discovery, identity: Identity, bad_type: bool) -> Vec<Value> {
+        run_with_names(discovery, identity, bad_type, &[])
+    }
+
+    pub(crate) fn run_with_names(
+        discovery: &mut Discovery,
+        identity: Identity,
+        bad_type: bool,
+        additional_names: &[&str],
+    ) -> Vec<Value> {
         let root = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.";
         let fields = [
             (
@@ -737,7 +746,11 @@ pub(crate) mod tests {
         let names: Vec<_> = fields
             .iter()
             .map(|(name, _, _)| json!({"name":name,"writable":"1"}))
-            .chain([json!({"name":SSID,"writable":"true"})])
+            .chain(
+                std::iter::once(&SSID)
+                    .chain(additional_names)
+                    .map(|name| json!({"name":name,"writable":"true"})),
+            )
             .collect();
         let values: Vec<_>=fields.iter().enumerate().map(|(i,(name,kind,value))|json!({"name":name,"type":if bad_type && i==1 {""} else {kind},"value":value})).collect();
         let mut replies = VecDeque::new();
