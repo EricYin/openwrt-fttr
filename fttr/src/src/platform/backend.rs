@@ -27,12 +27,15 @@ pub(crate) trait PlatformBackend: Debug + Sync {
     fn operations(&self) -> fttr_api::PlatformOperations {
         fttr_api::PlatformOperations::default()
     }
-    fn transport(&self, id: u8) -> io::Result<Box<dyn OmciTransport>>;
-    fn management_lease(&self, id: u8) -> io::Result<Box<dyn ManagementLease>>;
+    fn registration_epoch(&self, _id: u8) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+    fn transport(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>>;
+    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>>;
     fn channel(&self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>>;
     fn exchange_channel(&self, id: u8, channel: u16) -> io::Result<u16>;
-    fn send_ploam(&self, frame: &PloamFrame) -> io::Result<()>;
-    fn revoke_business(&self, _id: u8) -> io::Result<()> {
+    fn send_ploam(&self, frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()>;
+    fn revoke_business(&self, _id: u8, _epoch: Option<u64>) -> io::Result<()> {
         Err(unsupported("business forwarding revocation"))
     }
     fn run(&self, platform: PlatformContext) -> Result<(), SelectionError>;

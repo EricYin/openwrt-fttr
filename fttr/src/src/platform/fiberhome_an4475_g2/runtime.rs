@@ -147,10 +147,10 @@ pub(crate) struct FslOmciTransport {
 }
 
 impl FslOmciTransport {
-    pub(crate) fn new(onu_id: u8) -> io::Result<Self> {
+    pub(crate) fn new(onu_id: u8, epoch: Option<u64>) -> io::Result<Self> {
         Ok(Self {
             onu_id,
-            epoch: open_epoch(onu_id)?,
+            epoch: open_epoch(onu_id, epoch)?,
             deadline: None,
             request: None,
         })
@@ -164,12 +164,21 @@ impl FslOmciTransport {
     }
 }
 
-fn open_epoch(id: u8) -> io::Result<u64> {
+pub(super) fn checked_epoch<B: Bus>(
+    session: &FslOltSession<B>,
+    id: u8,
+    expected: Option<u64>,
+) -> io::Result<u64> {
+    session
+        .registration_epoch(id)
+        .filter(|&current| expected.is_none_or(|epoch| epoch == current))
+        .ok_or_else(registration_mismatch)
+}
+
+pub(super) fn open_epoch(id: u8, expected: Option<u64>) -> io::Result<u64> {
     with_session(|session| {
         require_usable(session)?;
-        session
-            .registration_epoch(id)
-            .ok_or_else(registration_mismatch)
+        checked_epoch(session, id, expected)
     })
 }
 
@@ -403,7 +412,7 @@ pub(crate) struct FslManagementLease {
 }
 
 impl FslManagementLease {
-    pub(crate) fn open(onu_id: u8) -> io::Result<Self> {
+    pub(crate) fn open(onu_id: u8, epoch: Option<u64>) -> io::Result<Self> {
         if usize::from(onu_id) >= super::active_resources().onu_ids.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -412,7 +421,7 @@ impl FslManagementLease {
         }
         Ok(Self {
             onu_id,
-            epoch: open_epoch(onu_id)?,
+            epoch: open_epoch(onu_id, epoch)?,
             disarmed: false,
             business_modified: false,
         })
@@ -472,9 +481,7 @@ fn configure_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>)
     let res = super::active_resources().onu(onu_id)?;
     with_session(|session| {
         require_usable(session)?;
-        if session.registration_epoch(onu_id) != Some(epoch) {
-            return Err(registration_mismatch());
-        }
+        checked_epoch(session, onu_id, Some(epoch))?;
         let onu = session
             .onu(onu_id)
             .copied()
@@ -542,9 +549,13 @@ impl Drop for FslManagementLease {
 pub(crate) struct FslChannelGuard;
 impl ChannelGuard for FslChannelGuard {}
 
-pub(crate) fn send_ploam(frame: &PloamFrame) -> io::Result<()> {
+pub(crate) fn send_ploam(frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()> {
     let bytes = super::olt::to_downstream_ploam(frame);
     with_session(|session| {
+        require_usable(session)?;
+        if epoch.is_some() {
+            checked_epoch(session, frame.onu_id, epoch)?;
+        }
         session.send_ploam(&bytes, &mut |delay| {
             thread::sleep(delay);
             Ok(())
@@ -799,11 +810,7 @@ fn pon_stats(
 
 /// Revokes only the ONU's business data GEM port and data T-CONT without
 /// deactivating the ONU's O5 registration or OMCC management channel.
-pub(crate) fn revoke_business(id: u8) -> io::Result<()> {
-    revoke_business_for_epoch(id, None)
-}
-
-fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
+pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
     let res = super::active_resources().onu(id)?;
     with_session(|session| {
         if epoch.is_some() && session.registration_epoch(id) != epoch {

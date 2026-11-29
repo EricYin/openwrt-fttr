@@ -5,7 +5,10 @@ use crate::platform::{
     diagnostics::HardwareDiagnostics,
     resources::OnuResources,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 type Events = Arc<Mutex<Vec<String>>>;
 
@@ -14,15 +17,24 @@ pub(super) struct TestBackend {
     descriptor: PlatformDescriptor,
     resources: fn() -> &'static Resources,
     events: Option<Events>,
+    epoch: Option<Arc<AtomicU64>>,
 }
 
 pub(super) static TEST_BACKEND: TestBackend = TestBackend {
     descriptor: crate::platform::h3c_hm2004_du::Hm2004Du::DESCRIPTOR,
     resources: || crate::pon_engine::test_engine().resources,
     events: None,
+    epoch: None,
 };
 
 impl TestBackend {
+    fn check_epoch(&self, id: u8, epoch: Option<u64>) -> io::Result<()> {
+        if epoch.is_some() && self.registration_epoch(id)? != epoch {
+            return Err(io::Error::other("stale test registration"));
+        }
+        Ok(())
+    }
+
     fn record(&self, event: String) -> io::Result<Events> {
         let events = self
             .events
@@ -40,13 +52,21 @@ impl PlatformBackend for TestBackend {
     fn resources(&self) -> &'static Resources {
         (self.resources)()
     }
-    fn transport(&self, id: u8) -> io::Result<Box<dyn OmciTransport>> {
+    fn registration_epoch(&self, _id: u8) -> io::Result<Option<u64>> {
+        Ok(self
+            .epoch
+            .as_ref()
+            .map(|epoch| epoch.load(Ordering::Relaxed)))
+    }
+    fn transport(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>> {
+        self.check_epoch(id, epoch)?;
         Ok(Box::new(MemoryTransport {
             events: self.record(format!("transport:{id}"))?,
             pending: None,
         }))
     }
-    fn management_lease(&self, id: u8) -> io::Result<Box<dyn ManagementLease>> {
+    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>> {
+        self.check_epoch(id, epoch)?;
         Ok(Box::new(Lease {
             events: self.record(format!("lease:{id}"))?,
             committed: false,
@@ -61,7 +81,8 @@ impl PlatformBackend for TestBackend {
         self.record(format!("exchange:{id}:{channel}"))?;
         Ok(901)
     }
-    fn send_ploam(&self, frame: &PloamFrame) -> io::Result<()> {
+    fn send_ploam(&self, frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()> {
+        self.check_epoch(frame.onu_id, epoch)?;
         self.record(format!("ploam:{}", frame.onu_id))?;
         Ok(())
     }
@@ -165,6 +186,10 @@ impl Drop for Guard {
 }
 
 fn recording_platform() -> (PlatformContext, Events) {
+    recording_platform_with_epoch(None)
+}
+
+fn recording_platform_with_epoch(epoch: Option<Arc<AtomicU64>>) -> (PlatformContext, Events) {
     static RESOURCES: Resources = Resources {
         onu_ids: &[72],
         management_interfaces: &[],
@@ -185,8 +210,29 @@ fn recording_platform() -> (PlatformContext, Events) {
         },
         resources: || &RESOURCES,
         events: Some(events.clone()),
+        epoch,
     }));
     (PlatformContext::from_backend(backend).unwrap(), events)
+}
+
+#[test]
+fn worker_does_not_acquire_a_new_lease_or_send_ploam_after_slot_reuse() {
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (platform, events) = recording_platform_with_epoch(Some(epoch.clone()));
+    let old_worker = platform.for_registration(72).unwrap();
+    let _old_transport = old_worker.transport(72).unwrap();
+    epoch.store(2, Ordering::Relaxed);
+
+    let frame = PloamFrame::assign_alloc_id(72);
+    let old_worker = old_worker.for_registration(72).unwrap();
+    assert!(old_worker.management_lease(72).is_err());
+    assert!(old_worker.transport(72).is_err());
+    assert!(old_worker.send_ploam(&frame).is_err());
+    assert_eq!(*events.lock().unwrap(), ["transport:72"]);
+
+    let new_worker = platform.for_registration(72).unwrap();
+    let _lease = new_worker.management_lease(72).unwrap();
+    new_worker.send_ploam(&frame).unwrap();
 }
 
 #[test]
@@ -229,6 +275,7 @@ fn invalid_backend_resources_fail_selection_before_any_hardware_operation() {
         descriptor: crate::platform::fiberhome_an4475_g2::An4475G2::DESCRIPTOR,
         resources: || &INCOMPLETE,
         events: Some(events.clone()),
+        epoch: None,
     }));
     let error = PlatformContext::from_backend(backend).unwrap_err();
     assert_eq!(
