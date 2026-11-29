@@ -54,6 +54,9 @@ impl Ioctl for LinuxIoctl {
 pub(super) struct Device<I = LinuxIoctl> {
     file: File,
     ioctl: I,
+    removed: bool,
+    consecutive_errors: u8,
+    failed: bool,
 }
 impl Device {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
@@ -62,10 +65,23 @@ impl Device {
         Ok(Self {
             file,
             ioctl: LinuxIoctl,
+            removed: false,
+            consecutive_errors: 0,
+            failed: false,
         })
     }
 }
 impl<I: Ioctl> Device<I> {
+    pub(super) fn fault(&self) -> Option<&'static str> {
+        if self.removed {
+            Some("SPI device removed")
+        } else if self.failed {
+            Some("repeated SPI transport failures")
+        } else {
+            None
+        }
+    }
+
     fn message(&mut self, tx: &[u8], rx: &mut [u8]) -> io::Result<()> {
         if tx.is_empty() || tx.len() + rx.len() > MAX_TRANSFER {
             return Err(io::Error::new(
@@ -95,6 +111,15 @@ impl<I: Ioctl> Device<I> {
 impl<I: Ioctl> Bus for Device<I> {
     fn transfer(&mut self, tx: &[u8], rx: &mut [u8]) -> io::Result<()> {
         let result = self.message(tx, rx);
+        match &result {
+            Ok(()) => self.consecutive_errors = 0,
+            Err(error) if error.raw_os_error() == Some(libc::ENODEV) => self.removed = true,
+            Err(error) if error.kind() != io::ErrorKind::InvalidInput => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                self.failed |= self.consecutive_errors >= 3;
+            }
+            Err(_) => {}
+        }
         // Historical inter-message pacing, also on failure. Never replay a
         // transaction with an unknown outcome.
         std::thread::sleep(Duration::from_micros(100));
@@ -109,6 +134,7 @@ mod tests {
         calls: usize,
         fail: bool,
         short: bool,
+        removed: bool,
     }
     impl Ioctl for MockIoctl {
         fn call<T>(
@@ -118,6 +144,9 @@ mod tests {
             arg: &mut T,
         ) -> io::Result<libc::c_int> {
             self.calls += 1;
+            if self.removed {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
             if self.fail {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "mock ioctl"));
             }
@@ -137,7 +166,11 @@ mod tests {
                 calls: 0,
                 fail: false,
                 short: false,
+                removed: false,
             },
+            removed: false,
+            consecutive_errors: 0,
+            failed: false,
         }
     }
     #[test]
@@ -167,5 +200,25 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(device.ioctl.calls, 2);
+    }
+
+    #[test]
+    fn removal_is_sticky_and_timeouts_require_consecutive_failures() {
+        let mut device = device();
+        let tx = &[0; 6];
+        let mut rx = [0; 4];
+        for fail in [true, true, false, true, true] {
+            device.ioctl.fail = fail;
+            assert_eq!(device.transfer(tx, &mut rx).is_err(), fail);
+            assert!(device.fault().is_none());
+        }
+        device.transfer(tx, &mut rx).unwrap_err();
+        assert_eq!(device.fault(), Some("repeated SPI transport failures"));
+        device.ioctl.fail = false;
+        device.transfer(tx, &mut rx).unwrap();
+        assert!(device.fault().is_some());
+        device.ioctl.removed = true;
+        device.transfer(tx, &mut rx).unwrap_err();
+        assert_eq!(device.fault(), Some("SPI device removed"));
     }
 }

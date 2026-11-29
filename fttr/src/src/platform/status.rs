@@ -15,7 +15,7 @@ pub(crate) fn snapshot(
     engine: &PonEngine,
     services: &crate::controller::service::States,
     sources: (&[SubDevice], fttr_api::SyncStatusReply),
-    hardware: Hardware,
+    hardware: Hardware<'_>,
 ) -> FttrSystemStatus {
     let (devs, provisioning) = sources;
     let now = SystemTime::now()
@@ -246,13 +246,16 @@ pub(crate) fn snapshot(
     }
 }
 
-pub(crate) struct Hardware {
+type DataPath<'a> =
+    dyn Fn(u8, &str, Option<fttr_api::OnuOmciInventory>) -> fttr_api::DataPathStatus + 'a;
+
+pub(crate) struct Hardware<'a> {
     pub downstream: Option<fttr_api::DownstreamStatus>,
     pub supports_pinning: bool,
     pub ranging_source: fn(u8) -> String,
     pub has_pon_mac_fec: bool,
     pub onu_us_fec: std::collections::BTreeMap<u8, bool>,
-    pub data_path: fn(u8, &str, Option<fttr_api::OnuOmciInventory>) -> fttr_api::DataPathStatus,
+    pub data_path: &'a DataPath<'a>,
     pub fpga_status: String,
     pub pon_mac: Option<fttr_api::PonMacStatus>,
     pub optical_transceiver: fttr_api::OpticalTransceiverStatus,

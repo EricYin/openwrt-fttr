@@ -104,7 +104,8 @@ fn poll_and_clear_pending_respects_masks_and_stock_order() {
         write(NNI_INT, &[BIT_OMCI_RX]),
     ]);
 
-    let dispatched = poll_and_clear_pending(&mut fsl).expect("poll_and_clear_pending");
+    let dispatched = poll_and_clear_pending(&mut fsl, |kind, err| panic!("{kind:?}: {err}"))
+        .expect("poll_and_clear_pending");
     assert_eq!(
         dispatched,
         vec![
@@ -158,7 +159,11 @@ fn idle_interrupt_poll_issues_regular_reads_without_heap_allocations() {
     let mut fsl = super::Fsl { bus: IdleBus(0) };
     let allocations = crate::memory::allocation_test::allocations(|| {
         for _ in 0..256 {
-            assert!(super::poll_and_clear_pending(&mut fsl).unwrap().is_empty());
+            assert!(
+                super::poll_and_clear_pending(&mut fsl, |kind, err| panic!("{kind:?}: {err}"))
+                    .unwrap()
+                    .is_empty()
+            );
         }
     });
     assert_eq!(fsl.bus.0, 256 * 10);
