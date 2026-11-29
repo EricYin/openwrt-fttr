@@ -5,8 +5,8 @@
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
 #include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -45,7 +45,7 @@
 #define SPI_OP_TX_CONT		0x10
 
 #define SPI_MAX_XFER_LEN	0x1ff
-#define SPI_POLL_TIMEOUT_US	10000
+#define SPI_MESSAGE_TIMEOUT_US	10000
 
 #define SCU_SPI_CLK_DIV_SEL	0x1c4
 #define SCU_PCM_CLK_MASK	GENMASK(31, 16)
@@ -106,16 +106,26 @@ static int fsl_set_clk(struct fsl_device *fsl, u32 speed_hz)
 	return ret;
 }
 
-static int fsl_cmd(struct fsl_device *fsl, u32 opcode, u32 len)
+/* A queue that makes slow progress must not receive a new timeout per byte. */
+static int fsl_wait(void __iomem *reg, bool nonzero, ktime_t deadline)
 {
-	u32 val;
+	while (ktime_before(ktime_get(), deadline)) {
+		if ((readl(reg) != 0) == nonzero)
+			return 0;
+		usleep_range(1, 10);
+	}
+	return -ETIMEDOUT;
+}
+
+static int fsl_cmd(struct fsl_device *fsl, u32 opcode, u32 len,
+		   ktime_t deadline)
+{
 	int ret;
 
 	if (len > SPI_MAX_XFER_LEN)
 		return -EINVAL;
 
-	ret = readl_poll_timeout(fsl->base + SPI_CMD_BUSY, val, val == 0,
-				 1, SPI_POLL_TIMEOUT_US);
+	ret = fsl_wait(fsl->base + SPI_CMD_BUSY, false, deadline);
 	if (ret) {
 		dev_err_ratelimited(fsl->dev, "opfifo busy timeout (op %#x)\n",
 				    opcode);
@@ -126,26 +136,25 @@ static int fsl_cmd(struct fsl_device *fsl, u32 opcode, u32 len)
 	       fsl->base + SPI_CMD_REG);
 	writel(1, fsl->base + SPI_CMD_TRIG);
 
-	ret = readl_poll_timeout(fsl->base + SPI_CMD_DONE, val, val != 0,
-				 1, SPI_POLL_TIMEOUT_US);
+	ret = fsl_wait(fsl->base + SPI_CMD_DONE, true, deadline);
 	if (ret)
 		dev_err_ratelimited(fsl->dev,
 				    "op %#x len %u done timeout\n", opcode, len);
 	return ret;
 }
 
-static int fsl_tx(struct fsl_device *fsl, const u8 *buf, u32 len, bool cont)
+static int fsl_tx(struct fsl_device *fsl, const u8 *buf, u32 len, bool cont,
+		  ktime_t deadline)
 {
-	u32 val, i;
+	u32 i;
 	int ret;
 
-	ret = fsl_cmd(fsl, cont ? SPI_OP_TX_CONT : SPI_OP_TX_FINAL, len);
+	ret = fsl_cmd(fsl, cont ? SPI_OP_TX_CONT : SPI_OP_TX_FINAL, len, deadline);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < len; i++) {
-		ret = readl_poll_timeout(fsl->base + SPI_TX_BUSY, val,
-					 val == 0, 1, SPI_POLL_TIMEOUT_US);
+		ret = fsl_wait(fsl->base + SPI_TX_BUSY, false, deadline);
 		if (ret) {
 			dev_err_ratelimited(fsl->dev,
 					    "tx fifo full timeout (byte %u/%u)\n",
@@ -155,8 +164,7 @@ static int fsl_tx(struct fsl_device *fsl, const u8 *buf, u32 len, bool cont)
 
 		writel(buf[i], fsl->base + SPI_TX_DATA);
 
-		ret = readl_poll_timeout(fsl->base + SPI_TX_BUSY, val,
-					 val == 0, 1, SPI_POLL_TIMEOUT_US);
+		ret = fsl_wait(fsl->base + SPI_TX_BUSY, false, deadline);
 		if (ret) {
 			dev_err_ratelimited(fsl->dev,
 					    "tx fifo drain timeout (byte %u/%u)\n",
@@ -168,18 +176,17 @@ static int fsl_tx(struct fsl_device *fsl, const u8 *buf, u32 len, bool cont)
 	return 0;
 }
 
-static int fsl_rx(struct fsl_device *fsl, u8 *buf, u32 len)
+static int fsl_rx(struct fsl_device *fsl, u8 *buf, u32 len, ktime_t deadline)
 {
-	u32 val, i;
+	u32 i;
 	int ret;
 
-	ret = fsl_cmd(fsl, SPI_OP_RX, len);
+	ret = fsl_cmd(fsl, SPI_OP_RX, len, deadline);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < len; i++) {
-		ret = readl_poll_timeout(fsl->base + SPI_RX_BUSY, val,
-					 val == 0, 1, SPI_POLL_TIMEOUT_US);
+		ret = fsl_wait(fsl->base + SPI_RX_BUSY, false, deadline);
 		if (ret) {
 			dev_err_ratelimited(fsl->dev,
 					    "rx fifo empty timeout (byte %u/%u)\n",
@@ -197,15 +204,14 @@ static int fsl_rx(struct fsl_device *fsl, u8 *buf, u32 len)
 static int fsl_hw_transfer(struct fsl_device *fsl, const u8 *tx, u32 tx_len,
 			   u8 *rx, u32 rx_len)
 {
-	u32 val;
+	ktime_t deadline = ktime_add_us(ktime_get(), SPI_MESSAGE_TIMEOUT_US);
 	int ret;
 
 	writel(0, fsl->base + SPI_MODE_REG);
 	writel(fsl->chip_select, fsl->base + SPI_CS_REG);
 
 	writel(0, fsl->base + SPI_CTRL_CFG0);
-	ret = readl_poll_timeout(fsl->base + SPI_BUSY_STS, val, val == 0,
-				 1, SPI_POLL_TIMEOUT_US);
+	ret = fsl_wait(fsl->base + SPI_BUSY_STS, false, deadline);
 	if (ret) {
 		dev_err_ratelimited(fsl->dev, "controller busy timeout\n");
 		goto out_close;
@@ -214,7 +220,7 @@ static int fsl_hw_transfer(struct fsl_device *fsl, const u8 *tx, u32 tx_len,
 	writel(1, fsl->base + SPI_MSG_EN);
 	writel(9, fsl->base + SPI_FIFO_CFG);
 
-	ret = fsl_cmd(fsl, SPI_OP_START, 1);
+	ret = fsl_cmd(fsl, SPI_OP_START, 1, deadline);
 	if (ret)
 		goto out_close;
 
@@ -223,18 +229,18 @@ static int fsl_hw_transfer(struct fsl_device *fsl, const u8 *tx, u32 tx_len,
 		goto out_close;
 
 	/* Vendor Image selects TX_FINAL (0x08) before an RX segment or end of message. */
-	ret = fsl_tx(fsl, tx, tx_len, false);
+	ret = fsl_tx(fsl, tx, tx_len, false, deadline);
 	if (ret)
 		goto out_close;
 
 	if (rx_len) {
-		ret = fsl_rx(fsl, rx, rx_len);
+		ret = fsl_rx(fsl, rx, rx_len, deadline);
 		if (ret)
 			goto out_close;
 	}
 
 	udelay(20);
-	ret = fsl_cmd(fsl, SPI_OP_END, 1);
+	ret = fsl_cmd(fsl, SPI_OP_END, 1, deadline);
 
 out_close:
 	writel(0, fsl->base + SPI_FIFO_CFG);
