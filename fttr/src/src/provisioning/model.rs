@@ -177,14 +177,15 @@ pub struct ConnectionRequest {
 
 impl Default for ConnectionRequest {
     fn default() -> Self {
+        use fttr_api::uci_defaults::device;
         Self {
-            enabled: true,
-            manage_periodic_inform: true,
-            defaults: true,
+            enabled: device::CONNECTION_REQUEST,
+            manage_periodic_inform: device::MANAGE_PERIODIC_INFORM,
+            defaults: device::CONNECTION_REQUEST_DEFAULTS,
             username: String::new(),
             password: String::new(),
             port: const {
-                match std::num::NonZeroU16::new(7547) {
+                match std::num::NonZeroU16::new(device::CONNECTION_REQUEST_PORT) {
                     Some(port) => port,
                     None => panic!("invalid CR port"),
                 }

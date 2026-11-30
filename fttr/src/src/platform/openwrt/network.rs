@@ -1,7 +1,7 @@
 //! Host-side downstream bridge policy, independent of the optical port gate.
 use super::command::run_sync;
 use crate::{config, platform::resources::Resources};
-use fttr_api::{DownstreamPort, DownstreamStatus};
+use fttr_api::{uci_defaults::downstream, DownstreamPort, DownstreamStatus};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -17,7 +17,6 @@ use std::{
 
 const NET: &str = "/sys/class/net";
 const RECEIPTS: &str = "/var/run/fttr-downstream";
-const DEFAULT_BRIDGE: &str = "br-lan";
 
 #[derive(Clone, Copy)]
 pub(crate) enum PortActivation {
@@ -90,8 +89,8 @@ impl Intent {
             }
         }
         Ok(Self {
-            bridge: bridge.unwrap_or(DEFAULT_BRIDGE).into(),
-            bridge_ports,
+            bridge: bridge.unwrap_or(downstream::BRIDGE).into(),
+            bridge_ports: bridge_ports.or(downstream::BRIDGE_PORTS),
         })
     }
 

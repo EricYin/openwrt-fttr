@@ -19,8 +19,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_ACS_PORT: u16 = 7547;
-const DEFAULT_ACS_PATH: &str = "/cwmp";
+use fttr_api::uci_defaults::acs::{PATH as DEFAULT_ACS_PATH, PORT as DEFAULT_ACS_PORT};
 
 type MatcherKey = (Option<Ipv4Addr>, Ipv4Addr, u8, u16, Ipv4Addr, u16);
 

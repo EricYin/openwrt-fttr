@@ -87,32 +87,33 @@ fn parse_target_cidr(raw: &str) -> Result<(std::net::Ipv4Addr, u8), String> {
 
 fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridgeConfig, String> {
     use super::model::{AcsBridgeConfig, AcsPathMatch, AcsRedirectRuleConfig, AcsRedirectScope};
+    use fttr_api::uci_defaults::{acs_bridge, acs_redirect};
     let switches: Vec<_> = all.iter().filter(|(_, s)| s.kind == "acs_bridge").collect();
     if switches.len() > 1 || switches.first().is_some_and(|(id, _)| id != "acs_bridge") {
         return Err("acs_bridge requires one named acs_bridge section".into());
     }
     let (enabled, management_gateway) = if let Some((_, s)) = switches.first() {
         (
-            parse_bool_flag(s.get("enabled"), false, "acs_bridge enabled")?,
+            parse_bool_flag(s.get("enabled"), acs_bridge::ENABLED, "acs_bridge enabled")?,
             parse_bool_flag(
                 s.get("management_gateway"),
-                false,
+                acs_bridge::MANAGEMENT_GATEWAY,
                 "acs_bridge management_gateway",
             )?,
         )
     } else {
-        (false, false)
+        (acs_bridge::ENABLED, acs_bridge::MANAGEMENT_GATEWAY)
     };
 
     let mut rules = Vec::new();
     for (id, s) in all.iter().filter(|(_, s)| s.kind == "acs_redirect") {
         let rule_enabled = parse_bool_flag(
             s.get("enabled"),
-            true,
+            acs_redirect::ENABLED,
             &format!("acs_redirect {id} enabled"),
         )?;
-        let scope = match s.get("scope") {
-            "" | "lan" => AcsRedirectScope::Lan,
+        let scope = match s.get_nonempty("scope", acs_redirect::SCOPE) {
+            "lan" => AcsRedirectScope::Lan,
             "management" => AcsRedirectScope::Management,
             "both" => AcsRedirectScope::Both,
             other => {
@@ -124,7 +125,7 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
         let (target_ip, target_prefix) = parse_target_cidr(s.get("target_ip"))?;
         let port_raw = s.get("target_port");
         let target_port = if port_raw.is_empty() {
-            7547
+            acs_redirect::TARGET_PORT
         } else {
             if !port_raw.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!("acs_redirect {id} invalid target_port: {port_raw}"));
@@ -227,7 +228,8 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         .map(|(_, s)| s.get("enabled"))
         .unwrap_or("")
     {
-        "" | "0" | "false" => false,
+        "" => fttr_api::uci_defaults::mqtt_bridge::ENABLED,
+        "0" | "false" => false,
         "1" | "true" => true,
         _ => return Err("mqtt_bridge enabled must be 0 or 1".into()),
     };
@@ -446,8 +448,10 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         get(&all, template_id, "template")?;
         let mut dev = d.clone();
         if dev.get("wifi_cleanup").is_empty() {
-            dev.options
-                .insert("wifi_cleanup".into(), vec!["disable".into()]);
+            dev.options.insert(
+                "wifi_cleanup".into(),
+                vec![fttr_api::uci_defaults::device::WIFI_CLEANUP.into()],
+            );
         }
         dev.options.insert(
             "cwmp_id".into(),
@@ -871,6 +875,18 @@ mod tests {
         );
         assert!(super::compile(&disabled).is_ok());
         assert!(super::compile("config acs 'acs'\n option enabled '0'\n").is_ok());
+    }
+
+    #[test]
+    fn installed_provisioning_preset_is_distinct_from_missing_options() {
+        let factory = super::compile(include_str!("../../../files/fttr.config")).unwrap();
+        let minimal = super::compile("config provisioning 'provisioning'\n").unwrap();
+        assert!(factory.enabled && factory.automatic);
+        assert_eq!(factory.interval_seconds, 30 * 60);
+        assert!(!minimal.enabled && !minimal.automatic);
+        assert_eq!(minimal.interval_seconds, 0);
+        assert_eq!(minimal.triggers, factory.triggers);
+        assert!(super::compile("config management 'management'\n").is_err());
     }
 
     #[test]

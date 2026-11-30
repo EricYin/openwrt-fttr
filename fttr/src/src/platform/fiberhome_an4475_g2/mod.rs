@@ -120,7 +120,11 @@ pub(crate) fn active_resources() -> &'static super::resources::Resources {
 #[cfg(feature = "platform-fiberhome-an4475-g2")]
 fn configure_resources() -> Result<(), String> {
     let config = crate::provisioning::load_config()?;
-    let count = usize::from(config.fiberhome_onu_count.unwrap_or(ONU_COUNT as u8));
+    let count = usize::from(
+        config
+            .fiberhome_onu_count
+            .unwrap_or(fttr_api::uci_defaults::fiberhome::ONU_COUNT),
+    );
     let resources = resources_for_count(count);
     resources.validate_pins(&config.onu_pins)?;
     ACTIVE_RESOURCES

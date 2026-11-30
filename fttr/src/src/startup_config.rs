@@ -14,7 +14,7 @@ impl Default for StartupConfig {
             acs_state_file: String::new(),
             acs_username: String::new(),
             acs_password: String::new(),
-            rx_snapshot: false,
+            rx_snapshot: fttr_api::uci_defaults::fiberhome::RX_SNAPSHOT,
         }
     }
 }
@@ -75,7 +75,8 @@ fn from_view(view: &crate::config::View) -> Result<StartupConfig, &'static str> 
                 ("fiberhome", "rx_snapshot") => {
                     config.rx_snapshot = match option.value.as_str() {
                         "1" | "true" => true,
-                        "" | "0" | "false" => false,
+                        "" => fttr_api::uci_defaults::fiberhome::RX_SNAPSHOT,
+                        "0" | "false" => false,
                         _ => return Err("invalid fiberhome rx_snapshot"),
                     }
                 }

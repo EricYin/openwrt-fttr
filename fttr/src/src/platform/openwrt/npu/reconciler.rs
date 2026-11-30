@@ -51,12 +51,13 @@ pub struct Policy {
 
 impl Default for Policy {
     fn default() -> Self {
+        use fttr_api::uci_defaults::offload;
         Self {
-            bridge: "br-lan".into(),
-            enabled: true,
-            wan_upstream: false,
-            wan_downstream: false,
-            onu_bridge: true,
+            bridge: offload::BRIDGE.into(),
+            enabled: offload::ENABLED,
+            wan_upstream: offload::WAN_UPSTREAM,
+            wan_downstream: offload::WAN_DOWNSTREAM,
+            onu_bridge: offload::ONU_BRIDGE,
             firewall_offload: false,
         }
     }
@@ -80,18 +81,17 @@ impl Policy {
             uci.get(package, section, key)
                 .map_err(|e| io::Error::other(format!("{package}.{section}.{key} read error: {e}")))
         };
+        let defaults = Self::default();
+        let flag = |option, fallback| {
+            fttr.option("offload", option)
+                .map_or(fallback, |value| value == "1")
+        };
         Ok(Self {
-            bridge: fttr
-                .option("offload", "bridge")
-                .unwrap_or_else(|| "br-lan".into()),
-            enabled: fttr.option("offload", "enabled").as_deref().unwrap_or("1") == "1",
-            wan_upstream: fttr.option("offload", "wan_upstream").as_deref() == Some("1"),
-            wan_downstream: fttr.option("offload", "wan_downstream").as_deref() == Some("1"),
-            onu_bridge: fttr
-                .option("offload", "onu_bridge")
-                .as_deref()
-                .unwrap_or("1")
-                == "1",
+            bridge: fttr.option("offload", "bridge").unwrap_or(defaults.bridge),
+            enabled: flag("enabled", defaults.enabled),
+            wan_upstream: flag("wan_upstream", defaults.wan_upstream),
+            wan_downstream: flag("wan_downstream", defaults.wan_downstream),
+            onu_bridge: flag("onu_bridge", defaults.onu_bridge),
             firewall_offload: {
                 let software = get("firewall", "@defaults[0]", "flow_offloading")?;
                 let hardware = get("firewall", "@defaults[0]", "flow_offloading_hw")?;
