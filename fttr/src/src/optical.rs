@@ -132,7 +132,7 @@ pub fn save(settings: fttr_api::OpticalSettings) -> io::Result<()> {
 pub fn load_calibration_mode() -> io::Result<fttr_api::CalibrationMode> {
     let config = std::path::Path::new(CONFIG);
     if !config.exists() {
-        return Ok(fttr_api::CalibrationMode::Auto);
+        return Ok(fttr_api::uci_defaults::calibration::SOURCE);
     }
     let view = crate::config::committed(config).map_err(io::Error::other)?;
     calibration_from_view(&view)
@@ -146,7 +146,7 @@ pub(crate) fn calibration_from_view(
     view: &crate::config::View,
 ) -> io::Result<fttr_api::CalibrationMode> {
     let mut seen = false;
-    let mut mode = fttr_api::CalibrationMode::Auto;
+    let mut mode = fttr_api::uci_defaults::calibration::SOURCE;
     let mut source_seen = false;
     for section in &view.sections {
         if section.kind == "calibration" {
@@ -295,10 +295,11 @@ pub(crate) fn settings_from_view(
     view: &crate::config::View,
 ) -> io::Result<fttr_api::OpticalSettings> {
     let mut seen = false;
+    use fttr_api::uci_defaults::optical;
     let mut settings = fttr_api::OpticalSettings {
-        enabled: true,
-        downstream_tx_enabled: true,
-        fec_enabled: false,
+        enabled: optical::ENABLED,
+        downstream_tx_enabled: optical::DOWNSTREAM_TX_ENABLED,
+        fec_enabled: optical::FEC_ENABLED,
     };
     for section in &view.sections {
         let name = section.name.as_deref();

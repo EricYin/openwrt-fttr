@@ -24,6 +24,7 @@ pub use commands::*;
 pub use operations::*;
 mod topology;
 pub use topology::*;
+pub mod uci_defaults;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

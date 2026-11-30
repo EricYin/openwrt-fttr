@@ -116,18 +116,26 @@ fn render_acl(template: &str) -> Result<String, Box<dyn std::error::Error>> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut check = false;
     let mut output = None;
+    let mut uci_output = None;
+    let mut uci_only = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check = true,
             "--generate" => {}
+            "--uci-only" => uci_only = true,
+            "--uci-out" => {
+                uci_output = Some(PathBuf::from(
+                    args.next().ok_or("--uci-out requires a path")?,
+                ));
+            }
             "--out-dir" => {
                 output = Some(PathBuf::from(
                     args.next().ok_or("--out-dir requires a path")?,
                 ))
             }
             "--help" | "-h" => {
-                println!("fttr-sdk [--generate | --check] [--out-dir PATH]");
+                println!("fttr-sdk [--generate | --check] [--out-dir PATH | --uci-only] [--uci-out PATH]");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {arg}").into()),
@@ -138,6 +146,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .nth(4)
         .ok_or("cannot locate repository root")?
         .to_path_buf();
+    let (uci, defaults_ts) = uci_defaults::generate::render();
+    let mut files = BTreeMap::from([(
+        uci_output.unwrap_or_else(|| repository.join("fttr/files/fttr.config")),
+        uci,
+    )]);
+    if uci_only {
+        if output.is_some() {
+            return Err("--out-dir cannot be used with --uci-only".into());
+        }
+        return write_outputs(&files, check);
+    }
     let output = output.unwrap_or_else(|| {
         repository
             .parent()
@@ -157,17 +176,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let mut drift = Vec::new();
-    let mut files: BTreeMap<PathBuf, String> = render()
-        .into_iter()
-        .map(|(name, source)| (output.join(name), source))
-        .collect();
+    files.extend(
+        render()
+            .into_iter()
+            .map(|(name, source)| (output.join(name), source)),
+    );
+    files.insert(output.join("uci-defaults.ts"), defaults_ts);
     files.insert(
         frontend.join("package/luci-app-fttr/root/usr/share/rpcd/acl.d/luci-app-fttr.json"),
         render_acl(&fs::read_to_string(frontend.join("src/api/acl-base.json"))?)?,
     );
+    write_outputs(&files, check)
+}
+
+fn write_outputs(
+    files: &BTreeMap<PathBuf, String>,
+    check: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut drift = Vec::new();
     // Check every output before changing any of them. --check never writes.
-    for (name, source) in &files {
+    for (name, source) in files {
         match fs::read_to_string(name) {
             Ok(current) if current == *source => {}
             Ok(_) => drift.push(name.clone()),
@@ -177,7 +205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if check && !drift.is_empty() {
         return Err(format!(
-            "SDK/ACL drift: {}",
+            "SDK/ACL/UCI drift: {}",
             drift
                 .iter()
                 .map(|p| p.display().to_string())
@@ -187,19 +215,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     if !check {
-        fs::create_dir_all(&output)?;
-        for name in &drift {
-            let path = name;
-            fs::create_dir_all(path.parent().ok_or("invalid output path")?)?;
+        for path in &drift {
+            if let Some(parent) = path.parent().filter(|part| !part.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
             let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-            fs::write(&temporary, &files[name])?;
-            fs::rename(&temporary, &path)?;
+            fs::write(&temporary, &files[path])?;
+            fs::rename(&temporary, path)?;
         }
     }
     println!(
-        "SDK {}: {}",
+        "SDK/UCI {} ({} files)",
         if check { "checked" } else { "generated" },
-        output.display()
+        files.len()
     );
     Ok(())
 }

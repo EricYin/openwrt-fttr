@@ -48,6 +48,7 @@ pub struct Desired {
 }
 impl Desired {
     pub(super) fn parse(s: &Section, acs: Option<&Section>) -> Result<Self, String> {
+        use fttr_api::uci_defaults::{acs as defaults, management};
         let (ip, prefix) = cidr(s.get("address"))?;
         let mut vlans = Vec::new();
         for value in s.options.get("vlan").into_iter().flatten() {
@@ -67,8 +68,8 @@ impl Desired {
         let vlan = *vlans
             .first()
             .ok_or("management VLAN list must not be empty")?;
-        let mode = s.get("mode");
-        if !matches!(mode, "" | "manual" | "auto") {
+        let mode = s.get_nonempty("mode", management::MODE);
+        if !matches!(mode, "manual" | "auto") {
             return Err("invalid management application mode".into());
         }
         let get = |key: &str, fallback: &str| {
@@ -84,12 +85,15 @@ impl Desired {
                 "ACS username and password must either both be set or both be empty".into(),
             );
         }
-        let port = get("port", "7547")
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p > 0)
-            .ok_or("invalid ACS port")?;
-        let path = get("path", "/cwmp");
+        let port = match acs.map(|s| s.get("port")) {
+            None | Some("") => defaults::PORT,
+            Some(raw) => raw
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or("invalid ACS port")?,
+        };
+        let path = get("path", defaults::PATH);
         if !path.starts_with('/')
             || path
                 .bytes()
@@ -105,31 +109,8 @@ impl Desired {
                 s.number(key, u32::MAX)
             }
         };
-        let start = number("dhcp_start", 100)?;
-        let limit = number("dhcp_limit", 100)?;
-        let hosts = (1u64 << (32 - prefix)) - 1;
-        let host = u32::from(ip) as u64 & hosts;
-        let end = u64::from(start) + u64::from(limit);
-        if s.get("dhcp_enabled") != "0"
-            && (start == 0 || limit == 0 || end > hosts || (host >= start as u64 && host < end))
-        {
-            return Err(
-                "DHCP pool is outside the subnet or includes the management address".into(),
-            );
-        }
-        let lease = if s.get("dhcp_leasetime").is_empty() {
-            "12h"
-        } else {
-            s.get("dhcp_leasetime")
-        }
-        .to_string();
-        if !lease
-            .bytes()
-            .all(|c| c.is_ascii_digit() || matches!(c, b's' | b'm' | b'h' | b'd'))
-            || !lease.bytes().any(|c| c.is_ascii_digit())
-        {
-            return Err("invalid management DHCP lease time".into());
-        }
+        let start = number("dhcp_start", management::DHCP_START)?;
+        let limit = number("dhcp_limit", management::DHCP_LIMIT)?;
         let flag = |key: &str, fallback: bool| -> Result<bool, String> {
             match s.get(key) {
                 "" => Ok(fallback),
@@ -138,7 +119,27 @@ impl Desired {
                 _ => Err(format!("invalid management flag {key}")),
             }
         };
-        let priority = number("priority", 0)?;
+        let dhcp = flag("dhcp_enabled", management::DHCP_ENABLED)?;
+        let hosts = (1u64 << (32 - prefix)) - 1;
+        let host = u32::from(ip) as u64 & hosts;
+        let end = u64::from(start) + u64::from(limit);
+        if dhcp && (start == 0 || limit == 0 || end > hosts || (host >= start as u64 && host < end))
+        {
+            return Err(
+                "DHCP pool is outside the subnet or includes the management address".into(),
+            );
+        }
+        let lease = s
+            .get_nonempty("dhcp_leasetime", management::DHCP_LEASETIME)
+            .to_string();
+        if !lease
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b's' | b'm' | b'h' | b'd'))
+            || !lease.bytes().any(|c| c.is_ascii_digit())
+        {
+            return Err("invalid management DHCP lease time".into());
+        }
+        let priority = number("priority", management::PRIORITY)?;
         if priority > 7 {
             return Err("invalid management priority".into());
         }
@@ -149,15 +150,18 @@ impl Desired {
                 priority,
                 acs_url: format!("http://{ip}:{port}{path}"),
             },
-            enabled: flag("enabled", true)?,
+            enabled: flag("enabled", management::ENABLED)?,
             automatic: mode == "auto",
             address: ip.to_string(),
             prefix,
-            dhcp: flag("dhcp_enabled", true)?,
+            dhcp,
             start,
             limit,
             lease,
-            acs_enabled: get("enabled", "1") == "1",
+            acs_enabled: match acs.map(|s| s.get("enabled")) {
+                None | Some("") => defaults::ENABLED,
+                Some(value) => value == "1",
+            },
             port,
             path,
             username,

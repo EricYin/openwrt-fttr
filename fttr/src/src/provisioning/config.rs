@@ -17,6 +17,12 @@ impl Section {
             .map(String::as_str)
             .unwrap_or("")
     }
+    pub fn get_nonempty<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        match self.get(key) {
+            "" => fallback,
+            value => value,
+        }
+    }
     pub fn number(&self, key: &str, max: u32) -> Result<u32, String> {
         self.get(key)
             .parse::<u32>()
@@ -167,17 +173,25 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
     if globals.len() > 1 {
         return Err("only one provisioning section allowed".into());
     }
+    use fttr_api::uci_defaults::{device, provisioning};
     let mut cfg = Config {
-        freshness: 180,
-        allow_unsupported_as_bridge: true,
+        enabled: provisioning::ENABLED,
+        automatic: provisioning::MODE == "auto",
+        interval_seconds: u64::from(provisioning::INTERVAL_MINUTES) * 60,
+        freshness: provisioning::FRESHNESS,
+        allow_unsupported_as_bridge: provisioning::ALLOW_UNSUPPORTED_AS_BRIDGE,
         ..Config::default()
     };
     cfg.omci_auth = compile_auth(&sections)?;
     if let Some(s) = globals.first() {
-        cfg.enabled = boolean(s.get("enabled"), false)?;
-        cfg.allow_unsupported_as_bridge = boolean(s.get("allow_unsupported_as_bridge"), true)?;
+        cfg.enabled = boolean(s.get("enabled"), provisioning::ENABLED)?;
+        cfg.allow_unsupported_as_bridge = boolean(
+            s.get("allow_unsupported_as_bridge"),
+            provisioning::ALLOW_UNSUPPORTED_AS_BRIDGE,
+        )?;
         cfg.automatic = match s.get("mode") {
-            "" | "manual" => false,
+            "" => provisioning::MODE == "auto",
+            "manual" => false,
             "auto" => true,
             _ => return Err("mode must be manual or auto".into()),
         };
@@ -185,12 +199,12 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             return Err("only diff synchronization is supported".into());
         }
         cfg.interval_seconds = if s.get("interval_minutes").is_empty() {
-            0
+            u64::from(provisioning::INTERVAL_MINUTES) * 60
         } else {
             u64::from(s.number("interval_minutes", 1440)?) * 60
         };
         cfg.freshness = if s.get("freshness").is_empty() {
-            180
+            provisioning::FRESHNESS
         } else {
             s.number("freshness", 86400)? as u64
         };
@@ -202,13 +216,10 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             .get("trigger")
             .cloned()
             .unwrap_or_else(|| {
-                vec![
-                    "config_change".into(),
-                    "device_online".into(),
-                    "cwmp_boot".into(),
-                    "program_start".into(),
-                    "periodic".into(),
-                ]
+                provisioning::TRIGGER
+                    .iter()
+                    .map(|value| (*value).into())
+                    .collect()
             })
             .into_iter()
             .collect();
@@ -265,7 +276,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                 .insert(s.get("optical_sn").to_ascii_uppercase(), slot);
         }
         let omci_adapter = match s.get("omci_adapter") {
-            "" => "auto",
+            "" => device::OMCI_ADAPTER,
             other => other,
         };
         crate::adapters::omci::validate(omci_adapter).map_err(|e| format!("{id}: {e}"))?;
@@ -299,8 +310,9 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             .collect::<Result<BTreeSet<_>, _>>()?;
         let use_defaults = boolean(
             s.get("connection_request_defaults"),
-            s.get("connection_request_username").is_empty()
-                || s.get("connection_request_password").is_empty(),
+            device::CONNECTION_REQUEST_DEFAULTS
+                && (s.get("connection_request_username").is_empty()
+                    || s.get("connection_request_password").is_empty()),
         )
         .map_err(|error| format!("{id}: connection_request_defaults: {error}"))?;
         let port = if s.get("connection_request_port").is_empty() {
@@ -311,10 +323,13 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                 .map_err(|_| format!("{id}: connection_request_port must be 1..65535"))?
         };
         let connection_request = super::model::ConnectionRequest {
-            enabled: boolean(s.get("connection_request"), true)
+            enabled: boolean(s.get("connection_request"), device::CONNECTION_REQUEST)
                 .map_err(|error| format!("{id}: connection_request: {error}"))?,
-            manage_periodic_inform: boolean(s.get("manage_periodic_inform"), true)
-                .map_err(|error| format!("{id}: manage_periodic_inform: {error}"))?,
+            manage_periodic_inform: boolean(
+                s.get("manage_periodic_inform"),
+                device::MANAGE_PERIODIC_INFORM,
+            )
+            .map_err(|error| format!("{id}: manage_periodic_inform: {error}"))?,
             defaults: use_defaults,
             username: s.get("connection_request_username").into(),
             password: s.get("connection_request_password").into(),
@@ -517,7 +532,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                     ));
                 }
                 let priority = if service.get("priority").is_empty() {
-                    0
+                    fttr_api::uci_defaults::network::PRIORITY
                 } else {
                     service.number("priority", 7)?
                 };
@@ -604,7 +619,7 @@ pub(super) fn compile_auth(
         return Err("OMCI authentication requires one named global section".into());
     }
     if let Some((_, s)) = globals.first() {
-        if s.get("schema_version") != "1" {
+        if s.get("schema_version") != fttr_api::uci_defaults::omci_auth::SCHEMA_VERSION {
             return Err("OMCI authentication schema_version must be 1".into());
         }
         auth.global = crate::omci_auth::parse_policy(

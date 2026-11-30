@@ -68,6 +68,7 @@ pub fn parse_ppe_entry(line: &str) -> Option<PpeFlowEntry> {
 }
 
 fn new_status(model: NpuAdmissionModel) -> NpuStatus {
+    use fttr_api::uci_defaults::offload;
     NpuStatus {
         supported: true,
         admission_model: Some(model),
@@ -75,9 +76,11 @@ fn new_status(model: NpuAdmissionModel) -> NpuStatus {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64,
-        bridge: "br-lan".into(),
-        bridge_offload_enabled: true,
-        onu_bridge: true,
+        bridge: offload::BRIDGE.into(),
+        bridge_offload_enabled: offload::ENABLED,
+        wan_upstream: offload::WAN_UPSTREAM,
+        wan_downstream: offload::WAN_DOWNSTREAM,
+        onu_bridge: offload::ONU_BRIDGE,
         ..Default::default()
     }
 }
@@ -569,11 +572,10 @@ mod tests {
         fs::write(airoha_dir.join("fttr_offload_directions"), "9\n").unwrap();
         let bad = status_from_direction_only(&cfg_path, &ppe_dir, &airoha_dir, &net_dir);
         assert!(!bad.direction_mask_valid);
-        assert!(
-            bad.errors
-                .iter()
-                .any(|e| e.contains("fttr_offload_directions"))
-        );
+        assert!(bad
+            .errors
+            .iter()
+            .any(|e| e.contains("fttr_offload_directions")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

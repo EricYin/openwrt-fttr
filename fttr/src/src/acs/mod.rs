@@ -170,7 +170,7 @@ fn init() -> Arc<Server> {
                 state: Arc::new(Mutex::new(state)),
                 enabled,
                 listen: String::new(),
-                path: "/cwmp".into(),
+                path: fttr_api::uci_defaults::acs::PATH.into(),
                 path_policy: Arc::new(Mutex::new(PathPolicy::default())),
                 state_file,
                 auth: (!config.acs_username.is_empty())
