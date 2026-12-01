@@ -29,6 +29,8 @@ pub(super) struct BridgeInventory {
     /// from a previous ONU-ID assignment; our own binding's PortNum is reused so
     /// reconfiguration is idempotent.
     pub gem_side: Vec<(u16, u16, u8)>,
+    /// GEM CTP instance to its reported Port-ID (if the attribute was uploaded).
+    pub gem_ctps: BTreeMap<u16, Option<u16>>,
 }
 
 impl BridgeInventory {
@@ -46,6 +48,7 @@ impl BridgeInventory {
         let mut evtos: BTreeMap<u16, u16> = BTreeMap::new();
         let mut used_port_numbers = Vec::new();
         let mut gem_side = Vec::new();
+        let mut gem_ctps = BTreeMap::new();
         for entity in &mib.entities {
             let attribute = |index: u8| {
                 entity
@@ -107,6 +110,12 @@ impl BridgeInventory {
                         evtos.entry(pointer).or_insert(entity.entity_id);
                     }
                 }
+                268 => {
+                    gem_ctps.insert(
+                        entity.entity_id,
+                        attribute(1).and_then(|v| v.try_into().ok()),
+                    );
+                }
                 _ => {}
             }
         }
@@ -157,6 +166,7 @@ impl BridgeInventory {
             evtos,
             used_port_numbers,
             gem_side,
+            gem_ctps,
         })
     }
 }
@@ -180,6 +190,20 @@ mod tests {
             });
         }
         mib.finish()
+    }
+
+    #[test]
+    fn records_actual_gem_port_ids_independently_of_instance_ids() {
+        let mib = inventory(&[
+            (262, 0x8000, 0x400),
+            (11, 0x101, 0),
+            (268, 0x100, 0),
+            (268, 0x101, 0x101),
+        ]);
+        let plan = BridgeInventory::from_mib(&mib, 0x400, &[0x400]).unwrap();
+        assert_eq!(plan.gem_ctps.get(&0x100), Some(&Some(0)));
+        assert_eq!(plan.gem_ctps.get(&0x101), Some(&Some(0x101)));
+        assert_eq!(plan.gem_ctps.get(&0x102), None);
     }
 
     #[test]
