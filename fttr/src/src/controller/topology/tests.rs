@@ -330,6 +330,31 @@ fn cache_is_bounded_expires_and_detail_uses_the_exact_snapshot() {
 }
 
 #[test]
+fn local_ap_metadata_is_only_attributed_to_associated_stations() {
+    let local = local::collect_with(|object, method| match (object, method) {
+        ("network.wireless", "status") => Some(json!({"radio0": {"interfaces": [
+            {"ifname": "ap-test", "config": {"ssid": "Test network"}}
+        ]}})),
+        ("hostapd.ap-test", "get_clients") => Some(json!({"freq": 5180, "clients": {
+            "02:00:00:00:00:01": {"assoc": true, "signal": 4294967237u32, "rate": {"rx": 144400, "tx": 86600}},
+            "02:00:00:00:00:02": {"assoc": false, "signal": -65},
+            "02:00:00:00:00:03": {"assoc": true, "signal": 0, "rate": {"rx": 0}}
+        }})),
+        _ => None,
+    });
+    assert_eq!(local.associated.len(), 2);
+    let wifi = local.associated[0].wifi.as_ref().unwrap();
+    assert_eq!(wifi.ssid.as_deref(), Some("Test network"));
+    assert_eq!(wifi.signal_dbm, Some(-59));
+    assert_eq!(wifi.frequency_mhz, Some(5180));
+    assert_eq!(wifi.rx_kbps, Some(144400));
+    assert_eq!(wifi.tx_kbps, Some(86600));
+    let unknown = local.associated[1].wifi.as_ref().unwrap();
+    assert_eq!(unknown.signal_dbm, None);
+    assert_eq!(unknown.rx_kbps, None);
+}
+
+#[test]
 fn pages_are_snapshot_bound_and_unknown_inventory_is_not_an_empty_success_count() {
     let mut snapshot = project(
         status(vec![onu("TEST00000001", 0)]),
@@ -348,6 +373,8 @@ fn pages_are_snapshot_bound_and_unknown_inventory_is_not_an_empty_success_count(
                 relation: TopologyRelation::LearnedBehind,
                 source: "bridge.fdb".into(),
                 interface: None,
+                bridge_learning: None,
+                wifi: None,
             })
             .collect(),
     );

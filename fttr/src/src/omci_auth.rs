@@ -10,52 +10,10 @@ use std::{
     },
 };
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub enum Policy {
-    #[default]
-    Disabled,
-    LoidPassword {
-        loid: Vec<u8>,
-        password: Vec<u8>,
-    },
-}
-// No Debug/Serialize: comparison credentials stay out of configuration diagnostics.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Config {
-    pub global: Policy,
-    pub devices: BTreeMap<String, Policy>,
-    pub selections: BTreeMap<String, String>,
-}
-impl Config {
-    pub fn effective(&self, serial: &str) -> &Policy {
-        self.devices.get(serial).unwrap_or(&self.global)
-    }
-}
-
-pub(crate) fn parse_policy(
-    mode: &str,
-    loid: &str,
-    password: &str,
-    device: bool,
-) -> Result<Option<Policy>, String> {
-    match mode {
-        "" | "inherit" if device => Ok(None),
-        "disabled" => Ok(Some(Policy::Disabled)),
-        "loid_password" => {
-            let valid = |v: &str, max: usize| {
-                !v.is_empty() && v.len() <= max && v.bytes().all(|b| (0x20..=0x7e).contains(&b))
-            };
-            if !valid(loid, 24) || !valid(password, 12) {
-                return Err("OMCI authentication requires printable ASCII LOID (1–24 bytes) and password (1–12 bytes)".into());
-            }
-            Ok(Some(Policy::LoidPassword {
-                loid: loid.as_bytes().to_vec(),
-                password: password.as_bytes().to_vec(),
-            }))
-        }
-        _ => Err("invalid OMCI auth_mode".into()),
-    }
-}
+pub(crate) mod password_exchange;
+mod policy;
+pub(crate) use policy::parse_policy;
+pub use policy::{Config, Policy};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -86,8 +44,14 @@ struct Grant {
     token: Arc<AtomicBool>,
     platform: PlatformContext,
     state: fttr_api::OmciAuthState,
-    reported: Option<(String, String)>,
+    reported: Reported,
     epoch: u64,
+}
+#[derive(Default)]
+struct Reported {
+    loid: Option<String>,
+    password: Option<String>,
+    ploam: Option<[u8; 10]>,
 }
 #[derive(Default)]
 struct Registry {
@@ -121,6 +85,9 @@ fn configure_registry(
     for (&id, grant) in &mut r.grants {
         if config.effective(&grant.serial) != &grant.policy
             || selections.get(&grant.serial) != config.selections.get(&grant.serial)
+            || r.config
+                .as_ref()
+                .is_some_and(|old| old.allows_sn(&grant.serial) != config.allows_sn(&grant.serial))
         {
             grant.state = fttr_api::OmciAuthState::Pending;
             grant.token.store(true, Ordering::Release);
@@ -175,10 +142,7 @@ pub(crate) fn admit(id: u8, action: impl FnOnce() -> io::Result<()>) -> io::Resu
 pub(crate) fn status(serial: &str) -> fttr_api::OmciAuthStatus {
     let r = registry().lock().unwrap();
     let policy = r.config.as_ref().map(|c| c.effective(serial));
-    let mode = match policy {
-        Some(Policy::LoidPassword { .. }) => fttr_api::OmciAuthMode::LoidPassword,
-        _ => fttr_api::OmciAuthMode::Disabled,
-    };
+    let mode = policy.map_or(fttr_api::OmciAuthMode::Disabled, Policy::mode);
     let grant = r.grants.values().find(|g| {
         g.serial == serial && Some(&g.policy) == policy && !g.token.load(Ordering::Acquire)
     });
@@ -194,9 +158,21 @@ pub(crate) fn status(serial: &str) -> fttr_api::OmciAuthStatus {
             fttr_api::OmciAuthSource::Global
         },
         state: grant.map_or(fttr_api::OmciAuthState::Pending, |g| g.state),
-        backend: grant.map(|g| g.backend.name.to_string()),
-        reported_loid: grant.and_then(|g| g.reported.as_ref().map(|v| v.0.clone())),
-        reported_password: grant.and_then(|g| g.reported.as_ref().map(|v| v.1.clone())),
+        backend: grant.map(|g| {
+            match g.policy {
+                Policy::Sn => "gpon-sn",
+                Policy::PloamPassword(_) | Policy::SnPloamPassword(_) => "gpon-ploam",
+                _ => g.backend.name,
+            }
+            .into()
+        }),
+        reported_loid: grant.and_then(|g| g.reported.loid.clone()),
+        reported_password: grant.and_then(|g| g.reported.password.clone()),
+        reported_ploam_password_hex: grant.and_then(|g| {
+            g.reported
+                .ploam
+                .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect())
+        }),
     }
 }
 
@@ -209,10 +185,11 @@ pub(crate) fn authenticate(
     id: u8,
     token: Arc<AtomicBool>,
     backend: Layout,
+    password_client: &password_exchange::Client,
 ) -> io::Result<()> {
     let serial = crate::controller::service::onu_serial(id)
         .ok_or_else(|| io::Error::other("OMCI authentication identity unavailable"))?;
-    let policy = {
+    let (policy, sn_allowed) = {
         let mut r = registry().lock().unwrap();
         if token.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -245,17 +222,41 @@ pub(crate) fn authenticate(
                 token: token.clone(),
                 platform,
                 state: fttr_api::OmciAuthState::Checking,
-                reported: None,
+                reported: Reported::default(),
                 epoch,
             },
         );
-        policy
+        (
+            policy,
+            r.config.as_ref().is_some_and(|c| c.allows_sn(&serial)),
+        )
     };
-    let mut reported = None;
+    let mut reported = Reported::default();
     let result = (|| {
         // Also retire forwarding left by an earlier daemon/registration before
         // exchanging credentials. A new grant must never inherit carrier.
         platform.revoke_business(id)?;
+        if !crate::controller::service::operation_confirmed(id)
+            || crate::controller::service::onu_serial(id).as_ref() != Some(&serial)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "ONU registration changed",
+            ));
+        }
+        if !sn_allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ONU serial not configured",
+            ));
+        }
+        match &policy {
+            Policy::Sn => return Ok(()),
+            Policy::PloamPassword(expected) | Policy::SnPloamPassword(expected) => {
+                return verify_ploam(expected, password_client.request()?, &mut reported);
+            }
+            _ => (),
+        }
         let exchange = (|| {
             let _lock = crate::platform::openwrt::onu_lock::lock_onu(id)?;
             let mut session = OmciSession::new(platform.transport(id)?);
@@ -279,12 +280,15 @@ pub(crate) fn authenticate(
             match &policy {
                 Policy::Disabled => {
                     let (loid, password) = read_credentials(&mut session, backend)?;
-                    reported = Some((credential_text(&loid), credential_text(&password)));
+                    reported.loid = Some(credential_text(&loid));
+                    reported.password = Some(credential_text(&password));
                     Ok(())
                 }
                 Policy::LoidPassword { loid, password } => {
-                    verify(&mut session, backend, loid, password, &mut reported)
+                    verify(&mut session, backend, loid, Some(password), &mut reported)
                 }
+                Policy::Loid(loid) => verify(&mut session, backend, loid, None, &mut reported),
+                _ => unreachable!("non-OMCI policies handled above"),
             }
         })();
         // Credential discovery is informational when authentication is disabled.
@@ -309,7 +313,7 @@ pub(crate) fn authenticate(
     if let Some(grant) = r
         .grants
         .get_mut(&id)
-        .filter(|g| Arc::ptr_eq(&g.token, &token))
+        .filter(|g| g.serial == serial && Arc::ptr_eq(&g.token, &token))
     {
         grant.reported = reported;
         grant.state = match &result {
@@ -320,15 +324,20 @@ pub(crate) fn authenticate(
             }
             Err(_) => fttr_api::OmciAuthState::Error,
         };
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "ONU authentication grant replaced",
+        ));
     }
     // Transport errors can contain raw frames; return only a typed, credential-free reason.
     result.map_err(|e| {
         io::Error::new(
             e.kind(),
             if e.kind() == io::ErrorKind::PermissionDenied {
-                "OMCI authentication denied"
+                "ONU authentication denied"
             } else {
-                "OMCI authentication exchange failed"
+                "ONU authentication exchange failed"
             },
         )
     })
@@ -341,27 +350,44 @@ fn matches_field(bytes: &[u8], expected: &[u8], width: usize) -> bool {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(width);
     bytes[..end] == *expected && bytes[end..].iter().all(|b| *b == 0)
 }
-pub(crate) fn verify(
+fn verify_ploam(expected: &[u8; 10], actual: [u8; 10], reported: &mut Reported) -> io::Result<()> {
+    reported.ploam = Some(actual);
+    if &actual == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "GPON password mismatch",
+        ))
+    }
+}
+fn verify(
     session: &mut OmciSession,
     layout: Layout,
     loid: &[u8],
-    password: &[u8],
-    reported: &mut Option<(String, String)>,
+    password: Option<&[u8]>,
+    reported: &mut Reported,
 ) -> io::Result<()> {
-    let (actual_loid, actual_password) = read_credentials(session, layout)?;
-    *reported = Some((
-        credential_text(&actual_loid),
-        credential_text(&actual_password),
-    ));
-    if loid.len() > layout.loid_width || password.len() > layout.password_width {
+    let loid_response = session.get(layout.class, 0, layout.loid_mask)?;
+    let actual_loid = &loid_response.payload[3..3 + layout.loid_width];
+    reported.loid = Some(credential_text(actual_loid));
+    let password_matches = if let Some(expected) = password {
+        let response = session.get(layout.class, 0, layout.password_mask)?;
+        let actual = &response.payload[3..3 + layout.password_width];
+        reported.password = Some(credential_text(actual));
+        matches_field(actual, expected, layout.password_width)
+    } else {
+        true
+    };
+    if loid.len() > layout.loid_width || password.is_some_and(|p| p.len() > layout.password_width) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "credentials exceed authentication backend width",
         ));
     }
-    let status = if !matches_field(&actual_loid, loid, layout.loid_width) {
+    let status = if !matches_field(actual_loid, loid, layout.loid_width) {
         2
-    } else if !matches_field(&actual_password, password, layout.password_width) {
+    } else if !password_matches {
         3
     } else {
         1
@@ -552,7 +578,7 @@ mod tests {
             token: Arc::new(AtomicBool::new(false)),
             platform: PlatformContext::test_context(),
             state: fttr_api::OmciAuthState::Verified,
-            reported: Some(("test-onu".into(), "test-pass".into())),
+            reported: Reported::default(),
             epoch: 1,
         }
     }
@@ -768,45 +794,127 @@ mod tests {
     fn backend_width_denial_still_reports_onu_credentials() {
         let (mut session, remaining) = exchange(1, 0, None);
         remaining.lock().unwrap().pop_back();
-        let mut reported = None;
+        let mut reported = Reported::default();
         assert_eq!(
             verify(
                 &mut session,
                 STANDARD,
                 &[b'x'; 25],
-                b"test-pass",
+                Some(b"test-pass"),
                 &mut reported,
             )
             .unwrap_err()
             .kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert_eq!(reported, Some(("test-onu".into(), "test-pass".into())));
+        assert_demo_credentials(&reported);
         assert!(remaining.lock().unwrap().is_empty());
     }
     #[test]
     fn success_requires_notification_and_status_readback() {
         let (mut session, remaining) = exchange(1, 0, Some(1));
-        let mut reported = None;
+        let mut reported = Reported::default();
         verify(
             &mut session,
             STANDARD,
             b"test-onu",
-            b"test-pass",
+            Some(b"test-pass"),
             &mut reported,
         )
         .unwrap();
-        assert_eq!(reported, Some(("test-onu".into(), "test-pass".into())));
+        assert_demo_credentials(&reported);
         assert!(remaining.lock().unwrap().is_empty());
         let (mut session, _) = exchange(1, 0, Some(0));
         assert_eq!(
-            verify(&mut session, STANDARD, b"test-onu", b"test-pass", &mut None)
-                .unwrap_err()
-                .kind(),
+            verify(
+                &mut session,
+                STANDARD,
+                b"test-onu",
+                Some(b"test-pass"),
+                &mut Reported::default()
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         let (mut session, _) = exchange(1, 2, None);
-        assert!(verify(&mut session, STANDARD, b"test-onu", b"test-pass", &mut None).is_err());
+        assert!(verify(
+            &mut session,
+            STANDARD,
+            b"test-onu",
+            Some(b"test-pass"),
+            &mut Reported::default()
+        )
+        .is_err());
+    }
+    fn assert_demo_credentials(reported: &Reported) {
+        assert_eq!(reported.loid.as_deref(), Some("test-onu"));
+        assert_eq!(reported.password.as_deref(), Some("test-pass"));
+    }
+    #[test]
+    fn loid_only_never_requires_a_password_attribute_but_still_notifies_status() {
+        for (expected, status) in [(b"test-onu".as_slice(), 1), (b"wrong".as_slice(), 2)] {
+            let (mut session, remaining) = exchange(status, 0, (status == 1).then_some(1));
+            remaining.lock().unwrap().remove(1); // optional logical password GET is not supported
+            let mut reported = Reported::default();
+            let result = verify(&mut session, STANDARD, expected, None, &mut reported);
+            assert_eq!(result.is_ok(), status == 1);
+            assert_eq!(reported.loid.as_deref(), Some("test-onu"));
+            assert_eq!(reported.password, None);
+            assert!(remaining.lock().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn ploam_compares_all_ten_octets_including_bytes_after_nul() {
+        let expected = [0x12, 0, 0xfe, 0, 0, 0, 0, 0, 0, 0];
+        let mut different = expected;
+        different[9] = 1;
+        let mut reported = Reported::default();
+        assert!(verify_ploam(&expected, expected, &mut reported).is_ok());
+        assert_eq!(
+            verify_ploam(&expected, different, &mut reported)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(reported.ploam, Some(different));
+        assert_eq!(reported.password, None);
+    }
+    #[test]
+    fn removing_and_adding_inherited_sn_membership_invalidates_grants_immediately() {
+        for policy in [Policy::Sn, Policy::SnPloamPassword([7; 10])] {
+            let serial = "TEST00000010";
+            let mut config = Config {
+                global: policy.clone(),
+                ..Config::default()
+            };
+            config.configured_sns.insert(serial.into());
+            let mut r = Registry {
+                config: Some(config.clone()),
+                ..Registry::default()
+            };
+            r.grants.insert(1, grant(serial, policy.clone()));
+            config.configured_sns.clear();
+            assert!(!config.allows_sn(serial));
+            let mut revoked = Vec::new();
+            configure_registry(&mut r, &config, |id, _| {
+                revoked.push(id);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!permitted(&r.grants[&1]));
+            let mut denied = grant(serial, policy);
+            denied.state = fttr_api::OmciAuthState::Denied;
+            r.grants.insert(1, denied);
+            config.configured_sns.insert(serial.into());
+            configure_registry(&mut r, &config, |id, _| {
+                revoked.push(id);
+                Ok(())
+            })
+            .unwrap();
+            assert!(r.grants[&1].token.load(Ordering::Acquire));
+            assert_eq!(revoked, [1, 1]);
+        }
     }
     #[test]
     fn mismatch_denies_even_if_onu_rejects_notification_and_retains_actual_values() {
@@ -815,19 +923,22 @@ mod tests {
             (b"test-onu".as_slice(), b"other-pass".as_slice(), 3),
         ] {
             let (mut session, remaining) = exchange(status, 2, None);
-            let mut reported = None;
+            let mut reported = Reported::default();
             assert_eq!(
-                verify(&mut session, STANDARD, loid, password, &mut reported)
+                verify(&mut session, STANDARD, loid, Some(password), &mut reported)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::PermissionDenied
             );
-            assert_eq!(reported, Some(("test-onu".into(), "test-pass".into())));
+            assert_demo_credentials(&reported);
             assert!(remaining.lock().unwrap().is_empty());
         }
     }
     #[test]
     fn inheritance_is_whole_policy_and_inactive_fields_are_ignored() {
+        let parse_policy = |mode, loid, password, device| {
+            super::parse_policy(mode, loid, password, "", "", device)
+        };
         assert!(parse_policy("inherit", "", "", false).is_err());
         assert!(parse_policy("password", "", "", true).is_err());
         assert!(parse_policy("loid_password", "id", "", true).is_err());

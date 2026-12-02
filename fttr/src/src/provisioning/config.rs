@@ -626,11 +626,15 @@ pub(super) fn compile_auth(
             s.get("auth_mode"),
             s.get("auth_loid"),
             s.get("auth_password"),
+            s.get("auth_ploam_password"),
+            s.get("auth_ploam_password_hex"),
             false,
         )?
         .unwrap();
     }
     for s in sections.values().filter(|s| s.kind == "device") {
+        auth.configured_sns
+            .insert(s.get("optical_sn").to_ascii_uppercase());
         auth.selections.insert(
             s.get("optical_sn").to_ascii_uppercase(),
             s.get("omci_adapter").into(),
@@ -639,6 +643,8 @@ pub(super) fn compile_auth(
             s.get("auth_mode"),
             s.get("auth_loid"),
             s.get("auth_password"),
+            s.get("auth_ploam_password"),
+            s.get("auth_ploam_password_hex"),
             true,
         )? {
             auth.devices
@@ -673,6 +679,31 @@ mod connection_request_tests;
 mod tests {
     use super::*;
     use crate::config::words;
+    #[test]
+    fn gpon_auth_accepts_exactly_one_representation_and_never_inherits_partial_credentials() {
+        use crate::omci_auth::Policy;
+        let global = "config omci_auth 'global'\n option schema_version '1'\n option auth_mode 'ploam_password'\n";
+        for invalid in ["", "option auth_password 'logical'", "option auth_ploam_password '01234567890'", "option auth_ploam_password_hex 'abc'", "option auth_ploam_password_hex '0000000000000000000z'", "option auth_ploam_password 'x'\n option auth_ploam_password_hex '00000000000000000001'"] {
+            assert!(parse(&format!("{global} {invalid}\n")).is_err());
+        }
+        let parsed = parse(&format!("{global} option auth_ploam_password ' pw '\n")).unwrap();
+        assert!(parsed.omci_auth.global == Policy::PloamPassword(*b" pw \0\0\0\0\0\0"));
+        let binary = format!("{global} option auth_ploam_password_hex '0001020304050607FEff'\n");
+        assert!(
+            parse(&binary).unwrap().omci_auth.global
+                == Policy::PloamPassword([0, 1, 2, 3, 4, 5, 6, 7, 254, 255])
+        );
+        let device = "config device 'child'\n option optical_sn 'TEST00000003'\n option cwmp_id 'test-child'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n";
+        let cfg = parse_expanded(&format!("{binary}{device} option auth_mode 'sn'\n"))
+            .unwrap()
+            .omci_auth;
+        assert!(cfg.configured_sns.contains("TEST00000003"));
+        assert!(cfg.effective("TEST00000003") == &Policy::Sn);
+        assert!(parse_expanded(&format!(
+            "{binary}{device} option auth_mode 'sn_ploam_password'\n"
+        ))
+        .is_err());
+    }
     #[test]
     fn auth_versions_and_atomic_overrides() {
         use crate::omci_auth::Policy;

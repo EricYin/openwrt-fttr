@@ -84,6 +84,13 @@ pub(crate) struct Services {
     platform: crate::platform::context::PlatformContext,
     pub states: States,
     tokens: BTreeMap<u8, Arc<AtomicBool>>,
+    password_ports: BTreeMap<
+        u8,
+        (
+            crate::platform::context::PlatformContext,
+            crate::omci_auth::password_exchange::Port,
+        ),
+    >,
 }
 impl Services {
     pub fn new(platform: crate::platform::context::PlatformContext, states: States) -> Self {
@@ -91,6 +98,7 @@ impl Services {
             platform,
             states,
             tokens: BTreeMap::new(),
+            password_ports: BTreeMap::new(),
         }
     }
     pub fn stop(&mut self, id: u8) {
@@ -98,6 +106,7 @@ impl Services {
             token.store(true, Ordering::Release);
         }
         crate::omci_auth::forget(id);
+        self.password_ports.remove(&id);
         if let Some(state) = self.states.lock().unwrap().get_mut(&id) {
             state.phase = BusinessPhase::Offline;
             state.mib = None;
@@ -124,6 +133,17 @@ impl Services {
             if let Some(serial) = onu_serial(id) {
                 self.start(id, serial[..4].to_owned());
             }
+        }
+    }
+    // Run on the PLOAM owner after handling received frames and retiring slots.
+    pub fn poll_password_requests(&mut self) {
+        for (platform, port) in self.password_ports.values_mut() {
+            port.poll(|frame| platform.send_ploam(frame));
+        }
+    }
+    pub fn observe_password(&mut self, frame: &crate::pon_engine::ploam::PloamFrame) {
+        if let Some((_, port)) = self.password_ports.get_mut(&frame.onu_id) {
+            port.observe(frame);
         }
     }
     pub fn start(&mut self, id: u8, vendor: String) {
@@ -153,6 +173,9 @@ impl Services {
         );
         let token = Arc::new(AtomicBool::new(false));
         self.tokens.insert(id, token.clone());
+        let (port, password_client) =
+            crate::omci_auth::password_exchange::channel(id, token.clone());
+        self.password_ports.insert(id, (platform, port));
         let states = self.states.clone();
         let _ = thread::Builder::new()
             .name(format!("onu-{id}-svc"))
@@ -224,7 +247,7 @@ impl Services {
                         }
                         wake = Some(notification);
                     }
-                    adapter.configure(platform, id, token.clone())
+                    adapter.configure(platform, id, token.clone(), &password_client)
                     .and_then(|()| {
                         if token.load(Ordering::Acquire) { return Ok(()); }
                         let phase = adapter.verification_status();

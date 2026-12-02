@@ -572,7 +572,11 @@ pub struct DeviceOmciManagement {
 #[serde(rename_all = "snake_case")]
 pub enum OmciAuthMode {
     Disabled,
+    Sn,
+    Loid,
     LoidPassword,
+    PloamPassword,
+    SnPloamPassword,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
@@ -602,6 +606,10 @@ pub struct OmciAuthStatus {
     /// Actual ONU-reported credentials, never the configured comparison values.
     pub reported_loid: Option<String>,
     pub reported_password: Option<String>,
+    /// Exact ten GPON PLOAM octets (hex), separate from the OMCI logical password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub reported_ploam_password_hex: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

@@ -295,6 +295,31 @@ pub struct TopologyClient {
     pub relation: TopologyRelation,
     pub source: String,
     pub interface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub bridge_learning: Option<TopologyBridgeLearning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub wifi: Option<TopologyWifiClient>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct TopologyWifiClient {
+    pub ssid: Option<String>,
+    pub signal_dbm: Option<i16>,
+    pub frequency_mhz: Option<u32>,
+    pub rx_kbps: Option<u32>,
+    pub tx_kbps: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct TopologyBridgeLearning {
+    pub bridge: String,
+    /// Time since the MAC was learned/refreshed, measured when the bridge was read.
+    /// Zero-tick entries cannot distinguish recent activity from static state.
+    pub age_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

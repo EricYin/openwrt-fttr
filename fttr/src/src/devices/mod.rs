@@ -319,13 +319,20 @@ impl Adapter {
             Self::Unavailable => BusinessPhase::Verifying,
         }
     }
-    pub fn configure(
+    pub(crate) fn configure(
         self,
         platform: crate::platform::context::PlatformContext,
         id: u8,
         token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        password_client: &crate::omci_auth::password_exchange::Client,
     ) -> std::io::Result<()> {
-        crate::omci_auth::authenticate(platform, id, token.clone(), self.auth_layout())?;
+        crate::omci_auth::authenticate(
+            platform,
+            id,
+            token.clone(),
+            self.auth_layout(),
+            password_client,
+        )?;
         match self {
             #[cfg(feature = "device-hl202")]
             Self::Hl202 => {
