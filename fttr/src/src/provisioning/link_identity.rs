@@ -4,19 +4,38 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 
 const MAX_FDB_BYTES: u64 = 1024 * 1024;
-const MAX_AGE_TICKS: u32 = 60 * 100; // Linux bridge sysfs exposes USER_HZ (100) ticks.
+const USER_HZ: u32 = 100; // Linux bridge sysfs exposes USER_HZ ticks.
+const MAX_AGE_TICKS: u32 = 60 * USER_HZ;
+
+pub(crate) struct LearnedLink {
+    pub onu_serial: String,
+    pub bridge: String,
+    pub age_seconds: Option<f64>,
+}
 
 pub(crate) fn discover(
     onus: &BTreeMap<u16, String>,
     interfaces: &BTreeMap<u16, String>,
 ) -> Result<BTreeMap<String, String>, String> {
+    observe(onus, interfaces).map(|links| {
+        links
+            .into_iter()
+            .map(|(mac, link)| (mac, link.onu_serial))
+            .collect()
+    })
+}
+
+pub(crate) fn observe(
+    onus: &BTreeMap<u16, String>,
+    interfaces: &BTreeMap<u16, String>,
+) -> Result<BTreeMap<String, LearnedLink>, String> {
     read_links(onus, interfaces).map_err(|e| format!("ONU source-link discovery: {e}"))
 }
 
 fn read_links(
     onus: &BTreeMap<u16, String>,
     interfaces: &BTreeMap<u16, String>,
-) -> io::Result<BTreeMap<String, String>> {
+) -> io::Result<BTreeMap<String, LearnedLink>> {
     let mut bridges: BTreeMap<String, BTreeMap<u16, String>> = BTreeMap::new();
     for (onu, sn) in onus {
         let Some(interface) = interfaces.get(onu) else {
@@ -54,7 +73,7 @@ fn read_links(
             ));
         }
     }
-    let mut result = BTreeMap::new();
+    let mut result = BTreeMap::<String, LearnedLink>::new();
     let mut conflicts = BTreeSet::new();
     for (bridge, ports) in bridges {
         let mut data = Vec::new();
@@ -67,19 +86,32 @@ fn read_links(
                 "invalid or oversized bridge FDB",
             ));
         }
-        for (mac, sn) in resolve_fdb(&data, &ports) {
-            if result.get(&mac).is_some_and(|old| old != &sn) {
+        for (mac, (onu_serial, age)) in resolve_fdb(&data, &ports) {
+            if result
+                .get(&mac)
+                .is_some_and(|old| old.onu_serial != onu_serial)
+            {
                 conflicts.insert(mac.clone());
             }
-            result.insert(mac, sn);
+            result.insert(
+                mac,
+                LearnedLink {
+                    onu_serial,
+                    bridge: bridge.clone(),
+                    age_seconds: age.map(|ticks| f64::from(ticks) / f64::from(USER_HZ)),
+                },
+            );
         }
     }
     result.retain(|mac, _| !conflicts.contains(mac));
     Ok(result)
 }
 
-fn resolve_fdb(data: &[u8], ports: &BTreeMap<u16, String>) -> BTreeMap<String, String> {
-    let mut learned: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
+fn resolve_fdb(
+    data: &[u8],
+    ports: &BTreeMap<u16, String>,
+) -> BTreeMap<String, (String, Option<u32>)> {
+    let mut learned: BTreeMap<String, BTreeMap<u16, Option<u32>>> = BTreeMap::new();
     for entry in data.chunks_exact(16) {
         let age = u32::from_ne_bytes(entry[8..12].try_into().unwrap());
         if entry[7] != 0 || entry[0] & 1 != 0 || age > MAX_AGE_TICKS {
@@ -90,7 +122,13 @@ fn resolve_fdb(data: &[u8], ports: &BTreeMap<u16, String>) -> BTreeMap<String, S
             .map(|b| format!("{b:02X}"))
             .collect::<String>();
         let port = u16::from(entry[6]) | (u16::from(entry[12]) << 8);
-        learned.entry(mac).or_default().insert(port);
+        // brforward also encodes static entries with zero ticks. Do not report
+        // that value as a measured age. For duplicates on a port, keep the
+        // most recent timed learning observation (the sysfs view has no VID).
+        let youngest = learned.entry(mac).or_default().entry(port).or_default();
+        if age != 0 && youngest.is_none_or(|previous| age < previous) {
+            *youngest = Some(age);
+        }
     }
     learned
         .into_iter()
@@ -98,10 +136,8 @@ fn resolve_fdb(data: &[u8], ports: &BTreeMap<u16, String>) -> BTreeMap<String, S
             if seen.len() != 1 {
                 return None;
             }
-            ports
-                .get(seen.first().unwrap())
-                .cloned()
-                .map(|sn| (mac, sn))
+            let (port, age) = seen.into_iter().next()?;
+            ports.get(&port).cloned().map(|sn| (mac, (sn, age)))
         })
         .collect()
 }
@@ -125,7 +161,7 @@ mod tests {
         let ports = BTreeMap::from([(275, "H3CT12345678".into())]);
         assert_eq!(
             resolve_fdb(&entry(275, false, 100), &ports)["02AABBCCDDEE"],
-            "H3CT12345678"
+            ("H3CT12345678".into(), Some(100))
         );
         for e in [
             entry(275, true, 0),
@@ -134,6 +170,22 @@ mod tests {
         ] {
             assert!(resolve_fdb(&e, &ports).is_empty());
         }
+    }
+
+    #[test]
+    fn only_nonzero_fdb_ages_can_establish_learning_time() {
+        let ports = BTreeMap::from([(19, "H3CT12345678".into())]);
+        assert_eq!(
+            resolve_fdb(&entry(19, false, 0), &ports)["02AABBCCDDEE"].1,
+            None
+        );
+        let data = [
+            entry(19, false, 180),
+            entry(19, false, 75),
+            entry(19, false, 0),
+        ]
+        .concat();
+        assert_eq!(resolve_fdb(&data, &ports)["02AABBCCDDEE"].1, Some(75));
     }
 
     #[test]

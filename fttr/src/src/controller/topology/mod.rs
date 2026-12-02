@@ -583,7 +583,7 @@ fn collect_clients(
         })
         .collect();
     let learned = if !eligible.is_empty() {
-        crate::provisioning::link_identity::discover(onus, onu_interfaces).ok()
+        crate::provisioning::link_identity::observe(onus, onu_interfaces).ok()
     } else {
         None
     };
@@ -609,8 +609,8 @@ fn collect_clients(
             .into(),
         ),
     });
-    for (mac, sn) in learned.unwrap_or_default() {
-        if let (Some(mac), Some(parent)) = (normalize_mac(&mac), node_by_sn.get(&sn)) {
+    for (mac, link) in learned.unwrap_or_default() {
+        if let (Some(mac), Some(parent)) = (normalize_mac(&mac), node_by_sn.get(&link.onu_serial)) {
             if excluded.contains(&mac) {
                 continue;
             }
@@ -626,8 +626,13 @@ fn collect_clients(
                     source: "bridge.fdb".into(),
                     interface: onus
                         .iter()
-                        .find(|(_, serial)| **serial == sn)
+                        .find(|(_, serial)| **serial == link.onu_serial)
                         .and_then(|(id, _)| onu_interfaces.get(id).cloned()),
+                    bridge_learning: Some(TopologyBridgeLearning {
+                        bridge: link.bridge,
+                        age_seconds: link.age_seconds,
+                    }),
+                    wifi: None,
                 });
         }
     }

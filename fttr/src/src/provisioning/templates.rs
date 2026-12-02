@@ -275,13 +275,22 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "device",
                 "name",
             ],
-            "omci_auth" => &["auth_mode", "auth_loid", "auth_password", "schema_version"],
+            "omci_auth" => &[
+                "auth_mode",
+                "auth_loid",
+                "auth_password",
+                "auth_ploam_password",
+                "auth_ploam_password_hex",
+                "schema_version",
+            ],
             "optical" => &["enabled", "downstream_tx_enabled", "fec_enabled"],
             "calibration" => &["source"],
             "device" => &[
                 "auth_mode",
                 "auth_loid",
                 "auth_password",
+                "auth_ploam_password",
+                "auth_ploam_password_hex",
                 "name",
                 "optical_sn",
                 "onu_id",
@@ -914,7 +923,8 @@ mod tests {
     #[test]
     fn acs_bridge_and_redirect_rules_validate_cidr_port_path_and_device_and_keep_business_revision()
     {
-        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\n";
+        // Redirect rules select an optical device independently of its provisioning backend.
+        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n";
         let off = super::compile(base).unwrap();
         assert!(!off.acs_bridge.enabled);
         let on = super::compile(&format!(
@@ -952,10 +962,12 @@ mod tests {
             "config acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '/bad/../path'\n",
             "config acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option scope 'wan'\n",
             "config acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'missing'\n",
-            "config device 'dup'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\nconfig acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'H3CT1234ABCD'\n",
         ] {
             assert!(super::compile(&format!("{base}{bad}")).is_err(), "{bad}");
         }
+        let ambiguous = format!("{base}config device 'H3CT1234ABCD'\n option optical_sn 'H3CT1234ABCE'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\nconfig acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'H3CT1234ABCD'\n");
+        let error = super::compile(&ambiguous).err().unwrap();
+        assert!(error.contains("ambiguous device target"), "{error}");
     }
 
     #[test]

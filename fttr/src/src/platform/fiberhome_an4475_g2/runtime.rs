@@ -23,7 +23,7 @@ use crate::{
     },
     pon_engine::{
         omci::{session::OmciTransport, wire::BaselineFrame},
-        ploam::PloamFrame,
+        ploam::{PloamFrame, PLOAM_UPSTREAM_PASSWORD},
         PonEngine,
     },
 };
@@ -46,6 +46,7 @@ const FSL_DEVICE_PATH: &str = "/dev/fsl-1fbd4000.fsl";
 const NNI_INTERFACE: &str = "fttr0";
 const SERIAL_NUMBER_ONU_MSG_ID: u8 = 1;
 const PLOAM_MSG_DYING_GASP: u8 = 3;
+const PLOAM_POLL_BUDGET: usize = 16;
 
 fn cleanup_retired_onu(session: &mut FslOltSession<Device>, id: u8) -> io::Result<()> {
     let res = super::active_resources().onu(id)?;
@@ -2215,7 +2216,7 @@ async fn run_async(platform: PlatformContext) {
                 let run_timeouts = last_timeout_check.elapsed() >= Duration::from_secs(1);
                 let poll_result = with_session(|session| {
                     require_usable(session)?;
-                    let report = session.poll_once(16, 16, &mut |delay| {
+                    let report = session.poll_once(PLOAM_POLL_BUDGET, 16, &mut |delay| {
                         thread::sleep(delay);
                         Ok(())
                     })?;
@@ -2282,6 +2283,7 @@ async fn run_async(platform: PlatformContext) {
                     }
 
                     let mut newly_active = Vec::new();
+                    let mut passwords = Vec::new();
                     for record in &report.ploams {
                         // No further protocol writes once the transport has failed.
                         if session.bus().fault().is_some() || session.needs_reconciliation() {
@@ -2357,6 +2359,16 @@ async fn run_async(platform: PlatformContext) {
                                     }
                                 }
                                 Some(_) => {}
+                            }
+                        } else if record.message_id() == PLOAM_UPSTREAM_PASSWORD {
+                            // poll_once already excludes stock-flagged records. Require
+                            // a valid GPON CRC and an existing active registration too.
+                            if record.onu_id().and_then(|id| session.onu(id))
+                                .is_some_and(|onu| onu.state == FslOnuState::Active)
+                            {
+                                if let Some(frame) = super::olt::parse_upstream_ploam(record) {
+                                    passwords.push(frame);
+                                }
                             }
                         } else if record.message_id() == PLOAM_MSG_DYING_GASP {
                             if let Some(onu_id) = record.onu_id() {
@@ -2446,11 +2458,17 @@ async fn run_async(platform: PlatformContext) {
                                 && current.serial_number == candidate.serial_number
                         })
                     });
-                    Ok((deactivated, newly_active, report.errors.is_empty()))
+                    let clean_poll = report.errors.is_empty();
+                    // A response seen in the same batch as activation is not for a
+                    // request issued by that registration's worker.
+                    passwords.retain(|f| !newly_active.iter().any(|onu| onu.onu_id == f.onu_id));
+                    let rx_drained = clean_poll
+                        && report.ploams.len() + report.flagged_ploams < PLOAM_POLL_BUDGET;
+                    Ok((deactivated, newly_active, passwords, clean_poll, rx_drained))
                 });
 
                 match poll_result {
-                    Ok((deactivated, newly_active, clean_poll)) => {
+                    Ok((deactivated, newly_active, passwords, clean_poll, rx_drained)) => {
                         poll_failures = if clean_poll { 0 } else { poll_failures + 1 };
                         for &id in &deactivated {
                             forget_status_port(id);
@@ -2523,6 +2541,16 @@ async fn run_async(platform: PlatformContext) {
                             }
                             let vendor_str = String::from_utf8_lossy(&vendor).into_owned();
                             services.start(onu.onu_id, vendor_str);
+                        }
+                        // Alarms, rediscoveries and displaced registrations above
+                        // retire their mailboxes before any response is delivered.
+                        if clean_poll {
+                            for frame in passwords {
+                                services.observe_password(&frame);
+                            }
+                        }
+                        if rx_drained {
+                            services.poll_password_requests();
                         }
                     }
                     Err(err) => {

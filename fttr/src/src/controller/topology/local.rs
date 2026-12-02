@@ -189,26 +189,22 @@ pub(super) fn collect_with(mut read: impl FnMut(&str, &str) -> Option<Value>) ->
         }
     }
     if let Some(wireless) = read("network.wireless", "status") {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         for radio in wireless.as_object().unwrap().values() {
             if let Some(interfaces) = radio.get("interfaces").and_then(Value::as_array) {
                 for interface in interfaces {
                     if let Some(name) = text(interface, "ifname").filter(|s| valid_interface(s)) {
-                        names.insert(name);
+                        names.insert(name, text(&interface["config"], "ssid"));
                     }
                 }
             }
         }
         // Only APs support hostapd. Unsupported/non-AP objects remain explicit failures.
         local.association_complete = true;
-        for name in names {
+        for (name, ssid) in names {
             let object = format!("hostapd.{name}");
-            let clients = read(&object, "get_clients");
-            if let Some(entries) = clients
-                .as_ref()
-                .and_then(|v| v.get("clients"))
-                .and_then(Value::as_object)
-            {
+            let clients = read(&object, "get_clients").unwrap_or(Value::Null);
+            if let Some(entries) = clients["clients"].as_object() {
                 for (mac, state) in entries {
                     // Do not treat unauthenticated/probing entries as an association.
                     if state.get("assoc").and_then(Value::as_bool) != Some(true) {
@@ -223,6 +219,8 @@ pub(super) fn collect_with(mut read: impl FnMut(&str, &str) -> Option<Value>) ->
                             relation: TopologyRelation::AssociatedWith,
                             source: format!("{object}.get_clients"),
                             interface: Some(name.clone()),
+                            bridge_learning: None,
+                            wifi: Some(wifi_client(&clients["freq"], state, ssid.clone())),
                         });
                     }
                 }
@@ -232,6 +230,31 @@ pub(super) fn collect_with(mut read: impl FnMut(&str, &str) -> Option<Value>) ->
         }
     }
     local
+}
+
+fn wifi_client(freq: &Value, state: &Value, ssid: Option<String>) -> TopologyWifiClient {
+    let positive = |value: &Value| {
+        value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+    };
+    let signal_dbm = state["signal"]
+        .as_i64()
+        .and_then(|n| {
+            i32::try_from(n)
+                .ok()
+                .or_else(|| u32::try_from(n).ok().map(|n| n as i32))
+        })
+        .filter(|n| (-127..=-1).contains(n))
+        .map(|n| n as i16);
+    TopologyWifiClient {
+        ssid,
+        signal_dbm,
+        frequency_mhz: positive(freq),
+        rx_kbps: positive(&state["rate"]["rx"]),
+        tx_kbps: positive(&state["rate"]["tx"]),
+    }
 }
 
 pub(super) fn text(value: &Value, key: &str) -> Option<String> {
