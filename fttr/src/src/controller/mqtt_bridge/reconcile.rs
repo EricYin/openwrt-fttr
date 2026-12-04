@@ -10,7 +10,7 @@ use fttr_api::{DeviceMqttBridgeStatus, MqttBridgeRule, MqttBridgeStatus};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SUBDEV_DIR: &str = "/tmp/fttr_subdev";
@@ -41,7 +41,6 @@ struct Coordinator {
     rule_error: Option<String>,
     global: MqttBridgeStatus,
     devices: BTreeMap<String, DeviceMqttBridgeStatus>,
-    capture: Option<CaptureControl>,
 }
 
 impl Default for Coordinator {
@@ -68,12 +67,12 @@ impl Default for Coordinator {
                 ..Default::default()
             },
             devices: BTreeMap::new(),
-            capture: None,
         }
     }
 }
 
 static COORDINATOR: OnceLock<Mutex<Coordinator>> = OnceLock::new();
+static CAPTURE: Mutex<Option<CaptureControl>> = Mutex::new(None);
 
 fn coordinator() -> &'static Mutex<Coordinator> {
     COORDINATOR.get_or_init(|| Mutex::new(Coordinator::default()))
@@ -223,11 +222,16 @@ fn is_hl202_candidate(device: &Device) -> bool {
 }
 
 pub(crate) fn configure(enabled: bool) {
+    // Serialize capture replacement, but never join it with COORDINATOR held:
+    // the retiring worker may be publishing its last observation there.
+    let mut capture = CAPTURE.lock().unwrap();
+    if !enabled {
+        stop_capture(&mut capture);
+    }
     let mut c = coordinator().lock().unwrap();
     let changed = c.enabled != enabled;
     c.enabled = enabled;
     if !enabled {
-        stop_capture(&mut c.capture);
         c.trials.clear();
         c.failed_trials.clear();
         c.verified_endpoints.clear();
@@ -282,10 +286,40 @@ pub(crate) fn set_broker_address(addr: Option<Ipv4Addr>) {
 }
 
 pub(crate) fn shutdown() {
+    let mut capture = CAPTURE.lock().unwrap();
+    stop_capture(&mut capture);
     let mut c = coordinator().lock().unwrap();
     c.enabled = false;
-    stop_capture(&mut c.capture);
     let _ = cleanup_rules_and_conntrack(&mut c);
+}
+
+fn reconcile_capture<'a>(
+    capture: &Mutex<Option<CaptureControl>>,
+    state: &'a Mutex<Coordinator>,
+    online_onus: &BTreeMap<u16, String>,
+    interfaces: &BTreeMap<u16, String>,
+    configured_devices: &[Device],
+) -> MutexGuard<'a, Coordinator> {
+    let mut capture = capture.lock().unwrap();
+    let enabled = state.lock().unwrap().enabled;
+    let mut capture_targets = BTreeMap::new();
+    if enabled {
+        for (&onu_id, sn) in online_onus {
+            let configured_hl202 = configured_devices
+                .iter()
+                .find(|d| &d.optical_sn == sn)
+                .is_some_and(is_hl202_candidate);
+            if configured_hl202 || sn.starts_with("H3CT") {
+                if let (Ok(id_u8), Some(iface)) = (u8::try_from(onu_id), interfaces.get(&onu_id)) {
+                    capture_targets.insert(id_u8, iface.clone());
+                }
+            }
+        }
+    }
+    ensure_capture(&mut capture, enabled, capture_targets);
+    // Reacquire the state before releasing lifecycle serialization so the
+    // reconciliation below sees the same enabled setting as this capture.
+    state.lock().unwrap()
 }
 
 pub(crate) fn tick(
@@ -297,7 +331,13 @@ pub(crate) fn tick(
     let epoch = now_secs();
     let lan = inspect_lan_context();
 
-    let mut c = coordinator().lock().unwrap();
+    let mut c = reconcile_capture(
+        &CAPTURE,
+        coordinator(),
+        online_onus,
+        interfaces,
+        configured_devices,
+    );
     seed_identities_once(&mut c);
     c.lan = lan.clone();
     c.leases.retain(|_, lease| lease.expires > now_inst);
@@ -308,7 +348,6 @@ pub(crate) fn tick(
         .retain(|(iface, _), _| interfaces.values().any(|i| i == iface));
 
     if !c.enabled {
-        stop_capture(&mut c.capture);
         if !c.applied_rules.is_empty() || !c.tracked_matchers.is_empty() {
             let _ = cleanup_rules_and_conntrack(&mut c);
         } else if c.cleanup_error.is_some() {
@@ -352,22 +391,6 @@ pub(crate) fn tick(
         }
         return;
     }
-
-    // Enabled path: determine online HL202 interfaces to capture on.
-    let mut capture_targets = BTreeMap::new();
-    for (&onu_id, sn) in online_onus {
-        let configured_hl202 = configured_devices
-            .iter()
-            .find(|d| &d.optical_sn == sn)
-            .is_some_and(is_hl202_candidate);
-        if configured_hl202 || sn.starts_with("H3CT") {
-            if let (Ok(id_u8), Some(iface)) = (u8::try_from(onu_id), interfaces.get(&onu_id)) {
-                capture_targets.insert(id_u8, iface.clone());
-            }
-        }
-    }
-    let enabled = c.enabled;
-    ensure_capture(&mut c.capture, enabled, capture_targets);
 
     let mut desired_rules = Vec::new();
     let mut next_devices = BTreeMap::new();
@@ -1011,6 +1034,10 @@ pub(crate) fn device_view(optical_sn: &str) -> Value {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     #[test]
     fn default_coordinator_view_is_disabled_and_unknown() {
@@ -1018,6 +1045,42 @@ mod tests {
         assert!(!c.global.enabled);
         assert_eq!(c.global.state, "disabled");
         assert_eq!(c.global.lan_origin, "unknown");
+    }
+
+    #[test]
+    fn removing_capture_interface_allows_worker_to_publish_before_join() {
+        let state = Arc::new(Mutex::new(Coordinator {
+            enabled: true,
+            ..Coordinator::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_state = state.clone();
+        let worker_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            // Model a packet already in flight when the interface is removed.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !worker_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            if worker_stop.load(Ordering::Acquire) {
+                if let Ok(mut state) = worker_state.try_lock() {
+                    state.seeded_identities = true;
+                }
+            }
+        });
+        let capture = Mutex::new(Some(CaptureControl {
+            stop,
+            handle: Some(handle),
+            desired_interfaces: BTreeMap::from([(0, "fttr1".into())]),
+        }));
+
+        let state = reconcile_capture(&capture, &state, &BTreeMap::new(), &BTreeMap::new(), &[]);
+        assert!(
+            state.seeded_identities,
+            "worker could not acquire state during join"
+        );
+        drop(state);
+        assert!(capture.lock().unwrap().is_none());
     }
 
     #[test]

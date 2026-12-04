@@ -102,7 +102,7 @@ fn run_capture_loop(interfaces: BTreeMap<u8, String>, stop: Arc<AtomicBool>) {
             let has_err = pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0;
             pfd.revents = 0;
             let (iface, sock) = &sockets[idx];
-            loop {
+            while !stop.load(Ordering::Acquire) {
                 match sock.receive_into(&mut buffer) {
                     Ok(Some((bytes, kind, _vlan))) => {
                         let outgoing = kind == 4;
