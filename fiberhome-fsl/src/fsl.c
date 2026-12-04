@@ -45,7 +45,9 @@
 #define SPI_OP_TX_CONT		0x10
 
 #define SPI_MAX_XFER_LEN	0x1ff
-#define SPI_MESSAGE_TIMEOUT_US	10000
+/* Keep the previous budget as an observation threshold, not a hardware limit. */
+#define SPI_MESSAGE_SLOW_US	10000
+#define SPI_MESSAGE_TIMEOUT_US	20000
 
 #define SCU_SPI_CLK_DIV_SEL	0x1c4
 #define SCU_PCM_CLK_MASK	GENMASK(31, 16)
@@ -106,14 +108,30 @@ static int fsl_set_clk(struct fsl_device *fsl, u32 speed_hz)
 	return ret;
 }
 
-/* A queue that makes slow progress must not receive a new timeout per byte. */
-static int fsl_wait(void __iomem *reg, bool nonzero, ktime_t deadline)
+/*
+ * Like the vendor PIO path, poll without scheduling a short sleep. Unlike
+ * that path, all waits share one deadline, even when the FIFO makes progress.
+ */
+static int fsl_wait(struct fsl_device *fsl, void __iomem *reg, bool nonzero,
+		    ktime_t deadline)
 {
+	ktime_t entry = ktime_get();
+	ktime_t started = ktime_sub_us(deadline, SPI_MESSAGE_TIMEOUT_US);
+	u32 reads = 0, last = 0;
+
 	while (ktime_before(ktime_get(), deadline)) {
-		if ((readl(reg) != 0) == nonzero)
+		last = readl(reg);
+		reads++;
+		if ((last != 0) == nonzero)
 			return 0;
-		usleep_range(1, 10);
+		udelay(1);
 	}
+	/* Report only values already read; another MMIO read could have effects. */
+	dev_warn_ratelimited(fsl->dev,
+		"wait timeout reg=%#lx expected_nonzero=%u entry_us=%lld elapsed_us=%lld reads=%u last=%#x\n",
+		(unsigned long)reg - (unsigned long)fsl->base, nonzero,
+		ktime_us_delta(entry, started), ktime_us_delta(ktime_get(), started),
+		reads, last);
 	return -ETIMEDOUT;
 }
 
@@ -124,19 +142,28 @@ static int fsl_cmd(struct fsl_device *fsl, u32 opcode, u32 len,
 
 	if (len > SPI_MAX_XFER_LEN)
 		return -EINVAL;
+	if (!ktime_before(ktime_get(), deadline))
+		return -ETIMEDOUT;
 
-	ret = fsl_wait(fsl->base + SPI_CMD_BUSY, false, deadline);
+	/*
+	 * The vendor helper stages the command before checking command busy;
+	 * only the trigger is gated by that check.
+	 */
+	writel((opcode << 9) | (len & SPI_MAX_XFER_LEN),
+	       fsl->base + SPI_CMD_REG);
+
+	ret = fsl_wait(fsl, fsl->base + SPI_CMD_BUSY, false, deadline);
 	if (ret) {
 		dev_err_ratelimited(fsl->dev, "opfifo busy timeout (op %#x)\n",
 				    opcode);
 		return ret;
 	}
+	if (!ktime_before(ktime_get(), deadline))
+		return -ETIMEDOUT;
 
-	writel((opcode << 9) | (len & SPI_MAX_XFER_LEN),
-	       fsl->base + SPI_CMD_REG);
 	writel(1, fsl->base + SPI_CMD_TRIG);
 
-	ret = fsl_wait(fsl->base + SPI_CMD_DONE, true, deadline);
+	ret = fsl_wait(fsl, fsl->base + SPI_CMD_DONE, true, deadline);
 	if (ret)
 		dev_err_ratelimited(fsl->dev,
 				    "op %#x len %u done timeout\n", opcode, len);
@@ -154,7 +181,7 @@ static int fsl_tx(struct fsl_device *fsl, const u8 *buf, u32 len, bool cont,
 		return ret;
 
 	for (i = 0; i < len; i++) {
-		ret = fsl_wait(fsl->base + SPI_TX_BUSY, false, deadline);
+		ret = fsl_wait(fsl, fsl->base + SPI_TX_BUSY, false, deadline);
 		if (ret) {
 			dev_err_ratelimited(fsl->dev,
 					    "tx fifo full timeout (byte %u/%u)\n",
@@ -164,7 +191,7 @@ static int fsl_tx(struct fsl_device *fsl, const u8 *buf, u32 len, bool cont,
 
 		writel(buf[i], fsl->base + SPI_TX_DATA);
 
-		ret = fsl_wait(fsl->base + SPI_TX_BUSY, false, deadline);
+		ret = fsl_wait(fsl, fsl->base + SPI_TX_BUSY, false, deadline);
 		if (ret) {
 			dev_err_ratelimited(fsl->dev,
 					    "tx fifo drain timeout (byte %u/%u)\n",
@@ -186,7 +213,7 @@ static int fsl_rx(struct fsl_device *fsl, u8 *buf, u32 len, ktime_t deadline)
 		return ret;
 
 	for (i = 0; i < len; i++) {
-		ret = fsl_wait(fsl->base + SPI_RX_BUSY, false, deadline);
+		ret = fsl_wait(fsl, fsl->base + SPI_RX_BUSY, false, deadline);
 		if (ret) {
 			dev_err_ratelimited(fsl->dev,
 					    "rx fifo empty timeout (byte %u/%u)\n",
@@ -204,14 +231,16 @@ static int fsl_rx(struct fsl_device *fsl, u8 *buf, u32 len, ktime_t deadline)
 static int fsl_hw_transfer(struct fsl_device *fsl, const u8 *tx, u32 tx_len,
 			   u8 *rx, u32 rx_len)
 {
-	ktime_t deadline = ktime_add_us(ktime_get(), SPI_MESSAGE_TIMEOUT_US);
+	ktime_t started = ktime_get();
+	ktime_t deadline = ktime_add_us(started, SPI_MESSAGE_TIMEOUT_US);
+	s64 elapsed_us;
 	int ret;
 
 	writel(0, fsl->base + SPI_MODE_REG);
 	writel(fsl->chip_select, fsl->base + SPI_CS_REG);
 
 	writel(0, fsl->base + SPI_CTRL_CFG0);
-	ret = fsl_wait(fsl->base + SPI_BUSY_STS, false, deadline);
+	ret = fsl_wait(fsl, fsl->base + SPI_BUSY_STS, false, deadline);
 	if (ret) {
 		dev_err_ratelimited(fsl->dev, "controller busy timeout\n");
 		goto out_close;
@@ -246,6 +275,13 @@ out_close:
 	writel(0, fsl->base + SPI_FIFO_CFG);
 	writel(0, fsl->base + SPI_MSG_EN);
 	writel(1, fsl->base + SPI_CTRL_CFG0);
+	if (!ret) {
+		elapsed_us = ktime_us_delta(ktime_get(), started);
+		if (elapsed_us >= SPI_MESSAGE_SLOW_US)
+			dev_info_ratelimited(fsl->dev,
+				"slow transfer completed tx=%u rx=%u elapsed_us=%lld\n",
+				tx_len, rx_len, elapsed_us);
+	}
 	return ret;
 }
 
