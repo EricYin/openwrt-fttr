@@ -691,6 +691,11 @@ static struct platform_driver fmcs_driver = {
 module_platform_driver(fmcs_driver);
 
 MODULE_AUTHOR("LazuliKao");
+#ifdef CONFIG_MODULE_STRIPPED
+/* OpenWrt strips MODULE_DESCRIPTION, but modpost still requires it. */
+MODULE_INFO(description, "H3C HM2004-DU Micro-OLT FPGA Management Driver");
+#else
 MODULE_DESCRIPTION("H3C HM2004-DU Micro-OLT FPGA Management Driver");
+#endif
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("FTTR_TOP.sbit");

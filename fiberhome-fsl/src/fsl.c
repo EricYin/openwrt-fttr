@@ -527,6 +527,11 @@ static struct platform_driver fsl_driver = {
 };
 module_platform_driver(fsl_driver);
 
+#ifdef CONFIG_MODULE_STRIPPED
+/* OpenWrt strips MODULE_DESCRIPTION, but modpost still requires it. */
+MODULE_INFO(description, "FiberHome FSL exclusive 0x1fbd4000 transport (protocol in userspace)");
+#else
 MODULE_DESCRIPTION("FiberHome FSL exclusive 0x1fbd4000 transport (protocol in userspace)");
+#endif
 MODULE_AUTHOR("openwrt-fttr contributors");
 MODULE_LICENSE("GPL");
