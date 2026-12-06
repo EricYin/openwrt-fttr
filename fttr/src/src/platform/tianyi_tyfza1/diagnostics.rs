@@ -33,7 +33,7 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
         let reg = u8::try_from(address).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "UX3326S register address must be within 0..=0xff",
+                "BOSA register address must be within 0..=0xff",
             )
         })?;
         super::runtime::with_olt_or_open(|olt| optical::ux3326s_read_reg(olt, reg).map(u32::from))
@@ -43,13 +43,13 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
         let reg = u8::try_from(address).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "UX3326S register address must be within 0..=0xff",
+                "BOSA register address must be within 0..=0xff",
             )
         })?;
         let val = u8::try_from(value).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "UX3326S register value must be within 0..=0xff",
+                "BOSA register value must be within 0..=0xff",
             )
         })?;
         super::runtime::with_olt_or_open(|olt| optical::ux3326s_write_reg(olt, reg, val))
@@ -128,8 +128,15 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
                 serde_json::to_string_pretty(&snapshot).unwrap_or_default()
             );
         } else {
+            let hw_title = if snapshot.limitations.contains("UMM1001M") {
+                "UMM1001M 2.5G ASIC"
+            } else if snapshot.limitations.contains("Pango") {
+                "Pango P2GL 2.5G FPGA"
+            } else {
+                "Cane 2.5G FPGA"
+            };
             println!(
-                "Cane 2.5G FPGA Diagnostic (read {} us, slots: {})",
+                "{hw_title} Diagnostic (read {} us, slots: {})",
                 snapshot.read_duration_us,
                 snapshot.onus.len()
             );
@@ -151,7 +158,15 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
     }
 
     fn set_optical_tx_enable(&self, enabled: bool) -> io::Result<()> {
-        super::runtime::with_olt_or_open(|olt| olt.set_tx_enabled(enabled))
+        let bosa = optical::load_factory_calibration().ok();
+        super::runtime::with_olt_or_open(|olt| {
+            olt.set_tx_enabled(enabled)?;
+            if let Some(ref blob) = bosa {
+                let _ =
+                    optical::sync_laser_tx_state_for(olt, blob.chip_type, blob.i2c_addr, enabled);
+            }
+            Ok(())
+        })
     }
 
     fn get_optical_tx_enable(&self) -> io::Result<bool> {
@@ -163,9 +178,11 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
         super::runtime::with_olt_or_open(|olt| {
             let was_tx_enabled = olt.is_tx_enabled()?;
             olt.set_tx_enabled(false)?;
+            let _ = optical::sync_laser_tx_state_for(olt, blob.chip_type, blob.i2c_addr, false);
             let _receipt = optical::program_calibration(olt, &blob, || Ok(()))?;
             if was_tx_enabled {
                 olt.set_tx_enabled(true)?;
+                let _ = optical::sync_laser_tx_state_for(olt, blob.chip_type, blob.i2c_addr, true);
             }
             Ok(BosaCalibrationEvidence {
                 chip_id: blob.chip_type,

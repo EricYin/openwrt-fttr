@@ -641,6 +641,9 @@ fn initialize_hardware(
     let tx_on = desired_enabled && settings.downstream_tx_enabled;
     olt.set_tx_enabled(tx_on)?;
     let init_post_tx = (|| -> io::Result<(bool, OmciHub)> {
+        if let Err(err) = optical::sync_laser_tx_state(&mut olt, tx_on) {
+            eprintln!("[!] Failed to sync OLT BOSA laser TX state: {err}");
+        }
         let actual = olt.is_tx_enabled()?;
         if actual {
             thread::sleep(Duration::from_millis(50));
@@ -663,6 +666,7 @@ fn initialize_hardware(
         Err(error) => {
             if tx_on {
                 let _ = olt.set_tx_enabled(false);
+                let _ = optical::sync_laser_tx_state(&mut olt, false);
             }
             return Err(error);
         }
@@ -751,6 +755,9 @@ impl OpticalBackend for RuntimeOptics<'_> {
             && !self.stopping.load(Ordering::Acquire);
         let result = with_olt(|olt| {
             olt.set_tx_enabled(target_tx)?;
+            if let Err(err) = optical::sync_laser_tx_state(olt, target_tx) {
+                eprintln!("[!] Failed to sync OLT BOSA laser TX state: {err}");
+            }
             olt.is_tx_enabled()
         })
         .map(|actual| {
@@ -845,6 +852,9 @@ impl OpticalBackend for RuntimeOptics<'_> {
         let target = enabled && settings.downstream_tx_enabled;
         let result = with_olt(|olt| {
             olt.set_tx_enabled(target)?;
+            if let Err(err) = optical::sync_laser_tx_state(olt, target) {
+                eprintln!("[!] Failed to sync OLT BOSA laser TX state: {err}");
+            }
             olt.is_tx_enabled()
         })
         .map(|actual| {
@@ -1267,7 +1277,10 @@ pub(crate) fn fpga_diagnostic_snapshot(
     optics: &OpticalClient,
 ) -> io::Result<FpgaSnapshot> {
     if !optics.hardware_ready.load(Ordering::Acquire) || optics.stopping.load(Ordering::Acquire) {
-        return Err(io::Error::other("Cane FPGA hardware unavailable"));
+        return Err(io::Error::other(format!(
+            "{} hardware unavailable",
+            super::fpga::active_generation().hardware_label()
+        )));
     }
     let mut snapshot = with_olt(|olt| diagnostics::read_fpga_snapshot(request, olt))?;
     if let (Ok(engine), Ok(states)) = (pon_engine.lock(), services.lock()) {
@@ -1352,6 +1365,8 @@ pub(crate) fn status_snapshot(
             } else {
                 "not_ready".into()
             },
+            olt_hardware_type: Some(super::fpga::active_generation().hardware_type().into()),
+            olt_hardware_label: Some(super::fpga::active_generation().hardware_label().into()),
             pon_mac: Some(crate::controller::pon_mac::snapshot()),
             optical_transceiver: OpticalTransceiverStatus {
                 calibration_sha256: calibration.sha256,
