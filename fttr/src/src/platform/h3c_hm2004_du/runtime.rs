@@ -141,6 +141,30 @@ impl RecoveryBackoff {
 }
 }
 
+/// Capped retry cadence for recovering from `OpticalState::Unknown`.
+struct RecoveryBackoff {
+    next: Instant,
+    delay: Duration,
+}
+impl Default for RecoveryBackoff {
+    fn default() -> Self {
+        Self {
+            next: Instant::now() + Duration::from_secs(2),
+            delay: Duration::from_secs(2),
+        }
+    }
+}
+impl RecoveryBackoff {
+    fn due(&mut self) -> bool {
+        if Instant::now() < self.next {
+            return false;
+        }
+        self.delay = (self.delay * 2).min(Duration::from_secs(60));
+        self.next = Instant::now() + self.delay;
+        true
+    }
+}
+
 fn start_ipc_server(
     listener: UnixListener,
     devices: Arc<Mutex<Vec<SubDevice>>>,
