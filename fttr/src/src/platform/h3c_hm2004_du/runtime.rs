@@ -115,6 +115,7 @@ fn is_downstream_port(iface: &str, _: u8) -> bool {
     // Exclude standard VLAN devices (e.g. leftovers from another platform).
     std::path::Path::new(&format!("/sys/class/net/fttr0/upper_{iface}")).exists()
         && !std::path::Path::new(&format!("/proc/net/vlan/{iface}")).exists()
+}
 
 /// Capped retry cadence for recovering from `OpticalState::Unknown`.
 struct RecoveryBackoff {
@@ -138,7 +139,6 @@ impl RecoveryBackoff {
         self.next = Instant::now() + self.delay;
         true
     }
-}
 }
 
 fn start_ipc_server(
