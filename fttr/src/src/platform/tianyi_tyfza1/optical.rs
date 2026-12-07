@@ -388,6 +388,30 @@ pub fn load_calibration_file(path: &Path, offset: u64) -> io::Result<Calibration
 
 const CAL_MAX_BYTES_FILE: usize = 4096;
 
+fn wait_i2c_complete<B: CaneBus>(olt: &mut CaneOlt<B>, op_desc: &str) -> io::Result<()> {
+    let mut cmd_done = false;
+    for _ in 0..50 {
+        if (olt.read_reg(REG_I2C_CMD)? & 1) == 0 {
+            cmd_done = true;
+            break;
+        }
+        olt.bus_mut().sleep(Duration::from_micros(200));
+    }
+    if !cmd_done {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{op_desc} timed out"),
+        ));
+    }
+    for _ in 0..50 {
+        if olt.read_reg(REG_I2C_ERR)? == 0 {
+            return Ok(());
+        }
+        olt.bus_mut().sleep(Duration::from_micros(200));
+    }
+    Err(io::Error::other(format!("{op_desc} error")))
+}
+
 pub fn bosa_write_reg_at<B: CaneBus>(
     olt: &mut CaneOlt<B>,
     i2c_write_addr: u8,
@@ -403,21 +427,10 @@ pub fn bosa_write_reg_at<B: CaneBus>(
     olt.write_reg(REG_I2C_TX, u32::from(val))?;
     olt.write_reg(REG_I2C_CMD, 1)?;
 
-    for _ in 0..50 {
-        if (olt.read_reg(REG_I2C_CMD)? & 1) == 0 {
-            break;
-        }
-        olt.bus_mut().sleep(Duration::from_micros(200));
-    }
-    for _ in 0..50 {
-        if olt.read_reg(REG_I2C_ERR)? == 0 {
-            return Ok(());
-        }
-        olt.bus_mut().sleep(Duration::from_micros(200));
-    }
-    Err(io::Error::other(format!(
-        "OLT BOSA I2C (0x{i2c_write_addr:02x}) write reg 0x{reg:02x} error"
-    )))
+    wait_i2c_complete(
+        olt,
+        &format!("OLT BOSA I2C (0x{i2c_write_addr:02x}) write reg 0x{reg:02x}"),
+    )
 }
 
 pub fn bosa_read_reg_at<B: CaneBus>(
@@ -433,21 +446,11 @@ pub fn bosa_read_reg_at<B: CaneBus>(
     olt.write_reg(REG_I2C_OFF, u32::from(reg))?;
     olt.write_reg(REG_I2C_CMD, 1)?;
 
-    for _ in 0..50 {
-        if (olt.read_reg(REG_I2C_CMD)? & 1) == 0 {
-            break;
-        }
-        olt.bus_mut().sleep(Duration::from_micros(200));
-    }
-    for _ in 0..50 {
-        if olt.read_reg(REG_I2C_ERR)? == 0 {
-            return Ok((olt.read_reg(REG_I2C_RX)? & 0xff) as u8);
-        }
-        olt.bus_mut().sleep(Duration::from_micros(200));
-    }
-    Err(io::Error::other(format!(
-        "OLT BOSA I2C (0x{i2c_write_addr:02x}) read reg 0x{reg:02x} error"
-    )))
+    wait_i2c_complete(
+        olt,
+        &format!("OLT BOSA I2C (0x{i2c_write_addr:02x}) read reg 0x{reg:02x}"),
+    )?;
+    Ok((olt.read_reg(REG_I2C_RX)? & 0xff) as u8)
 }
 
 pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> io::Result<()> {

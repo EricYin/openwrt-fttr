@@ -19,6 +19,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    switch_lock: Mutex<()>,
     wake: Condvar,
     switch: Box<Switch>,
     cancellation: Arc<AtomicBool>,
@@ -43,6 +44,7 @@ impl PortGate {
                 deadline: None,
                 stop: false,
             }),
+            switch_lock: Mutex::new(()),
             wake: Condvar::new(),
             switch: Box::new(switch),
             cancellation,
@@ -57,15 +59,37 @@ impl PortGate {
                     if state.open
                         && (state.stop || expired || monitor.cancellation.load(Ordering::Acquire))
                     {
-                        match (monitor.switch)(false) {
-                            Ok(()) => {
-                                state.open = false;
-                                state.deadline = None;
+                        drop(state);
+                        let _switch_guard = monitor
+                            .switch_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = monitor.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let still_due = state.open
+                            && (state.stop
+                                || state.deadline.is_some_and(|d| Instant::now() >= d)
+                                || monitor.cancellation.load(Ordering::Acquire));
+                        let stopping = state.stop;
+                        if still_due {
+                            drop(state);
+                            let res = (monitor.switch)(false);
+                            state = monitor.state.lock().unwrap_or_else(|e| e.into_inner());
+                            match res {
+                                Ok(()) => {
+                                    state.open = false;
+                                    state.deadline = None;
+                                }
+                                Err(error) => {
+                                    eprintln!("TYFZA1 VPORT watchdog close failed: {error}");
+                                    if stopping {
+                                        state.open = false;
+                                        state.deadline = None;
+                                    }
+                                }
                             }
-                            Err(error) => eprintln!("TYFZA1 VPORT watchdog close failed: {error}"),
                         }
                     }
-                    if state.stop && !state.open {
+                    if state.stop {
                         break;
                     }
                     let wait = state
@@ -93,48 +117,94 @@ impl PortGate {
     }
 
     pub fn responsive(&self, at: Instant) -> io::Result<bool> {
+        let deadline = at + self.timeout;
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("VPORT gate lock poisoned"))?;
+            if state.stop
+                || self.shared.cancellation.load(Ordering::Acquire)
+                || Instant::now() >= deadline
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "VPORT liveness response expired",
+                ));
+            }
+            if state.open {
+                state.deadline = Some(deadline);
+                self.shared.wake.notify_one();
+                return Ok(false);
+            }
+        }
+
+        let _switch_guard = self
+            .shared
+            .switch_lock
+            .lock()
+            .map_err(|_| io::Error::other("VPORT switch lock poisoned"))?;
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("VPORT gate lock poisoned"))?;
+            if state.stop
+                || self.shared.cancellation.load(Ordering::Acquire)
+                || Instant::now() >= deadline
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "VPORT liveness response expired",
+                ));
+            }
+            if state.open {
+                state.deadline = Some(deadline);
+                self.shared.wake.notify_one();
+                return Ok(false);
+            }
+        }
+
+        (self.shared.switch)(true)?;
+
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| io::Error::other("VPORT gate lock poisoned"))?;
-        let deadline = at + self.timeout;
-        if state.stop
-            || self.shared.cancellation.load(Ordering::Acquire)
-            || Instant::now() >= deadline
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "VPORT liveness response expired",
-            ));
-        }
-        let opened = !state.open;
-        if opened {
-            state.open = true;
-            state.deadline = Some(Instant::now());
-            if let Err(error) = (self.shared.switch)(true) {
-                self.shared.wake.notify_one();
-                return Err(error);
-            }
-        }
+        state.open = true;
         state.deadline = Some(deadline);
         self.shared.wake.notify_one();
-        Ok(opened)
+        Ok(true)
     }
 
     pub fn close(&self) -> io::Result<()> {
+        let _switch_guard = self
+            .shared
+            .switch_lock
+            .lock()
+            .map_err(|_| io::Error::other("VPORT switch lock poisoned"))?;
+        {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("VPORT gate lock poisoned"))?;
+            if !state.open {
+                return Ok(());
+            }
+        }
+        (self.shared.switch)(false)?;
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| io::Error::other("VPORT gate lock poisoned"))?;
-        if state.open {
-            state.deadline = Some(Instant::now());
-            self.shared.wake.notify_one();
-            (self.shared.switch)(false)?;
-            state.open = false;
-            state.deadline = None;
-        }
+        state.open = false;
+        state.deadline = None;
+        self.shared.wake.notify_one();
         Ok(())
     }
 
