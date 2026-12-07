@@ -314,8 +314,19 @@ fn matching_proc_vlan(vlan: &str, iface: &str, parent: &str, vid: u16) -> bool {
     has_header && has_parent
 }
 
+fn read_proc_vlan_or_conflict(iface: &str, parent: &str, vid: u16) -> io::Result<String> {
+    match fs::read_to_string(format!("/proc/net/vlan/{iface}")) {
+        Ok(vlan) => Ok(vlan),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{iface} conflicts with expected {parent} VLAN {vid}"),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 fn verify_existing_inner(iface: &str, parent: &str, vid: u16) -> io::Result<()> {
-    let vlan = fs::read_to_string(format!("/proc/net/vlan/{iface}"))?;
+    let vlan = read_proc_vlan_or_conflict(iface, parent, vid)?;
     let alias = fs::read_to_string(format!("/sys/class/net/{iface}/ifalias"))?;
     if alias.trim() == PORT_ALIAS && matching_proc_vlan(&vlan, iface, parent, vid) {
         Ok(())
@@ -365,11 +376,12 @@ pub fn prepare_ports(stopping: &AtomicBool, generation: FpgaGeneration) -> io::R
         let outer = outer_iface_name(entry.onu_id);
 
         if generation == FpgaGeneration::CaneGen2 {
-            let svid = outer_vid(entry.onu_id).to_string();
+            let svid_num = outer_vid(entry.onu_id);
+            let svid = svid_num.to_string();
             let outer_sys = format!("/sys/class/net/{outer}");
             if Path::new(&outer_sys).exists() {
-                let vlan = fs::read_to_string(format!("/proc/net/vlan/{outer}"))?;
-                if !matching_proc_vlan(&vlan, &outer, NNI_IFACE, outer_vid(entry.onu_id)) {
+                let vlan = read_proc_vlan_or_conflict(&outer, NNI_IFACE, svid_num)?;
+                if !matching_proc_vlan(&vlan, &outer, NNI_IFACE, svid_num) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("{outer} conflicts with expected {NNI_IFACE} VLAN {svid}"),

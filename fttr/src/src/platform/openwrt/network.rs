@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -107,6 +107,8 @@ struct Downstream {
     stopping: Arc<AtomicBool>,
     intent: Result<Intent, String>,
     reconcile_lock: Mutex<()>,
+    sleep_lock: Mutex<()>,
+    sleep_wake: Condvar,
     errors: Mutex<(Option<String>, BTreeMap<&'static str, String>)>,
 }
 
@@ -130,6 +132,8 @@ pub(crate) fn start(
         stopping,
         intent: load_intent(),
         reconcile_lock: Mutex::new(()),
+        sleep_lock: Mutex::new(()),
+        sleep_wake: Condvar::new(),
         errors: Mutex::default(),
     });
     if let Err(error) = thread::Builder::new()
@@ -141,12 +145,16 @@ pub(crate) fn start(
                 } else {
                     false
                 };
+                if service.stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 let interval = if steady {
                     RECONCILE_STEADY_INTERVAL
                 } else {
                     RECONCILE_ACTIVE_INTERVAL
                 };
-                thread::sleep(interval);
+                let guard = service.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = service.sleep_wake.wait_timeout(guard, interval);
             }
         })
     {
@@ -160,10 +168,19 @@ fn load_intent() -> Result<Intent, String> {
 }
 
 pub(crate) fn setup_bridge() -> io::Result<()> {
-    SERVICE
+    let service = SERVICE
         .get()
-        .ok_or_else(|| io::Error::other("downstream service is unavailable"))?
-        .reconcile()
+        .ok_or_else(|| io::Error::other("downstream service is unavailable"))?;
+    let res = service.reconcile();
+    service.sleep_wake.notify_all();
+    res
+}
+
+#[allow(dead_code)]
+pub(crate) fn wake() {
+    if let Some(service) = SERVICE.get() {
+        service.sleep_wake.notify_all();
+    }
 }
 
 pub(crate) fn status() -> Option<DownstreamStatus> {

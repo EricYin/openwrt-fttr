@@ -192,6 +192,8 @@ struct DdmSample {
 static APPLICATION: OnceLock<Mutex<NativeCalibrationApplication>> = OnceLock::new();
 static LAST_DDM: OnceLock<Mutex<Option<DdmSample>>> = OnceLock::new();
 static ACTIVE_BOSA: OnceLock<Mutex<ActiveBosa>> = OnceLock::new();
+static ACTIVE_BOSA_INITIALIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn application_state() -> &'static Mutex<NativeCalibrationApplication> {
     APPLICATION.get_or_init(|| Mutex::new(Default::default()))
@@ -209,6 +211,34 @@ fn active_bosa_state() -> &'static Mutex<ActiveBosa> {
             ddm_cal: None,
         })
     })
+}
+
+fn resolved_bosa_i2c_addr() -> u8 {
+    use std::sync::atomic::Ordering;
+    if ACTIVE_BOSA_INITIALIZED.load(Ordering::Acquire) {
+        return active_bosa_state()
+            .lock()
+            .map(|s| s.i2c_addr)
+            .unwrap_or(UX3326S_ADDR_WRITE as u8);
+    }
+    if let Ok(blob) = load_factory_calibration() {
+        if let Ok(mut state) = active_bosa_state().lock() {
+            if !ACTIVE_BOSA_INITIALIZED.load(Ordering::Acquire) {
+                *state = ActiveBosa {
+                    chip_type: blob.chip_type,
+                    i2c_addr: blob.i2c_addr,
+                    ddm_cal: blob.ddm_cal,
+                };
+                ACTIVE_BOSA_INITIALIZED.store(true, Ordering::Release);
+            }
+            return state.i2c_addr;
+        }
+        return blob.i2c_addr;
+    }
+    active_bosa_state()
+        .lock()
+        .map(|s| s.i2c_addr)
+        .unwrap_or(UX3326S_ADDR_WRITE as u8)
 }
 
 pub fn active_chip_name() -> &'static str {
@@ -454,82 +484,71 @@ pub fn bosa_read_reg_at<B: CaneBus>(
 }
 
 pub fn ux3326s_write_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8, val: u8) -> io::Result<()> {
-    let addr = active_bosa_state()
-        .lock()
-        .map(|s| s.i2c_addr)
-        .unwrap_or(UX3326S_ADDR_WRITE as u8);
-    bosa_write_reg_at(olt, addr, reg, val)
+    bosa_write_reg_at(olt, resolved_bosa_i2c_addr(), reg, val)
 }
 
 pub fn ux3326s_read_reg<B: CaneBus>(olt: &mut CaneOlt<B>, reg: u8) -> io::Result<u8> {
-    let addr = active_bosa_state()
-        .lock()
-        .map(|s| s.i2c_addr)
-        .unwrap_or(UX3326S_ADDR_WRITE as u8);
-    bosa_read_reg_at(olt, addr, reg)
+    bosa_read_reg_at(olt, resolved_bosa_i2c_addr(), reg)
 }
 
-/// Unlocks the UX3326S password registers and selects page 0.
-pub fn unlock_ux3326s<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<()> {
-    for &(reg, val) in &[
-        (0x7bu8, 0x66u8),
-        (0x7c, 0x99),
-        (0x7d, 0x55),
-        (0x7e, 0xaa),
-        (0x7f, 0x00),
-    ] {
-        ux3326s_write_reg(olt, reg, val)?;
+const UX3326S_UNLOCK_SEQ: [(u8, u8); 5] = [
+    (0x7b, 0x66),
+    (0x7c, 0x99),
+    (0x7d, 0x55),
+    (0x7e, 0xaa),
+    (0x7f, 0x00),
+];
+
+fn unlock_ux3326s_at<B: CaneBus>(olt: &mut CaneOlt<B>, i2c_addr: u8) -> io::Result<()> {
+    for &(reg, val) in &UX3326S_UNLOCK_SEQ {
+        bosa_write_reg_at(olt, i2c_addr, reg, val)?;
     }
     Ok(())
 }
 
-/// Programs a validated calibration register slice into the OLT BOSA driver IC:
-/// - `GN25L99` (`0x0a`): direct 128-byte write (`0x00..=0x7f`), no UX3326 unlock.
-/// - `TSO40201` (`0x14`): direct 96-byte write (`0x00..=0x5f`), no UX3326 unlock.
-/// - `UX3326`/`UX3326S` (`0x01`/fallback): password unlock + page 0 + 56-byte write.
-pub fn program_calibration<B: CaneBus>(
+/// Unlocks the UX3326S password registers and selects page 0.
+pub fn unlock_ux3326s<B: CaneBus>(olt: &mut CaneOlt<B>) -> io::Result<()> {
+    unlock_ux3326s_at(olt, resolved_bosa_i2c_addr())
+}
+
+pub fn write_calibration_unlock<B: CaneBus>(
     olt: &mut CaneOlt<B>,
     blob: &CalibrationBlob,
-    mut checkpoint: impl FnMut() -> io::Result<()>,
-) -> io::Result<NativeCalibrationApplication> {
-    checkpoint()?;
+) -> io::Result<()> {
+    let needs_ux3326_unlock =
+        blob.chip_type != CHIP_TYPE_GN25L99 && blob.chip_type != CHIP_TYPE_TSO40201;
+    if needs_ux3326_unlock {
+        unlock_ux3326s_at(olt, blob.i2c_addr)?;
+    }
+    Ok(())
+}
+
+pub fn write_calibration_register<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    blob: &CalibrationBlob,
+    idx: usize,
+    byte: u8,
+) -> io::Result<()> {
+    let val = if blob.is_fallback && idx == 0x04 {
+        0x00
+    } else {
+        byte
+    };
+    bosa_write_reg_at(olt, blob.i2c_addr, idx as u8, val)
+}
+
+pub fn record_calibration_applied(blob: &CalibrationBlob) -> NativeCalibrationApplication {
     if let Ok(mut state) = active_bosa_state().lock() {
         *state = ActiveBosa {
             chip_type: blob.chip_type,
             i2c_addr: blob.i2c_addr,
             ddm_cal: blob.ddm_cal,
         };
+        ACTIVE_BOSA_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
     }
     if let Ok(mut ddm) = ddm_state().lock() {
         *ddm = None;
     }
-
-    let needs_ux3326_unlock =
-        blob.chip_type != CHIP_TYPE_GN25L99 && blob.chip_type != CHIP_TYPE_TSO40201;
-    if needs_ux3326_unlock {
-        for &(reg, val) in &[
-            (0x7bu8, 0x66u8),
-            (0x7c, 0x99),
-            (0x7d, 0x55),
-            (0x7e, 0xaa),
-            (0x7f, 0x00),
-        ] {
-            bosa_write_reg_at(olt, blob.i2c_addr, reg, val)?;
-        }
-    }
-
-    for (idx, &byte) in blob.registers.iter().enumerate() {
-        checkpoint()?;
-        let val = if blob.is_fallback && idx == 0x04 {
-            0x00
-        } else {
-            byte
-        };
-        bosa_write_reg_at(olt, blob.i2c_addr, idx as u8, val)?;
-    }
-    olt.bus_mut().sleep(Duration::from_millis(50));
-    checkpoint()?;
-
     let receipt = NativeCalibrationApplication {
         applied: true,
         sha256: Some(format!("{:x}", Sha256::digest(&blob.raw))),
@@ -547,7 +566,38 @@ pub fn program_calibration<B: CaneBus>(
     if let Ok(mut state) = application_state().lock() {
         *state = receipt.clone();
     }
-    Ok(receipt)
+    receipt
+}
+
+pub fn record_calibration_error(error: &io::Error) {
+    if let Ok(mut state) = application_state().lock() {
+        *state = NativeCalibrationApplication {
+            error: Some(error.to_string()),
+            ..Default::default()
+        };
+    }
+}
+
+/// Programs a validated calibration register slice into the OLT BOSA driver IC:
+/// - `GN25L99` (`0x0a`): direct 128-byte write (`0x00..=0x7f`), no UX3326 unlock.
+/// - `TSO40201` (`0x14`): direct 96-byte write (`0x00..=0x5f`), no UX3326 unlock.
+/// - `UX3326`/`UX3326S` (`0x01`/fallback): password unlock + page 0 + 56-byte write.
+pub fn program_calibration<B: CaneBus>(
+    olt: &mut CaneOlt<B>,
+    blob: &CalibrationBlob,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
+) -> io::Result<NativeCalibrationApplication> {
+    checkpoint()?;
+    write_calibration_unlock(olt, blob)?;
+
+    for (idx, &byte) in blob.registers.iter().enumerate() {
+        checkpoint()?;
+        write_calibration_register(olt, blob, idx, byte)?;
+    }
+    olt.bus_mut().sleep(Duration::from_millis(50));
+    checkpoint()?;
+
+    Ok(record_calibration_applied(blob))
 }
 
 pub fn apply_factory<B: CaneBus>(
@@ -558,12 +608,7 @@ pub fn apply_factory<B: CaneBus>(
     match program_calibration(olt, &blob, checkpoint) {
         Ok(receipt) => Ok(receipt),
         Err(error) => {
-            if let Ok(mut state) = application_state().lock() {
-                *state = NativeCalibrationApplication {
-                    error: Some(error.to_string()),
-                    ..Default::default()
-                };
-            }
+            record_calibration_error(&error);
             Err(error)
         }
     }

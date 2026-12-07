@@ -2641,6 +2641,7 @@ async fn run_async(platform: PlatformContext) {
     // Defensive: the optical client usually set this before dispatching Shutdown;
     // keep the store so the fsl loop also stops when the client never got through.
     stopping.store(true, Ordering::Release);
+    network::wake();
     if let Some(handle) = fsl_thread {
         let _ = handle.join();
     }

@@ -317,12 +317,20 @@ impl CaneDevice {
         }
 
         let mut buf = [0u8; 4096];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let stream_result: io::Result<()> = (|| {
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                self.file.write_all(&buf[..n])?;
             }
-            self.file.write_all(&buf[..n])?;
+            Ok(())
+        })();
+        if let Err(err) = stream_result {
+            let mut end = CaneFpgaLoadEnd::default();
+            let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_LOAD_END as _, &mut end) };
+            return Err(err);
         }
 
         let mut end = CaneFpgaLoadEnd::default();
@@ -1169,8 +1177,8 @@ impl<B: CaneBus> CaneOlt<B> {
             // clear bits[23:20] and transmit `Deactivate_ONU-ID` so the ONU exits
             // its stale O5 state and immediately re-ranges.
             if (raw_status >> 30) == 0 && (raw_status & 0x00f0_0000) != 0 {
-                let _ = self.bus.write_reg(base + 3, raw_status & 0xff0f_ffff);
-                let _ = self.pango_deactivate_hw_slot(hw_slot);
+                self.bus.write_reg(base + 3, raw_status & 0xff0f_ffff)?;
+                self.pango_deactivate_hw_slot(hw_slot)?;
                 return Ok(SlotObservation {
                     slot,
                     online_o5: false,

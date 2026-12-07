@@ -67,8 +67,8 @@ start_service() {
 
 	echo "[*] Initializing FTTR Micro-OLT Subsystem..."
 
-	# Restore isolated TR-069 management interface if enabled in UCI and currently down.
-	if [ "$(uci -q get network.fttr_tr069.auto 2>/dev/null)" = "1" ]; then
+	# Restore isolated TR-069 management interface if present in UCI (netifd defaults omitted auto to 1) and currently down.
+	if uci -q get network.fttr_tr069 >/dev/null 2>&1 && [ "$(uci -q get network.fttr_tr069.auto 2>/dev/null)" != "0" ]; then
 		if ! ubus call network.interface.fttr_tr069 status 2>/dev/null | grep -Eq '"up":[[:space:]]*true'; then
 			ifup fttr_tr069 >/dev/null 2>&1 || true
 		fi
