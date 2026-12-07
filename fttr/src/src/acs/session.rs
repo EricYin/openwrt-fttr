@@ -203,9 +203,10 @@ impl Session {
         server.requests.fetch_add(1, Ordering::Relaxed);
         let matches = |s: &Server| {
             super::path_allowed(s, &req.path)
-                && s.auth
-                    .as_ref()
-                    .is_none_or(|auth| req.headers.get("authorization") == Some(auth))
+                && super::http::auth_matches(
+                    s.auth.as_deref(),
+                    req.headers.get("authorization").map(String::as_str),
+                )
         };
         let legacy = if matches(server) {
             None

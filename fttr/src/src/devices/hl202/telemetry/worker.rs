@@ -2,15 +2,31 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 pub(super) const WARM_SEED_LIMIT: usize = 64 * 1024;
 const ARCHIVE_BYTES: usize = 1024 * 1024;
 const ARCHIVE_SOURCES: usize = 64;
 static ARCHIVED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn validate_subdev_name(mac: &str) -> io::Result<()> {
+    if mac.is_empty()
+        || mac.len() > 64
+        || !mac
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'_' || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid telemetry source directory name",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn archive_usage() -> (usize, usize) {
     (ARCHIVED_BYTES.load(Relaxed), ARCHIVE_BYTES)
@@ -24,6 +40,7 @@ struct Archive {
 
 impl Archive {
     fn open(root: &Path) -> io::Result<Self> {
+        crate::ipc::ensure_private_dir(root)?;
         let mut archive = Self {
             root: root.into(),
             files: BTreeMap::new(),
@@ -31,19 +48,27 @@ impl Archive {
         };
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_dir() {
                 continue;
             }
             let name = entry.file_name();
             let Some(mac) = name.to_str() else {
                 continue;
             };
-            if !crate::mqtt_identity::normalize_target(mac).is_some_and(|v| v == mac) {
+            if validate_subdev_name(mac).is_err()
+                || !crate::mqtt_identity::normalize_target(mac).is_some_and(|v| v == mac)
+            {
+                continue;
+            }
+            if crate::ipc::ensure_private_dir(&entry.path()).is_err() {
                 continue;
             }
             let file = entry.path().join("telemetry.bin");
             let metadata = match fs::symlink_metadata(&file) {
-                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+                    metadata
+                }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -96,6 +121,7 @@ impl Archive {
     }
 
     fn save(&mut self, mac: &str, payload: &[u8], at: u64) -> io::Result<()> {
+        validate_subdev_name(mac)?;
         if payload.len() > WARM_SEED_LIMIT {
             return Ok(());
         }
@@ -111,23 +137,31 @@ impl Archive {
 }
 
 fn save(dir: &Path, payload: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(&dir)?;
-    if !fs::symlink_metadata(dir)?.is_dir() {
-        return Err(io::Error::other("not a telemetry source directory"));
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing telemetry source name"))?;
+    validate_subdev_name(name)?;
+    if let Some(parent) = dir.parent() {
+        crate::ipc::ensure_private_dir(parent)?;
     }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    let temporary = dir.join(format!("telemetry.{}.tmp", std::process::id()));
+    crate::ipc::ensure_private_dir(dir)?;
+    let seq = TEMP_SEQ.fetch_add(1, Relaxed);
+    let temporary = dir.join(format!("telemetry.{}.{seq}.tmp", std::process::id()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .mode(0o600)
             .open(&temporary)?;
         file.write_all(payload)?;
+        file.flush()?;
+        drop(file);
         fs::rename(&temporary, dir.join("telemetry.bin"))
     })();
     if result.is_err() {
-        let _ = fs::remove_file(temporary);
+        let _ = fs::remove_file(&temporary);
     }
     result
 }
@@ -155,6 +189,24 @@ fn warm_seed_archive_limits_existing_and_new_files_without_dropping_the_newest()
         fs::read(root.join("020000000027/telemetry.bin")).unwrap(),
         payload
     );
+}
+
+#[cfg(test)]
+#[test]
+fn warm_seed_archive_rejects_traversal_names_and_symlink_directories() {
+    let root = PathBuf::from(crate::provisioning::storage::test_io::registry_directory(
+        "/tmp/fttr/warm-seed-hardening-test",
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let mut archive = Archive::open(&root).unwrap();
+    for bad in ["", ".", "..", "../escape", "02/00", "02:00:00:00:00:01", "a.b"] {
+        assert!(archive.save(bad, b"data", 1).is_err(), "accepted {bad}");
+    }
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("0200000000AA")).unwrap();
+    assert!(archive.save("0200000000AA", b"data", 1).is_err());
+    assert!(!outside.join("telemetry.bin").exists());
 }
 
 pub(super) async fn run() {

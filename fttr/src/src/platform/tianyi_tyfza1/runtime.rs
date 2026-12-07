@@ -410,6 +410,47 @@ fn parse_squashfs_image_bytes(superblock: &[u8; 96]) -> Option<u64> {
     Some(padded.min(FACTORY_FPGA_MAX_BYTES))
 }
 
+struct StagedTempFile {
+    path: std::path::PathBuf,
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn create_private_staging_file(dir: &Path, prefix: &str, suffix: &str) -> io::Result<(fs::File, StagedTempFile)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    ipc::ensure_private_dir(dir)?;
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = dir.join(format!("{prefix}-{pid}-{seq}-{nanos:x}{suffix}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, StagedTempFile { path: candidate })),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "unable to allocate unique private staging file",
+    ))
+}
+
 fn load_bitstream_from_factory_squashfs(
     dev: &mut CaneDevice,
     ubi_file: &mut fs::File,
@@ -418,52 +459,45 @@ fn load_bitstream_from_factory_squashfs(
 ) -> io::Result<super::fpga::CaneFpgaLoadEnd> {
     use std::process::{Command, Stdio};
 
-    let tmp_sqsh = Path::new("/tmp/.fttr-cane-factory.sqsh");
-    let _ = fs::remove_file(tmp_sqsh);
+    let (mut out, staged) =
+        create_private_staging_file(Path::new(ipc::RUNTIME_DIR), "cane-factory", ".sqsh")?;
 
-    {
-        let mut out = fs::File::create(tmp_sqsh)?;
-        out.write_all(superblock)?;
-        let mut remaining = ubi_file.take(sq_bytes.saturating_sub(superblock.len() as u64));
-        io::copy(&mut remaining, &mut out)?;
-        out.flush()?;
+    out.write_all(superblock)?;
+    let mut remaining = ubi_file.take(sq_bytes.saturating_sub(superblock.len() as u64));
+    io::copy(&mut remaining, &mut out)?;
+    out.flush()?;
+    drop(out);
+
+    let mut child = Command::new("sqfscat")
+        .args(["-da", "4", "-fr", "4"])
+        .arg(&staged.path)
+        .arg("top.bin")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .or_else(|_| {
+            Command::new("/usr/sbin/sqfscat")
+                .args(["-da", "4", "-fr", "4"])
+                .arg(&staged.path)
+                .arg("top.bin")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("sqfscat stdout pipe unavailable"))?;
+    let load_res = dev.load_bitstream_from_reader(&mut stdout, false);
+    let status = child.wait()?;
+    let end = load_res?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "sqfscat failed extracting top.bin (status {status})"
+        )));
     }
-
-    let result = (|| -> io::Result<super::fpga::CaneFpgaLoadEnd> {
-        let mut child = Command::new("sqfscat")
-            .args(["-da", "4", "-fr", "4"])
-            .arg(tmp_sqsh)
-            .arg("top.bin")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .or_else(|_| {
-                Command::new("/usr/sbin/sqfscat")
-                    .args(["-da", "4", "-fr", "4"])
-                    .arg(tmp_sqsh)
-                    .arg("top.bin")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-            })?;
-
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("sqfscat stdout pipe unavailable"))?;
-        let load_res = dev.load_bitstream_from_reader(&mut stdout, false);
-        let status = child.wait()?;
-        let end = load_res?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "sqfscat failed extracting top.bin (status {status})"
-            )));
-        }
-        Ok(end)
-    })();
-
-    let _ = fs::remove_file(tmp_sqsh);
-    result
+    Ok(end)
 }
 
 fn find_ubi_volume_by_name(target: &str) -> Option<std::path::PathBuf> {
@@ -1627,7 +1661,7 @@ async fn run_async(platform: PlatformContext) {
     #[cfg(feature = "acs")]
     crate::acs::start_from_env();
 
-    let _ = fs::create_dir_all(ipc::SUBDEV_DIR);
+    let _ = ipc::ensure_private_dir(Path::new(ipc::SUBDEV_DIR));
     let devices: Arc<Mutex<Vec<SubDevice>>> = Arc::new(Mutex::new(Vec::new()));
     let pon_engine = Arc::new(Mutex::new(PonEngine::new(platform.resources())));
     service::init_pon_engine(pon_engine.clone());
@@ -1908,5 +1942,36 @@ mod tests {
         assert_eq!(idle.enabled, Some(true));
         assert_eq!(idle.bridge_enabled, Some(false));
         assert_eq!(idle.forwarding_verified, Some(false));
+    }
+
+    #[test]
+    fn private_staging_file_is_0600_unique_and_cleaned_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fttr-cane-stage-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let staged_path = {
+            let (mut file, staged) =
+                create_private_staging_file(&dir, "cane-factory", ".sqsh").unwrap();
+            file.write_all(b"hsqs").unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::symlink_metadata(&staged.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            staged.path.clone()
+        };
+        assert!(!staged_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

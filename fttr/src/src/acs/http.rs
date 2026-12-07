@@ -80,6 +80,28 @@ pub(super) fn basic(user: &str, password: &str) -> String {
     )
 }
 
+/// Constant-time comparison for Basic Auth header values. Hashing both inputs
+/// with SHA-256 compares fixed 32-byte digests without short-circuiting on
+/// mismatched prefixes or leaking the expected credential length.
+pub(super) fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let digest_a = Sha256::digest(a.as_bytes());
+    let digest_b = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (&x, &y) in digest_a.iter().zip(digest_b.iter()) {
+        diff |= x ^ y;
+    }
+    let len_diff = a.len() ^ b.len();
+    std::hint::black_box(diff) == 0 && std::hint::black_box(len_diff) == 0
+}
+
+pub(super) fn auth_matches(expected: Option<&str>, provided: Option<&str>) -> bool {
+    match expected {
+        None => true,
+        Some(auth) => provided.is_some_and(|candidate| constant_time_str_eq(candidate, auth)),
+    }
+}
+
 async fn request(req: hyper::Request<Incoming>, server: &Server) -> Result<Request, Reply> {
     if req.method() != Method::POST || req.headers().contains_key(header::CONTENT_ENCODING) {
         return Err(Reply::empty(400));
@@ -107,9 +129,10 @@ async fn request(req: hyper::Request<Incoming>, server: &Server) -> Result<Reque
     }
     let authorized = |s: &Server| {
         super::path_allowed(s, &path)
-            && s.auth
-                .as_ref()
-                .is_none_or(|auth| headers.get("authorization") == Some(auth))
+            && auth_matches(
+                s.auth.as_deref(),
+                headers.get("authorization").map(String::as_str),
+            )
     };
     if !authorized(server) && !server.legacy.lock().unwrap().iter().any(|s| authorized(s)) {
         let path_ok = super::path_allowed(server, &path)
@@ -279,5 +302,27 @@ pub(super) async fn serve(server: Arc<Server>, stream: TcpStream) -> io::Result<
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_basic_auth_matches_exact_credentials_only() {
+        let expected = basic("acs-user", "s3cr3t-pass");
+        assert!(auth_matches(None, None));
+        assert!(auth_matches(Some(&expected), Some(&expected)));
+        assert!(!auth_matches(Some(&expected), None));
+        assert!(!auth_matches(
+            Some(&expected),
+            Some(&basic("acs-user", "s3cr3t-pasx"))
+        ));
+        assert!(!auth_matches(
+            Some(&expected),
+            Some(&basic("acs-user", "s3cr3t-pass-extra"))
+        ));
+        assert!(!auth_matches(Some(&expected), Some("")));
     }
 }
