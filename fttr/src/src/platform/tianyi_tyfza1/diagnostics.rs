@@ -22,13 +22,11 @@ pub(crate) struct Tyfza1Diagnostics;
 
 impl PlatformDiagnostics for Tyfza1Diagnostics {
     fn read_fpga_reg(&self, address: u32) -> io::Result<u32> {
-        let mut dev = CaneDevice::open()?;
-        dev.read_reg(address)
+        super::runtime::with_olt_or_open(|olt| olt.read_reg(address))
     }
 
     fn write_fpga_reg(&self, address: u32, value: u32) -> io::Result<()> {
-        let mut dev = CaneDevice::open()?;
-        dev.write_reg(address, value)
+        super::runtime::with_olt_or_open(|olt| olt.write_reg(address, value))
     }
 
     fn read_bosa_reg(&self, address: u32) -> io::Result<u32> {
@@ -38,8 +36,7 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
                 "UX3326S register address must be within 0..=0xff",
             )
         })?;
-        let mut olt = CaneOlt::new(CaneDevice::open()?);
-        optical::ux3326s_read_reg(&mut olt, reg).map(u32::from)
+        super::runtime::with_olt_or_open(|olt| optical::ux3326s_read_reg(olt, reg).map(u32::from))
     }
 
     fn write_bosa_reg(&self, address: u32, value: u32) -> io::Result<()> {
@@ -55,8 +52,7 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
                 "UX3326S register value must be within 0..=0xff",
             )
         })?;
-        let mut olt = CaneOlt::new(CaneDevice::open()?);
-        optical::ux3326s_write_reg(&mut olt, reg, val)
+        super::runtime::with_olt_or_open(|olt| optical::ux3326s_write_reg(olt, reg, val))
     }
 
     fn load_bitstream(&self, path: &Path) -> io::Result<()> {
@@ -145,24 +141,27 @@ impl PlatformDiagnostics for Tyfza1Diagnostics {
     }
 
     fn set_optical_tx_enable(&self, enabled: bool) -> io::Result<()> {
-        let mut olt = CaneOlt::new(CaneDevice::open()?);
-        olt.set_tx_enabled(enabled)
+        super::runtime::with_olt_or_open(|olt| olt.set_tx_enabled(enabled))
     }
 
     fn get_optical_tx_enable(&self) -> io::Result<bool> {
-        let mut olt = CaneOlt::new(CaneDevice::open()?);
-        olt.is_tx_enabled()
+        super::runtime::with_olt_or_open(|olt| olt.is_tx_enabled())
     }
 
     fn calibrate_bosa(&self, source: &Path, offset: u64) -> io::Result<BosaCalibrationEvidence> {
         let blob = optical::load_calibration_file(source, offset)?;
-        let mut olt = CaneOlt::new(CaneDevice::open()?);
-        olt.set_tx_enabled(false)?;
-        let _receipt = optical::program_calibration(&mut olt, &blob, || Ok(()))?;
-        Ok(BosaCalibrationEvidence {
-            chip_id: blob.chip_type,
-            page: 0,
-            table_bytes: blob.raw.len(),
+        super::runtime::with_olt_or_open(|olt| {
+            let was_tx_enabled = olt.is_tx_enabled()?;
+            olt.set_tx_enabled(false)?;
+            let _receipt = optical::program_calibration(olt, &blob, || Ok(()))?;
+            if was_tx_enabled {
+                olt.set_tx_enabled(true)?;
+            }
+            Ok(BosaCalibrationEvidence {
+                chip_id: blob.chip_type,
+                page: 0,
+                table_bytes: blob.raw.len(),
+            })
         })
     }
 }

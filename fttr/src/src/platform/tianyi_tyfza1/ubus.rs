@@ -305,6 +305,22 @@ impl Handlers {
     }
 }
 
+fn sleep_until_stop(stopping: &AtomicBool, total: Duration) -> bool {
+    let deadline = std::time::Instant::now() + total;
+    while !stopping.load(Ordering::Acquire) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100)),
+        );
+    }
+    true
+}
+
 pub(super) fn start(
     optics: OpticalClient,
     devices: Arc<Mutex<Vec<SubDevice>>>,
@@ -332,7 +348,9 @@ pub(super) fn start(
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("[-] Native ubus server connect failed: {e}; retrying in 3s");
-                        std::thread::sleep(Duration::from_secs(3));
+                        if sleep_until_stop(&stopping, Duration::from_secs(3)) {
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -353,17 +371,21 @@ pub(super) fn start(
                 let methods = fttr_methods!(register);
                 if let Err(e) = server.add_object(fttr_api::OBJECT, methods) {
                     eprintln!("[-] Failed to register 'fttr' ubus object: {e}; retrying in 3s");
-                    std::thread::sleep(Duration::from_secs(3));
+                    if sleep_until_stop(&stopping, Duration::from_secs(3)) {
+                        break;
+                    }
                     continue;
+                }
+                if stopping.load(Ordering::Acquire) {
+                    break;
                 }
                 println!("[+] Registered native ubus object 'fttr' (Tianyi TYFZA1).");
                 if let Err(e) = server.run_loop() {
                     eprintln!("[-] ubus server run_loop exited: {e}");
                 }
-                if stopping.load(Ordering::Acquire) {
+                if sleep_until_stop(&stopping, Duration::from_secs(2)) {
                     break;
                 }
-                std::thread::sleep(Duration::from_secs(2));
             }
         })
         .ok()

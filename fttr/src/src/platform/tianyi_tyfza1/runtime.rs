@@ -174,6 +174,21 @@ fn with_olt<T>(f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>) -> io:
     f(olt)
 }
 
+pub(super) fn with_olt_or_open<T>(
+    f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut guard = runtime_state()
+        .olt
+        .lock()
+        .map_err(|_| io::Error::other("TYFZA1 OLT mutex poisoned"))?;
+    if let Some(olt) = guard.as_mut() {
+        return f(olt);
+    }
+    drop(guard);
+    let mut olt = CaneOlt::new(CaneDevice::open()?);
+    f(&mut olt)
+}
+
 fn registration_mismatch() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
@@ -612,39 +627,55 @@ fn initialize_hardware(
     let settings = crate::optical::settings();
     let tx_on = desired_enabled && settings.downstream_tx_enabled;
     olt.set_tx_enabled(tx_on)?;
-    let actual = olt.is_tx_enabled()?;
-    if actual {
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = optical::read_raw_ddm(&mut olt);
-    crate::controller::pon_mac::record(Ok(crate::platform::resources::PonMacReadback {
-        raw: Some(u32::from(!actual)),
-        tx_enabled: Some(actual),
-        fec_enabled: None,
-    }));
+    let init_post_tx = (|| -> io::Result<(bool, OmciHub)> {
+        let actual = olt.is_tx_enabled()?;
+        if actual {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = optical::read_raw_ddm(&mut olt);
+        crate::controller::pon_mac::record(Ok(crate::platform::resources::PonMacReadback {
+            raw: Some(u32::from(!actual)),
+            tx_enabled: Some(actual),
+            fec_enabled: None,
+        }));
+        let hub = OmciHub::start(
+            vport::NNI_IFACE,
+            runtime_state().omci_queues.clone(),
+            generation,
+        )?;
+        Ok((actual, hub))
+    })();
+    let (actual, hub) = match init_post_tx {
+        Ok(res) => res,
+        Err(error) => {
+            if tx_on {
+                let _ = olt.set_tx_enabled(false);
+            }
+            return Err(error);
+        }
+    };
 
-    // Publish OLT handle and start native AF_PACKET Mode 0x13 OMCI demux on `fttr0`.
-    {
-        let mut slot = runtime_state()
-            .olt
-            .lock()
-            .map_err(|_| io::Error::other("TYFZA1 OLT mutex poisoned"))?;
-        *slot = Some(olt);
-    }
+    // Publish OMCI hub and OLT handle together after all initialization succeeds.
     runtime_state()
         .last_led_state
         .store(LED_STATE_UNKNOWN, Ordering::Release);
-    let hub = OmciHub::start(
-        vport::NNI_IFACE,
-        runtime_state().omci_queues.clone(),
-        generation,
-    )?;
     {
         let mut slot = runtime_state()
             .omci
             .lock()
             .map_err(|_| io::Error::other("TYFZA1 OMCI hub mutex poisoned"))?;
         *slot = Some(hub);
+    }
+    if let Err(error) = runtime_state()
+        .olt
+        .lock()
+        .map_err(|_| io::Error::other("TYFZA1 OLT mutex poisoned"))
+        .map(|mut slot| *slot = Some(olt))
+    {
+        if let Ok(mut omci_slot) = runtime_state().omci.lock() {
+            *omci_slot = None;
+        }
+        return Err(error);
     }
 
     Ok(if actual {
@@ -668,10 +699,23 @@ impl OpticalBackend for RuntimeOptics<'_> {
 
     fn apply_calibration(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        with_olt(|olt| {
-            optical::apply_factory(olt, || calibration_checkpoint(self.stopping, deadline))
-                .map(|_| ())
-        })
+        let result = (|| -> io::Result<()> {
+            let blob = optical::load_factory_calibration()?;
+            calibration_checkpoint(self.stopping, deadline)?;
+            with_olt(|olt| optical::write_calibration_unlock(olt, &blob))?;
+            for (idx, &byte) in blob.registers.iter().enumerate() {
+                calibration_checkpoint(self.stopping, deadline)?;
+                with_olt(|olt| optical::write_calibration_register(olt, &blob, idx, byte))?;
+            }
+            thread::sleep(Duration::from_millis(50));
+            calibration_checkpoint(self.stopping, deadline)?;
+            let _ = optical::record_calibration_applied(&blob);
+            Ok(())
+        })();
+        if let Err(ref error) = result {
+            optical::record_calibration_error(error);
+        }
+        result
     }
 
     fn calibration_requires_disabled_tx(&self) -> bool {
@@ -694,14 +738,16 @@ impl OpticalBackend for RuntimeOptics<'_> {
             && !self.stopping.load(Ordering::Acquire);
         let result = with_olt(|olt| {
             olt.set_tx_enabled(target_tx)?;
-            let actual = olt.is_tx_enabled()?;
+            olt.is_tx_enabled()
+        })
+        .map(|actual| {
             thread::sleep(Duration::from_millis(20));
-            let _ = optical::read_raw_ddm(olt);
-            Ok(crate::platform::resources::PonMacReadback {
+            let _ = with_olt(|olt| optical::read_raw_ddm(olt).map(|_| ()));
+            crate::platform::resources::PonMacReadback {
                 raw: Some(u32::from(!actual)),
                 tx_enabled: Some(actual),
                 fec_enabled: None,
-            })
+            }
         });
         let err = result.as_ref().err().map(ToString::to_string);
         crate::controller::pon_mac::record(result);
@@ -786,14 +832,16 @@ impl OpticalBackend for RuntimeOptics<'_> {
         let target = enabled && settings.downstream_tx_enabled;
         let result = with_olt(|olt| {
             olt.set_tx_enabled(target)?;
-            let actual = olt.is_tx_enabled()?;
+            olt.is_tx_enabled()
+        })
+        .map(|actual| {
             thread::sleep(Duration::from_millis(20));
-            let _ = optical::read_raw_ddm(olt);
-            Ok(crate::platform::resources::PonMacReadback {
+            let _ = with_olt(|olt| optical::read_raw_ddm(olt).map(|_| ()));
+            crate::platform::resources::PonMacReadback {
                 raw: Some(u32::from(!actual)),
                 tx_enabled: Some(actual),
                 fec_enabled: None,
-            })
+            }
         });
         let err = result.as_ref().err().map(ToString::to_string);
         crate::controller::pon_mac::record(result);
@@ -826,20 +874,18 @@ fn poll_slots_once(
         .unwrap_or_default();
 
     let mut observations = Vec::with_capacity(usize::from(MAX_SLOTS));
-    with_olt(|olt| {
-        for slot in 0..MAX_SLOTS {
-            let cached = if full_identity_refresh {
-                None
-            } else {
-                prev_slots
-                    .get(&slot)
-                    .map(|live| (live.raw_status, live.vendor, live.serial, live.eqd))
-            };
-            let check_hold = (*stale_hold_mask & (1u16 << slot)) != 0;
-            observations.push(olt.poll_slot_with_cache(slot, cached, check_hold)?);
-        }
-        Ok(())
-    })?;
+    for slot in 0..MAX_SLOTS {
+        let cached = if full_identity_refresh {
+            None
+        } else {
+            prev_slots
+                .get(&slot)
+                .map(|live| (live.raw_status, live.vendor, live.serial, live.eqd))
+        };
+        let check_hold = (*stale_hold_mask & (1u16 << slot)) != 0;
+        let obs = with_olt(|olt| olt.poll_slot_with_cache(slot, cached, check_hold))?;
+        observations.push(obs);
+    }
     *stale_hold_mask = 0;
 
     let mut any_o5 = false;
@@ -1799,6 +1845,7 @@ async fn run_async(platform: PlatformContext) {
 
     let _ = shutdown_client.request(OpticalCommand::Shutdown);
     stopping.store(true, Ordering::Release);
+    network::wake();
     let _ = cane_thread.join();
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();

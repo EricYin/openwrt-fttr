@@ -759,6 +759,11 @@ static const struct file_operations cane_fpga_fops = {
 	.compat_ioctl	= compat_ptr_ioctl,
 };
 
+static void cane_clk_disable_unprepare(void *data)
+{
+	clk_disable_unprepare(data);
+}
+
 static int cane_fpga_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -810,6 +815,15 @@ static int cane_fpga_probe(struct platform_device *pdev)
 	if (IS_ERR(fpga->apb_clk)) {
 		ret = PTR_ERR(fpga->apb_clk);
 		goto err_put_bus;
+	}
+	if (fpga->apb_clk) {
+		ret = clk_prepare_enable(fpga->apb_clk);
+		if (ret)
+			goto err_put_bus;
+		ret = devm_add_action_or_reset(dev, cane_clk_disable_unprepare,
+					       fpga->apb_clk);
+		if (ret)
+			goto err_put_bus;
 	}
 
 	fpga->pctl = devm_pinctrl_get(dev);
