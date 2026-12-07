@@ -123,6 +123,28 @@ pub(crate) mod test_io {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[derive(Clone)]
+    pub struct RegistryScope(PathBuf);
+    pub struct RegistryScopeGuard(Option<PathBuf>);
+    impl Drop for RegistryScopeGuard {
+        fn drop(&mut self) {
+            ACTIVE_DIRECTORY.with(|active| {
+                *active.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    thread_local! {
+        static ACTIVE_DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+    pub fn registry_scope() -> RegistryScope {
+        let active = ACTIVE_DIRECTORY.with(|directory| directory.borrow().clone());
+        RegistryScope(active.unwrap_or_else(|| DIRECTORY.with(|root| root.0.clone())))
+    }
+    pub fn enter_registry_scope(scope: &RegistryScope) -> RegistryScopeGuard {
+        let previous =
+            ACTIVE_DIRECTORY.with(|directory| directory.borrow_mut().replace(scope.0.clone()));
+        RegistryScopeGuard(previous)
+    }
     thread_local! {
         static DIRECTORY: Sandbox = Sandbox(std::env::temp_dir().join(format!("fttr-registries-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
         static FAILURE: Cell<Option<Point>> = const { Cell::new(None) };
@@ -132,12 +154,12 @@ pub(crate) mod test_io {
         if !directory.starts_with("/etc/fttr/") && !directory.starts_with("/tmp/fttr/") {
             return directory.to_owned();
         }
-        DIRECTORY.with(|root| {
-            root.0
-                .join(directory.trim_start_matches('/'))
-                .to_string_lossy()
-                .into_owned()
-        })
+        let root = ACTIVE_DIRECTORY.with(|active| active.borrow().clone());
+        let directory = directory.trim_start_matches('/');
+        match root {
+            Some(root) => root.join(directory).to_string_lossy().into_owned(),
+            None => DIRECTORY.with(|root| root.0.join(directory).to_string_lossy().into_owned()),
+        }
     }
     pub fn fail_next(point: Point) {
         FAILURE.with(|f| f.set(Some(point)));
