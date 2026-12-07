@@ -184,6 +184,17 @@ impl WakeFd {
             )
         };
     }
+
+    fn drain(&self) {
+        let mut count: u64 = 0;
+        let _ = unsafe {
+            libc::read(
+                self.0,
+                (&mut count as *mut u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
 }
 
 impl Drop for WakeFd {
@@ -245,7 +256,27 @@ impl OmciHub {
                     ];
                     let ready =
                         unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-                    if ready <= 0 || rx_stop.load(Ordering::Acquire) {
+                    if ready < 0 {
+                        if rx_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::Interrupted {
+                            eprintln!("[-] TYFZA1 OMCI poll error: {err}");
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        continue;
+                    }
+                    if (pfds[1].revents & libc::POLLIN) != 0 {
+                        rx_wake.drain();
+                    }
+                    if ready == 0 || rx_stop.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        if !rx_stop.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(50));
+                        }
                         continue;
                     }
                     if (pfds[0].revents & libc::POLLIN) == 0 {
