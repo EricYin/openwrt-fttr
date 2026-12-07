@@ -73,7 +73,8 @@ fn reply(mut stream: UnixStream) -> String {
     match stream.read_to_string(&mut response) {
         Ok(_) => {}
         Err(error)
-            if error.kind() == io::ErrorKind::ConnectionReset && response.as_bytes() == BUSY => {}
+            if error.kind() == io::ErrorKind::ConnectionReset
+                && (response.as_bytes() == BUSY || response.as_bytes() == UNAUTHORIZED) => {}
         Err(error) => panic!("socket reply failed: {error}"),
     }
     response
@@ -256,4 +257,34 @@ fn status_completes_when_another_client_stalls_response_writes() {
     ));
     drop(slow);
     assert!(completed.recv_timeout(Duration::from_secs(2)).unwrap());
+}
+
+#[test]
+fn peer_credentials_reject_mismatched_uid_before_handler() {
+    let my_uid = unsafe { libc::geteuid() };
+    let other_uid = my_uid.wrapping_add(1);
+    let path = std::env::temp_dir().join(format!(
+        "fttr-ipc-cred-{}-{}.sock",
+        std::process::id(),
+        NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+    ));
+    let listener = UnixListener::bind(&path).unwrap();
+    let dispatch = Dispatch::new_with_allowed_uid(
+        |_, _| panic!("unauthorized peer reached IPC handler"),
+        other_uid,
+    );
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        dispatch.accept(stream);
+    });
+    let mut client = UnixStream::connect(&path).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let _ = client.write_all(b"STATUS\n");
+    let response = reply(client);
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(parsed["error"]["code"], "unauthorized");
 }

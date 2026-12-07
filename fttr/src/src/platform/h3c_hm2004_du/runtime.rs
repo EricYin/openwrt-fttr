@@ -1,5 +1,4 @@
 //! HM2004-DU hardware owner and activation schedule.
-use std::fs;
 use std::io::{self, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -565,7 +564,7 @@ async fn run_async(platform: PlatformContext) {
     #[cfg(feature = "acs")]
     crate::acs::start_from_env();
 
-    let _ = fs::create_dir_all(ipc::SUBDEV_DIR);
+    let _ = ipc::ensure_private_dir(Path::new(ipc::SUBDEV_DIR));
 
     // 1. Data Structures & IPC Socket Server (Start immediately so fttrctl can query)
     let devices: Arc<Mutex<Vec<SubDevice>>> = Arc::new(Mutex::new(Vec::new()));

@@ -247,11 +247,26 @@ pub(super) fn lock_target(target: &str) -> io::Result<CommandLock> {
 
 #[cfg(any(feature = "mqtt", test))]
 fn lock_named(target: &str, mode: i32) -> io::Result<CommandLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if target.is_empty()
+        || target.len() > 96
+        || !target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid command lock target",
+        ));
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
         .open(format!("/tmp/fttr-command-{target}.lock"))?;
     extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;

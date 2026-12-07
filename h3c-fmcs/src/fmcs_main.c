@@ -128,6 +128,9 @@ static ssize_t ploam_rx_stats_show(struct device *dev,
 	struct fmcs_priv *priv = dev_get_drvdata(dev);
 	ssize_t len;
 
+	if (!priv)
+		return -ENODEV;
+
 	mutex_lock(&priv->ploam_rx_lock);
 	len = sysfs_emit(buf, "received=%llu enqueued=%llu dequeued=%llu depth=%u dropped=%llu flushed=%llu empty=%llu errors=%llu copy_faults=%llu budget_hits=%llu irqs=%llu last_events=0x%08x\n",
 		priv->rx_received, priv->rx_enqueued, priv->rx_dequeued,
@@ -429,17 +432,26 @@ static ssize_t reload_fpga_store(struct device *dev, struct device_attribute *at
 {
 	struct fmcs_priv *priv = dev_get_drvdata(dev);
 
-	if (priv) {
-		if (atomic_read(&priv->fpga_status) == FMCS_FPGA_STATUS_PROGRAMMING) {
-			dev_warn(dev, "FPGA bitstream programming already running\n");
-			return -EBUSY;
-		}
-		schedule_work(&priv->fpga_work);
+	if (!priv)
+		return -ENODEV;
+
+	if (atomic_read(&priv->fpga_status) == FMCS_FPGA_STATUS_PROGRAMMING) {
+		dev_warn(dev, "FPGA bitstream programming already running\n");
+		return -EBUSY;
 	}
+	schedule_work(&priv->fpga_work);
 
 	return count;
 }
 static DEVICE_ATTR_WO(reload_fpga);
+
+static struct attribute *fmcs_attrs[] = {
+	&dev_attr_reload_fpga.attr,
+	&dev_attr_fpga_status.attr,
+	&dev_attr_ploam_rx_stats.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(fmcs);
 
 static int fmcs_match_spi_child(struct device *dev, const void *data)
 {
@@ -494,7 +506,7 @@ static int fmcs_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	dev_info(dev, "Mapped AN7581 MMIO: SPI=%px, NFI=%px\n", priv->spi_base, priv->nfi_base);
+	dev_info(dev, "Mapped AN7581 MMIO: SPI=%p, NFI=%p\n", priv->spi_base, priv->nfi_base);
 
 	/* Enable SPI CS1 pad/pinmux on AN7581. */
 	{
@@ -607,19 +619,11 @@ static int fmcs_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* Initialize FPGA async loader and sysfs status */
+	/* Initialize FPGA async loader and PLOAM RX poller. Sysfs attributes are
+	 * registered atomically by the driver core via fmcs_driver.driver.dev_groups.
+	 */
 	priv->fpga_error = 0;
 	schedule_work(&priv->fpga_work);
-
-	ret = device_create_file(dev, &dev_attr_reload_fpga);
-	if (ret)
-		dev_warn(dev, "Failed to create reload_fpga sysfs attribute: %d\n", ret);
-	ret = device_create_file(dev, &dev_attr_fpga_status);
-	if (ret)
-		dev_warn(dev, "Failed to create fpga_status sysfs attribute: %d\n", ret);
-	ret = device_create_file(dev, &dev_attr_ploam_rx_stats);
-	if (ret)
-		dev_warn(dev, "Failed to create ploam_rx_stats: %d\n", ret);
 	schedule_delayed_work(&priv->ploam_rx_work, msecs_to_jiffies(10));
 
 	dev_info(dev, "H3C Micro-OLT FPGA Management Driver (FMCS) initialized successfully.\n");
@@ -649,9 +653,6 @@ static void fmcs_remove(struct platform_device *pdev)
 		return;
 
 	g_fmcs_priv = NULL;
-	device_remove_file(priv->dev, &dev_attr_ploam_rx_stats);
-	device_remove_file(priv->dev, &dev_attr_fpga_status);
-	device_remove_file(priv->dev, &dev_attr_reload_fpga);
 	if (priv->irq > 0)
 		devm_free_irq(priv->dev, priv->irq, priv);
 	cancel_delayed_work_sync(&priv->ploam_rx_work);
@@ -683,6 +684,7 @@ static struct platform_driver fmcs_driver = {
 	.driver = {
 		.name           = FMCS_DRV_NAME,
 		.of_match_table = fmcs_of_match,
+		.dev_groups     = fmcs_groups,
 		/* Open character-device handles cannot survive platform unbind. */
 		.suppress_bind_attrs = true,
 	},

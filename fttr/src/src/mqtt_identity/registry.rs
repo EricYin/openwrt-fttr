@@ -284,6 +284,16 @@ impl Registry {
         self.topology_error.as_deref()
     }
 
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub(crate) fn topology_active(&self) -> bool {
+        self.topology_seen.is_some()
+    }
+
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub(crate) fn is_known_fttr_mac(&self, mac: &str) -> bool {
+        self.links.contains_key(mac)
+    }
+
     pub fn resolve(&self, selection: &Selection, time: u64) -> Result<Snapshot, &'static str> {
         let unresolved = "stale or unresolved MQTT target; refresh the device selection";
         let (mac, source) = self

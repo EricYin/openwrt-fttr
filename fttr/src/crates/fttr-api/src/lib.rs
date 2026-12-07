@@ -252,12 +252,12 @@ macro_rules! fttr_methods {
             RESTART_SERVICE, restart_service, restartService, EmptyRequest, RestartReply, Write, Always, [];
             SYNC, sync, sync, SyncRequest, SyncReply, Write, Always, [action, target, management, item];
             NPU_SET, npu_set, npuSet, NpuSetRequest, NpuSetReply, Write, Npu, [enabled, bridge, wan_upstream, wan_downstream, onu_bridge];
-            MIB_START, mib_start, mibStart, MibStartRequest, JobStartReply, Read, Always, [onu_id, optical_sn, tables];
+            MIB_START, mib_start, mibStart, MibStartRequest, JobStartReply, Write, Always, [onu_id, optical_sn, tables];
             MIB_RESULT, mib_result, mibResult, JobRequest, JobChunkReply, Read, Always, [job, chunk];
-            JOB_RELEASE, job_release, jobRelease, JobReleaseRequest, JobReleaseReply, Read, Always, [job];
+            JOB_RELEASE, job_release, jobRelease, JobReleaseRequest, JobReleaseReply, Write, Always, [job];
             HL202_LIST, hl202_list, hl202List, EmptyRequest, HlListReply, Read, Hl202, [];
-            HL202_REPORT, hl202_report, hl202Report, HlReportRequest, JobStartReply, Read, Hl202, [target];
-            HL202_ACCOUNTS_START, hl202_accounts_start, hl202AccountsStart, HlAccountsRequest, JobStartReply, Read, Hl202, [target];
+            HL202_REPORT, hl202_report, hl202Report, HlReportRequest, JobStartReply, Write, Hl202, [target];
+            HL202_ACCOUNTS_START, hl202_accounts_start, hl202AccountsStart, HlAccountsRequest, JobStartReply, Write, Hl202, [target];
             HL202_ACCOUNT_UPDATE, hl202_account_update, hl202AccountUpdate, HlUpdateRequest, JobStartReply, Write, Hl202, [target, kind, entry, password, active];
             HL202_EXEC_START, hl202_exec_start, hl202ExecStart, HlExecRequest, JobStartReply, Write, Hl202, [target, script, timeout_seconds];
             JOB_RESULT, job_result, jobResult, JobRequest, JobChunkReply, Read, Always, [job, chunk];
