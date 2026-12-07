@@ -282,14 +282,22 @@ mod tests {
         let acl: serde_json::Value = serde_json::from_str(&render_acl(template).unwrap()).unwrap();
         let group = &acl["luci-app-fttr"];
         assert_eq!(group["read"]["ubus"]["luci-rpc"][0], "getNetworkDevices");
-        assert!(group["read"]["ubus"][OBJECT]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!(MIB_START.name)));
-        assert!(group["write"]["ubus"][OBJECT]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!(NPU_SET.name)));
+        for name in [
+            MIB_START.name,
+            JOB_RELEASE.name,
+            HL202_REPORT.name,
+            HL202_ACCOUNTS_START.name,
+            NPU_SET.name,
+        ] {
+            assert!(group["write"]["ubus"][OBJECT]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(name)));
+            assert!(!group["read"]["ubus"][OBJECT]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(name)));
+        }
         assert!(render_acl(&acl.to_string()).is_err());
         for name in [
             GET_TOPOLOGY.name,

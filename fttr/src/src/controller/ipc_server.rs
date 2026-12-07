@@ -1,5 +1,6 @@
 //! Bounded daemon IPC server.
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 524296;
 const BUSY: &[u8] =
     b"{\"schema_version\":1,\"error\":{\"code\":\"busy\",\"message\":\"IPC workers busy\"}}\n";
+const UNAUTHORIZED: &[u8] = b"{\"schema_version\":1,\"error\":{\"code\":\"unauthorized\",\"message\":\"IPC requires root credentials\"}}\n";
 
 struct Connection {
     stream: UnixStream,
@@ -30,6 +32,7 @@ struct Request {
 /// STATUS has independent admission so nested status calls cannot deadlock.
 struct Dispatch<H> {
     handler: Arc<H>,
+    allowed_uid: libc::uid_t,
     intake: Arc<Semaphore>,
     handlers: Arc<Semaphore>,
     status: Arc<Semaphore>,
@@ -37,10 +40,54 @@ struct Dispatch<H> {
     status_running: Arc<Semaphore>,
 }
 
+fn default_allowed_uid() -> libc::uid_t {
+    #[cfg(test)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(test))]
+    {
+        0
+    }
+}
+
+fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: libc::uid_t::MAX,
+        gid: libc::gid_t::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected SO_PEERCRED length",
+        ));
+    }
+    Ok(cred.uid)
+}
+
 impl<H: Fn(UnixStream, &str) + Send + Sync + 'static> Dispatch<H> {
     fn new(handler: H) -> Self {
+        Self::new_with_allowed_uid(handler, default_allowed_uid())
+    }
+
+    fn new_with_allowed_uid(handler: H, allowed_uid: libc::uid_t) -> Self {
         Self {
             handler: Arc::new(handler),
+            allowed_uid,
             intake: Arc::new(Semaphore::new(INTAKE_WORKERS * 2)),
             handlers: Arc::new(Semaphore::new(HANDLER_WORKERS * 2)),
             status: Arc::new(Semaphore::new(STATUS_WORKERS * 2)),
@@ -51,6 +98,22 @@ impl<H: Fn(UnixStream, &str) + Send + Sync + 'static> Dispatch<H> {
 
     fn accept(&self, stream: UnixStream) {
         metrics::accepted();
+        match peer_uid(&stream) {
+            Ok(uid) if uid == self.allowed_uid => {}
+            Ok(uid) => {
+                eprintln!(
+                    "[-] IPC connection rejected: unauthorized peer uid {uid} (expected {})",
+                    self.allowed_uid
+                );
+                reject_with(stream, UNAUTHORIZED);
+                return;
+            }
+            Err(error) => {
+                eprintln!("[-] IPC connection rejected: SO_PEERCRED failed: {error}");
+                reject_with(stream, UNAUTHORIZED);
+                return;
+            }
+        }
         let Ok(intake) = self.intake.clone().try_acquire_owned() else {
             reject(stream);
             return;
@@ -179,13 +242,17 @@ async fn read_request_async(connection: Connection) -> io::Result<Request> {
     }
 }
 
-fn reject(mut stream: UnixStream) {
+fn reject(stream: UnixStream) {
+    reject_with(stream, BUSY);
+}
+
+fn reject_with(mut stream: UnixStream, payload: &[u8]) {
     metrics::rejected();
     if let Err(error) = stream
         .set_nonblocking(true)
-        .and_then(|()| stream.write_all(BUSY))
+        .and_then(|()| stream.write_all(payload))
     {
-        eprintln!("[-] IPC busy response failed: {error}");
+        eprintln!("[-] IPC reject response failed: {error}");
     }
 }
 

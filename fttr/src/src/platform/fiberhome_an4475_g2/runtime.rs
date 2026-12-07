@@ -1998,7 +1998,7 @@ async fn run_async(platform: PlatformContext) {
     #[cfg(feature = "acs")]
     crate::acs::start_from_env();
 
-    let _ = fs::create_dir_all(ipc::SUBDEV_DIR);
+    let _ = ipc::ensure_private_dir(Path::new(ipc::SUBDEV_DIR));
     let devices: Arc<Mutex<Vec<SubDevice>>> = Arc::new(Mutex::new(Vec::new()));
     let pon_engine = Arc::new(Mutex::new(PonEngine::new(platform.resources())));
     service::init_pon_engine(pon_engine.clone());
