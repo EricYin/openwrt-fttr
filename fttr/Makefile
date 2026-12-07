@@ -27,20 +27,32 @@ define Package/openwrt-fttr/description
 endef
 
 define Package/openwrt-fttr/config
+  choice
+    prompt "FTTR platform backend"
+    depends on PACKAGE_openwrt-fttr
+
+    default FTTR_PLATFORM_H3C_HM2004_DU \
+      if TARGET_DEVICE_airoha_an7581_DEVICE_h3c_hm2004-du
+
+    default FTTR_PLATFORM_FIBERHOME_AN4475_G2 \
+      if TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_an4475-g2
+
+    default FTTR_PLATFORM_TIANYI_TYFZA1 \
+      if TARGET_rtl9617c
+
   config FTTR_PLATFORM_H3C_HM2004_DU
-    bool "Compile H3C HM2004-DU platform backend"
-    depends on PACKAGE_openwrt-fttr
-    default n if TARGET_rtl9617c
-    default y
+    bool "H3C HM2004-DU platform backend"
+    depends on TARGET_airoha_an7581
+
   config FTTR_PLATFORM_FIBERHOME_AN4475_G2
-    bool "Compile FiberHome AN4475-G2 platform backend"
-    depends on PACKAGE_openwrt-fttr
-    default n
+    bool "FiberHome AN4475-G2 platform backend"
+    depends on TARGET_airoha_an7581
+
   config FTTR_PLATFORM_TIANYI_TYFZA1
-    bool "Compile Tianyi TYFZA1 platform backend (Cane 2.5G FPGA)"
-    depends on PACKAGE_openwrt-fttr
-    default y if TARGET_rtl9617c
-    default n
+    bool "Tianyi TYFZA1 platform backend (Cane 2.5G FPGA)"
+    depends on TARGET_rtl9617c
+
+  endchoice
   config FTTR_DEVICE_HL202
     bool "Compile HL202-DU-C adapter (verified business and MQTT commands)"
     depends on PACKAGE_openwrt-fttr

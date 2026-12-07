@@ -35,7 +35,7 @@ make package/feeds/fttr/tyfza1-cane-fpga/compile V=s
 make package/feeds/fttr/openwrt-fttr/compile V=s
 ```
 
-默认配置随目标平台自动选择：`TARGET_rtl9617c`（TYFZA1）默认启用 TYFZA1 平台，其余默认编译 H3C HM2004-DU。需要切换时在 `make menuconfig` 中调整：
+默认配置随目标平台自动选择：`TARGET_rtl9617c` 默认选 TYFZA1；`TARGET_airoha_an7581` 按设备 profile（`TARGET_DEVICE_*` 符号）在 H3C 与 FiberHome 之间二选一。三个后端由 `choice` 互斥，`make menuconfig` 中表现为一个 `=y`、其余 `=n`：
 
 ``` sh
 # TYFZA1 目标（rtl9617c）
@@ -45,6 +45,10 @@ CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y
 # HM2004-DU 目标
 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=n
 CONFIG_FTTR_PLATFORM_H3C_HM2004_DU=y
+
+# AN4475-G2 目标（airoha_an7581）
+CONFIG_FTTR_PLATFORM_H3C_HM2004_DU=n
+CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2=y
 ```
 
 ### 2. LuCI 管理界面（独立仓库）
@@ -69,14 +73,14 @@ make package/luci-app-fttr/compile V=s
 
 ### OpenWrt 编译配置与 Cargo Features
 
-#### 网关 / OLT 平台
-
 | OpenWrt 配置 | Cargo feature | OpenWrt 默认 | Cargo 默认 | 状态 |
 | --- | --- | --- | --- | --- |
-| `CONFIG_FTTR_PLATFORM_H3C_HM2004_DU` | `platform-h3c-hm2004-du` | ✅ | ✅ | 依赖 H3C FMCS 驱动 |
-| `CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2` | `platform-fiberhome-an4475-g2` | ❌ | ❌ | 依赖 `fiberhome-fsl`驱动 |
-| `CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1` | `platform-tianyi-tyfza1` | `y` on `TARGET_rtl9617c` | ❌ | Cane 2.5G FPGA + UMM1001M ASIC；依赖 `tyfza1-cane-fpga` kmod + `ip-full` |
+| `CONFIG_FTTR_PLATFORM_H3C_HM2004_DU` | `platform-h3c-hm2004-du` | ✅（choice） | ✅ | 依赖 H3C FMCS 驱动 |
+| `CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2` | `platform-fiberhome-an4475-g2` | ✅（choice） | ❌ | 依赖 `fiberhome-fsl` 驱动 |
+| `CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1` | `platform-tianyi-tyfza1` | ✅（choice） | ❌ | Cane 2.5G FPGA + UMM1001M ASIC；依赖 `tyfza1-cane-fpga` kmod + `ip-full` |
 | — | `all-platforms` | — | ❌ | Cargo 聚合 feature |
+
+> 三个平台后端由 `choice` 互斥：`TARGET_rtl9617c` 默认选 TYFZA1，`TARGET_airoha_an7581` 按 `TARGET_DEVICE_*` 符号选 H3C 或 FiberHome，其余默认 H3C HM2004-DU。`make menuconfig` 可手动切换；一次只编译一个设备 profile 时此模型最干净。多 profile 同 target 一次编译需拆包变体。
 
 #### 下联 ONU 适配与服务
 
