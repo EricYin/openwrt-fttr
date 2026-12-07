@@ -65,8 +65,13 @@ where
     } else {
         &mailbox.ordinary
     };
+    #[cfg(test)]
+    let registry_scope = crate::provisioning::storage::test_io::registry_scope();
     sender
         .send(Box::new(move || {
+            #[cfg(test)]
+            let _scope =
+                crate::provisioning::storage::test_io::enter_registry_scope(&registry_scope);
             // Admission is cancellable; once execution starts it is indivisible.
             if !reply.is_closed() {
                 let _ = reply.send(work());

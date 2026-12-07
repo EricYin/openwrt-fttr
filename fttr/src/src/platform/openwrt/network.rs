@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -107,10 +107,15 @@ struct Downstream {
     stopping: Arc<AtomicBool>,
     intent: Result<Intent, String>,
     reconcile_lock: Mutex<()>,
+    sleep_lock: Mutex<()>,
+    sleep_wake: Condvar,
     errors: Mutex<(Option<String>, BTreeMap<&'static str, String>)>,
 }
 
 static SERVICE: OnceLock<Downstream> = OnceLock::new();
+
+const RECONCILE_ACTIVE_INTERVAL: Duration = Duration::from_secs(3);
+const RECONCILE_STEADY_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) fn start(
     activation: PortActivation,
@@ -127,16 +132,29 @@ pub(crate) fn start(
         stopping,
         intent: load_intent(),
         reconcile_lock: Mutex::new(()),
+        sleep_lock: Mutex::new(()),
+        sleep_wake: Condvar::new(),
         errors: Mutex::default(),
     });
     if let Err(error) = thread::Builder::new()
         .name("fttr-downstream".into())
         .spawn(move || {
             while !service.stopping.load(Ordering::Acquire) {
-                if service.ready.load(Ordering::Acquire) {
-                    let _ = service.reconcile();
+                let steady = if service.ready.load(Ordering::Acquire) {
+                    matches!(service.reconcile_inner(), Ok(false))
+                } else {
+                    false
+                };
+                if service.stopping.load(Ordering::Acquire) {
+                    break;
                 }
-                thread::sleep(Duration::from_secs(3));
+                let interval = if steady {
+                    RECONCILE_STEADY_INTERVAL
+                } else {
+                    RECONCILE_ACTIVE_INTERVAL
+                };
+                let guard = service.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = service.sleep_wake.wait_timeout(guard, interval);
             }
         })
     {
@@ -150,10 +168,19 @@ fn load_intent() -> Result<Intent, String> {
 }
 
 pub(crate) fn setup_bridge() -> io::Result<()> {
-    SERVICE
+    let service = SERVICE
         .get()
-        .ok_or_else(|| io::Error::other("downstream service is unavailable"))?
-        .reconcile()
+        .ok_or_else(|| io::Error::other("downstream service is unavailable"))?;
+    let res = service.reconcile();
+    service.sleep_wake.notify_all();
+    res
+}
+
+#[allow(dead_code)]
+pub(crate) fn wake() {
+    if let Some(service) = SERVICE.get() {
+        service.sleep_wake.notify_all();
+    }
 }
 
 pub(crate) fn status() -> Option<DownstreamStatus> {
@@ -216,14 +243,15 @@ fn link(args: &[&str]) -> io::Result<()> {
     run_sync("ip", &command, Duration::from_secs(2)).map(|_| ())
 }
 
-fn bring_up(iface: &str) -> io::Result<()> {
+fn bring_up(iface: &str) -> io::Result<bool> {
     let flags = fs::read_to_string(net(iface).join("flags"))?;
     let flags =
         u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).map_err(io::Error::other)?;
     if flags & 1 == 0 {
         link(&[iface, "up"])?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn prepare_management(resources: &Resources) -> io::Result<()> {
@@ -279,7 +307,8 @@ fn apply_port(
     bridge: &str,
     network: &io::Result<String>,
     activate: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    let mut changed = false;
     let current = master(iface);
     let owned = current
         .as_deref()
@@ -308,6 +337,7 @@ fn apply_port(
         }
         Change::Keep => {}
         action => {
+            changed = true;
             let receipt = Path::new(RECEIPTS).join(iface);
             if action != Change::Detach {
                 // Check storage and the target before making changes to a live port.
@@ -348,9 +378,11 @@ fn apply_port(
         }
     }
     if selected && activate && !external && owns_membership(iface, bridge) {
-        bring_up(iface)?;
+        if bring_up(iface)? {
+            changed = true;
+        }
     }
-    Ok(())
+    Ok(changed)
 }
 
 impl Downstream {
@@ -366,6 +398,10 @@ impl Downstream {
     }
 
     fn reconcile(&self) -> io::Result<()> {
+        self.reconcile_inner().map(|_| ())
+    }
+
+    fn reconcile_inner(&self) -> io::Result<bool> {
         let _lock = self
             .reconcile_lock
             .lock()
@@ -373,6 +409,7 @@ impl Downstream {
         if !self.ready.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return Err(io::Error::other("downstream hardware is not ready"));
         }
+        let mut changed = false;
         let mut port_errors = BTreeMap::new();
         let mut apply_error = prepare_management(self.resources)
             .err()
@@ -389,14 +426,17 @@ impl Downstream {
             if !self.ready.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
                 break;
             }
-            if let Err(error) = apply_port(
+            match apply_port(
                 iface,
                 intent.selects(number),
                 &intent.bridge,
                 &network,
                 matches!(self.activation, PortActivation::BridgeService),
             ) {
-                port_errors.insert(iface, error.to_string());
+                Ok(port_changed) => changed |= port_changed,
+                Err(error) => {
+                    port_errors.insert(iface, error.to_string());
+                }
             }
         }
         let result = apply_error.clone().or_else(|| {
@@ -405,7 +445,7 @@ impl Downstream {
                 .map(|(iface, e)| format!("{iface}: {e}"))
         });
         *self.errors.lock().unwrap_or_else(|e| e.into_inner()) = (apply_error, port_errors);
-        result.map_or(Ok(()), |e| Err(io::Error::other(e)))
+        result.map_or(Ok(changed), |e| Err(io::Error::other(e)))
     }
 
     fn status(&self) -> DownstreamStatus {

@@ -1239,6 +1239,8 @@ pub(crate) fn status_snapshot(
             onu_us_fec,
             data_path: &|id, serial, inventory| data_path(id, serial, inventory, sample),
             fpga_status: if ready { "ready" } else { "not_ready" }.into(),
+            olt_hardware_type: None,
+            olt_hardware_label: None,
             pon_mac: Some(crate::controller::pon_mac::snapshot()),
             optical_transceiver: fttr_api::OpticalTransceiverStatus {
                 calibration_sha256: calibration.sha256,
@@ -2641,6 +2643,7 @@ async fn run_async(platform: PlatformContext) {
     // Defensive: the optical client usually set this before dispatching Shutdown;
     // keep the store so the fsl loop also stops when the client never got through.
     stopping.store(true, Ordering::Release);
+    network::wake();
     if let Some(handle) = fsl_thread {
         let _ = handle.join();
     }

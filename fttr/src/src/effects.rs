@@ -1,11 +1,14 @@
 //! Common live-protocol admission, including standalone CLI processes.
 //! Four fixed 8 MiB working-set reservations; the ACS response budget remains
 //! separately charged to its consumer. These are reservations, not RSS limits.
+use std::io;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+#[cfg(not(test))]
 use std::{
     fs::{File, OpenOptions},
-    io,
     os::fd::AsRawFd,
-    sync::Arc,
 };
 
 pub(crate) const SLOTS: usize = 4;
@@ -15,11 +18,51 @@ pub(crate) enum Kind {
     Command,
     Rpc,
 }
-struct Lease(File);
+#[cfg(test)]
+struct TestLanes([AtomicU8; SLOTS]);
+#[cfg(test)]
+fn new_test_lanes() -> Arc<TestLanes> {
+    Arc::new(TestLanes([const { AtomicU8::new(0) }; SLOTS]))
+}
+#[cfg(test)]
+thread_local! {
+    static LANES: Arc<TestLanes> = new_test_lanes();
+}
+#[cfg(test)]
+fn test_lanes() -> Arc<TestLanes> {
+    LANES.with(Arc::clone)
+}
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Scope(Arc<TestLanes>);
+#[cfg(test)]
+impl Default for Scope {
+    fn default() -> Self {
+        Self(new_test_lanes())
+    }
+}
+#[cfg(test)]
+impl Scope {
+    // ACS tests use a per-dispatcher pool; production always uses process-wide file locks.
+    pub(crate) fn acquire(&self, kind: Kind) -> io::Result<Permit> {
+        Permit::acquire_test(kind, self.0.clone())
+    }
+}
+enum Lease {
+    #[cfg(not(test))]
+    File(File),
+    #[cfg(test)]
+    Slot(Arc<TestLanes>, usize),
+}
 impl Drop for Lease {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        match self {
+            #[cfg(not(test))]
+            Lease::File(file) => unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            },
+            #[cfg(test)]
+            Lease::Slot(lanes, lane) => lanes.0[*lane].store(0, Ordering::Release),
         }
         crate::provisioning::controller::wake();
     }
@@ -36,6 +79,17 @@ impl Permit {
         }
         // Commands cannot consume the two response-first CWMP lanes. RPCs may
         // borrow idle command lanes; their FIFO/byte arbiter remains authoritative.
+        #[cfg(test)]
+        {
+            Self::acquire_test(kind, test_lanes())
+        }
+        #[cfg(not(test))]
+        {
+            Self::acquire_file(kind)
+        }
+    }
+    #[cfg(not(test))]
+    fn acquire_file(kind: Kind) -> io::Result<Self> {
         let lanes: &[usize] = match kind {
             Kind::Command => &[0, 1],
             Kind::Rpc => &[2, 3, 0, 1],
@@ -48,7 +102,7 @@ impl Permit {
                 .truncate(false)
                 .open(format!("/tmp/fttr-effect-{lane}.lock"))?;
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self(Arc::new(Lease(file))));
+                return Ok(Self(Arc::new(Lease::File(file))));
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::WouldBlock {
@@ -60,8 +114,32 @@ impl Permit {
             "protocol effect capacity exhausted",
         ))
     }
+    #[cfg(test)]
+    fn acquire_test(kind: Kind, lanes_pool: Arc<TestLanes>) -> io::Result<Self> {
+        if crate::runtime::is_stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "effect admission stopped",
+            ));
+        }
+        let lanes: &[usize] = match kind {
+            Kind::Command => &[0, 1],
+            Kind::Rpc => &[2, 3, 0, 1],
+        };
+        for lane in lanes {
+            if lanes_pool.0[*lane]
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(Self(Arc::new(Lease::Slot(lanes_pool, *lane))));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "protocol effect capacity exhausted",
+        ))
+    }
     pub(crate) fn bytes(&self) -> usize {
-        let _ = &self.0;
         SLOT_BYTES
     }
 }

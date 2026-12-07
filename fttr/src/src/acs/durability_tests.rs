@@ -73,7 +73,10 @@ impl Fixture {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let server = self.0.clone();
+        let registry_scope = crate::provisioning::storage::test_io::registry_scope();
         let worker = std::thread::spawn(move || {
+            let _scope =
+                crate::provisioning::storage::test_io::enter_registry_scope(&registry_scope);
             let (stream, _) = listener.accept().unwrap();
             serve(&server, stream).unwrap();
         });

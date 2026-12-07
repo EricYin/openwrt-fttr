@@ -17,6 +17,16 @@ use std::{
     sync::{atomic::AtomicBool, mpsc::Receiver, Arc},
 };
 
+/// Runtime OLT hardware identity reported by backends with multiple hardware
+/// variants (e.g. Tianyi TYFZA1 FPGA vs UMM1001M ASIC revisions).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PlatformHardwareIdentity {
+    pub board_name: Option<String>,
+    pub olt_hardware_type: Option<String>,
+    pub olt_hardware_label: Option<String>,
+    pub is_asic: Option<bool>,
+}
+
 /// Shared workers hold this interface, never a concrete platform implementation.
 pub(crate) trait PlatformBackend: Debug + Sync {
     fn descriptor(&self) -> PlatformDescriptor;
@@ -26,6 +36,9 @@ pub(crate) trait PlatformBackend: Debug + Sync {
     }
     fn operations(&self) -> fttr_api::PlatformOperations {
         fttr_api::PlatformOperations::default()
+    }
+    fn hardware_identity(&self) -> PlatformHardwareIdentity {
+        PlatformHardwareIdentity::default()
     }
     fn registration_epoch(&self, _id: u8) -> io::Result<Option<u64>> {
         Ok(None)
@@ -125,6 +138,8 @@ pub(crate) fn resolve(id: PlatformId) -> Result<&'static dyn PlatformBackend, Se
         PlatformId::H3cHm2004Du => Ok(&super::h3c_hm2004_du::Hm2004Du),
         #[cfg(feature = "platform-fiberhome-an4475-g2")]
         PlatformId::FiberhomeAn4475G2 => Ok(&super::fiberhome_an4475_g2::An4475G2),
+        #[cfg(feature = "platform-tianyi-tyfza1")]
+        PlatformId::TianyiTyfza1 => Ok(&super::tianyi_tyfza1::Tyfza1),
         _ => Err(SelectionError::BackendNotImplemented(id)),
     }
 }

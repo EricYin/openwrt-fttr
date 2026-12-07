@@ -14,6 +14,8 @@ pub(super) struct Dispatcher {
     grants: BTreeMap<u64, (Permit, Instant)>,
     effects: BTreeMap<u64, crate::effects::Permit>,
     demand: BTreeMap<String, Instant>,
+    #[cfg(test)]
+    effects_scope: crate::effects::Scope,
     pub parsing: std::collections::BTreeSet<u64>,
 }
 
@@ -43,9 +45,18 @@ mod tests {
 
     #[test]
     fn saturated_command_lanes_preserve_rpc_dispatch_and_release_global_capacity() {
-        let a = crate::effects::Permit::acquire(crate::effects::Kind::Command).unwrap();
-        let b = crate::effects::Permit::acquire(crate::effects::Kind::Command).unwrap();
         let mut state = State::default();
+        let scope = state.dispatch.effects_scope.clone();
+        let a = state
+            .dispatch
+            .effects_scope
+            .acquire(crate::effects::Kind::Command)
+            .unwrap();
+        let b = state
+            .dispatch
+            .effects_scope
+            .acquire(crate::effects::Kind::Command)
+            .unwrap();
         for id in 1..=3 {
             let device = format!("fixture-{id}");
             queued(&mut state, id, &device, "GetParameterValues");
@@ -60,7 +71,7 @@ mod tests {
         assert!(state.schedule_device("fixture-3"));
         assert!(state.dispatch.grants.contains_key(&3));
         drop((a, b, state));
-        crate::effects::Permit::acquire(crate::effects::Kind::Command).unwrap();
+        scope.acquire(crate::effects::Kind::Command).unwrap();
     }
 
     #[test]
@@ -255,7 +266,14 @@ impl State {
                 resources::RESULT_BYTES
             };
             if let Some(permit) = self.budget.reserve(bytes, ceiling) {
-                let Ok(effect) = crate::effects::Permit::acquire(crate::effects::Kind::Rpc) else {
+                #[cfg(test)]
+                let admitted = self
+                    .dispatch
+                    .effects_scope
+                    .acquire(crate::effects::Kind::Rpc);
+                #[cfg(not(test))]
+                let admitted = crate::effects::Permit::acquire(crate::effects::Kind::Rpc);
+                let Ok(effect) = admitted else {
                     self.dispatch.ready.push_back((candidate, since));
                     continue;
                 };

@@ -50,19 +50,20 @@ Commands:\n  \
     ;
     for line in usage.lines() {
         let command = line.split_whitespace().next().unwrap_or("");
-        if !cfg!(feature = "platform-h3c-hm2004-du")
-            && matches!(
-                command,
-                "load-fpga"
-                    | "bosa-init"
-                    | "fpga-read"
-                    | "fpga-write"
-                    | "fpga-diag"
-                    | "bosa-diag"
-                    | "bosa-read"
-                    | "bosa-write"
-            )
-        {
+        if !cfg!(any(
+            feature = "platform-h3c-hm2004-du",
+            feature = "platform-tianyi-tyfza1"
+        )) && matches!(
+            command,
+            "load-fpga"
+                | "bosa-init"
+                | "fpga-read"
+                | "fpga-write"
+                | "fpga-diag"
+                | "bosa-diag"
+                | "bosa-read"
+                | "bosa-write"
+        ) {
             continue;
         }
         if !cfg!(feature = "platform-fiberhome-an4475-g2") && command == "pon-stats" {
@@ -312,16 +313,21 @@ fn print_status_table(status: &FttrSystemStatus) {
     );
     println!("==========================================================================================");
 
-    // 0. FPGA Core Status
+    // 0. Micro-OLT Core Status (FPGA / ASIC)
     let fpga_badge = match status.fpga_status.as_str() {
         "ready" => "[READY / ACTIVE]",
         "programming" => "[PROGRAMMING / IN PROGRESS]",
         "failed" => "[FAILED / ERROR]",
         _ => "[UNKNOWN / NOT STARTED]",
     };
+    let core_label = status
+        .olt_hardware_label
+        .as_deref()
+        .map(|label| format!("{label} Core:"))
+        .unwrap_or_else(|| "FPGA Micro-OLT Core:".to_string());
     println!(
-        "[*] FPGA Micro-OLT Core:    {} (Status: {})",
-        fpga_badge, status.fpga_status
+        "[*] {:<25} {} (Status: {})",
+        core_label, fpga_badge, status.fpga_status
     );
     if let Some(provisioning) = &status.provisioning {
         println!(
@@ -378,6 +384,14 @@ fn print_status_table(status: &FttrSystemStatus) {
             "    Diagnostics: Temp: {}  |  Voltage: {}  |  Bias: {}  |  TX: {}",
             temp_str, volt_str, bias_str, tx_str
         );
+        if opt.tx_enabled == Some(true)
+            && (opt.tx_power_dbm.is_some_and(|p| p <= -15.0)
+                || opt.laser_bias_current_ma.is_some_and(|b| b < 1.0))
+        {
+            println!(
+                "    [!] Warning: Optical TX gate is ENABLED, but measured TX power/bias indicates laser is not emitting."
+            );
+        }
     } else {
         println!("    Optical diagnostics: unavailable (no verified hardware readings)");
     }
