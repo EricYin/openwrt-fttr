@@ -168,8 +168,7 @@ pub fn topology_for_model(
         }
         topology.ports.push((name, identity));
     }
-    let min_ports = if topology.routed { 1 } else { 2 };
-    if topology.ports.len() < min_ports {
+    if topology.ports.is_empty() {
         topology.mask = 0;
         topology.direction_mask = 0;
     } else {
@@ -177,7 +176,7 @@ pub fn topology_for_model(
         if topology.routed {
             effective |= requested_directions & 3;
         }
-        if topology.onu_bridge && topology.ports.len() >= 2 {
+        if topology.onu_bridge {
             effective |= 4;
         }
         topology.direction_mask = effective;
@@ -510,7 +509,7 @@ async fn check_nft_flowtables(topology: &Topology) -> bool {
         }
     }
 
-    if topology.onu_bridge && topology.ports.len() >= 2 {
+    if topology.onu_bridge && !topology.ports.is_empty() {
         let json_table = command::run_async(
             "nft",
             &["-j", "list", "flowtable", "bridge", "fw4", "fb"],
@@ -703,7 +702,7 @@ pub async fn reconcile(
                 if topology.routed {
                     adm.set_routed(topology.mask)?;
                 }
-                if topology.onu_bridge && topology.ports.len() >= 2 {
+                if topology.onu_bridge && !topology.ports.is_empty() {
                     adm.set(topology.mask)?;
                 }
             }
@@ -986,7 +985,7 @@ mod tests {
             fs::write(root.join("fttr128/brport/state"), "2").unwrap();
         }
 
-        // With only 1 port forwarding, routed bits (3) remain admissible while onu_bridge bit (4) is withheld.
+        // With only 1 port forwarding, onu_bridge bit (4) is now admissible (single-port bridge).
         fs::write(root.join("fttr2/brport/state"), "2").unwrap();
         let d1 = topology_for_model(
             NpuAdmissionModel::DirectionOnly,
@@ -1003,7 +1002,7 @@ mod tests {
             &directions,
         )
         .unwrap();
-        assert_eq!(bridge_only.direction_mask, 0);
+        assert_eq!(bridge_only.direction_mask, 4);
         fs::write(root.join("fttr2/brport/state"), "3").unwrap();
 
         let before = topology(&policy, &root, &mask).unwrap();
@@ -1032,6 +1031,41 @@ mod tests {
         fs::write(root.join("br-lan/bridge/vlan_filtering"), "0").unwrap();
         fs::write(root.join("fttr0/carrier"), "0").unwrap();
         assert_eq!(discover(&policy), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn single_port_bridge_admission_is_admissible() {
+        let root = std::env::temp_dir().join(format!("fttr-npu-single-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mask = root.join("mask");
+        let directions = root.join("fttr_offload_directions");
+        for (name, value) in [
+            ("fttr0/carrier", "1"),
+            ("br-lan/bridge/vlan_filtering", "0"),
+            ("fttr1/carrier", "1"),
+            ("fttr1/brport/state", "3"),
+            ("fttr1/brport/learning", "1"),
+            ("fttr1/ifindex", "11"),
+            ("fttr1/mtu", "1500"),
+            ("fttr1/address", "00:00:00:00:00:01"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, value).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../br-lan", root.join("fttr1/master")).unwrap();
+        fs::write(&mask, "0").unwrap();
+        fs::write(&directions, "0").unwrap();
+        let policy = Policy {
+            firewall_offload: true,
+            ..Default::default()
+        };
+        let topo = topology(&policy, &root, &mask).unwrap();
+        assert_eq!(topo.mask, 1);
+        assert_eq!(topo.direction_mask, 4);
+        assert_eq!(topo.ports.len(), 1);
         let _ = fs::remove_dir_all(root);
     }
 }

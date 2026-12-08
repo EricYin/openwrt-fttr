@@ -146,8 +146,6 @@ static int fmcs_bridge_mask_set(const char *val, const struct kernel_param *kp)
 		return ret;
 	if (mask & ~GENMASK(FMCS_MAX_FTTR_PORTS - 1, 0))
 		return -ERANGE;
-	if (mask && hweight32(mask) < 2)
-		return -EINVAL;
 	rtnl_lock();
 	fmcs_bridge_revoke();
 	spin_lock_irqsave(&fmcs_bridge_gate_lock, flags);
@@ -172,7 +170,7 @@ static const struct kernel_param_ops fmcs_bridge_mask_ops = {
 };
 module_param_cb(bridge_offload_mask, &fmcs_bridge_mask_ops, &bridge_offload_mask, 0644);
 MODULE_PARM_DESC(bridge_offload_mask,
-	"Untagged IPv4 bridge ports: at least two port bits or 0; topology changes revoke");
+	"Untagged IPv4 bridge ports: at least one port bit or 0; topology changes revoke");
 
 bool fmcs_bridge_port_enabled(struct fmcs_priv *priv, unsigned int port)
 {
