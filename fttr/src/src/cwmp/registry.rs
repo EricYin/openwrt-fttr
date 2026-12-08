@@ -55,6 +55,9 @@ mod tests {
                 contract.id
             );
         }
+        #[cfg(feature = "device-umzq")]
         assert!(all.iter().any(|c| c.id == "unp720z-cm"));
+        #[cfg(not(feature = "device-umzq"))]
+        assert!(!all.iter().any(|c| c.id == "unp720z-cm"));
     }
 }

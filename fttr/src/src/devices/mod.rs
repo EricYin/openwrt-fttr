@@ -943,9 +943,14 @@ mod tests {
 
     #[test]
     fn cwmp_optical_source_is_only_declared_by_the_model_contract() {
-        let (rx, tx) = cwmp_optical_source("unp720z-cm").unwrap();
-        assert!(rx.contains("GponInterfaceConfig.RXPower"));
-        assert!(tx.contains("GponInterfaceConfig.TXPower"));
+        #[cfg(feature = "device-umzq")]
+        {
+            let (rx, tx) = cwmp_optical_source("unp720z-cm").unwrap();
+            assert!(rx.contains("GponInterfaceConfig.RXPower"));
+            assert!(tx.contains("GponInterfaceConfig.TXPower"));
+        }
+        #[cfg(not(feature = "device-umzq"))]
+        assert!(cwmp_optical_source("unp720z-cm").is_none());
         for adapter in ["generic", "hwtc-hw", "vendor-cm-candidate", "hl202", ""] {
             assert!(cwmp_optical_source(adapter).is_none(), "{adapter}");
         }
