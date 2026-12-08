@@ -21,6 +21,8 @@ impl Lifetime {
     pub(crate) async fn start() -> Result<Self, String> {
         #[cfg(feature = "mqtt")]
         {
+            #[cfg(feature = "device-hl202")]
+            crate::mqtt_identity::seed_verified_reports_from_disk();
             let lan = lan::wait_for_address().await;
             let addresses = crate::broker::lan_addresses(&lan.to_string())?;
             let broker = crate::broker::EmbeddedBroker::start(&addresses).await?;

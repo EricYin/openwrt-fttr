@@ -1,5 +1,14 @@
 use super::{automatic_target, normalize_target, Selection, Snapshot, Transport, FRESHNESS};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LanMacAdmission {
+    TopologyUnavailable,
+    VerifiedSubOnu { serial: String },
+    OnboardingCandidate { serial: String },
+    Denied(&'static str),
+}
 
 pub struct Registry {
     daemon_epoch: String,
@@ -12,6 +21,7 @@ pub struct Registry {
     onus: BTreeMap<u16, String>,
     links: BTreeMap<String, String>,
     verified_reports: BTreeMap<String, String>,
+    mqtt_eligible_serials: BTreeSet<String>,
 }
 
 impl Registry {
@@ -27,6 +37,7 @@ impl Registry {
             onus: BTreeMap::new(),
             links: BTreeMap::new(),
             verified_reports: BTreeMap::new(),
+            mqtt_eligible_serials: BTreeSet::new(),
         }
     }
 
@@ -185,7 +196,7 @@ impl Registry {
             .collect()
     }
 
-    #[cfg_attr(not(feature = "mqtt-bridge"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mqtt", feature = "mqtt-bridge")), allow(dead_code))]
     pub(crate) fn seed_verified_report(&mut self, serial: &str, mac: &str) -> bool {
         if serial.len() != 12 || !serial.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return false;
@@ -284,14 +295,123 @@ impl Registry {
         self.topology_error.as_deref()
     }
 
-    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
-    pub(crate) fn topology_active(&self) -> bool {
-        self.topology_seen.is_some()
+    pub(crate) fn set_mqtt_eligible_serials(&mut self, serials: BTreeSet<String>) {
+        self.mqtt_eligible_serials = serials;
     }
 
     #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
-    pub(crate) fn is_known_fttr_mac(&self, mac: &str) -> bool {
-        self.links.contains_key(mac)
+    fn is_mqtt_eligible_serial(&self, serial: &str) -> bool {
+        serial.starts_with("H3CT") || self.mqtt_eligible_serials.contains(serial)
+    }
+
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub(crate) fn topology_active_at(&self, time: u64) -> bool {
+        time >= self.clock
+            && self.topology_error.is_none()
+            && self
+                .topology_seen
+                .is_some_and(|seen| seen <= time && time - seen <= FRESHNESS)
+    }
+
+    /// Classify a LAN peer MAC learned on the LAN bridge for MQTT admission.
+    ///
+    /// Once an ONU serial has a verified management MAC (via persisted warm seed
+    /// or verified HL202 telemetry), ONLY that exact management MAC is admitted
+    /// as `VerifiedSubOnu`; every other bridged downstream client MAC on the
+    /// same ONU port is rejected. Non-MQTT ONUs are always denied.
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub(crate) fn classify_lan_mac(&self, mac: &str, time: u64) -> LanMacAdmission {
+        if !self.topology_active_at(time) {
+            return LanMacAdmission::TopologyUnavailable;
+        }
+        let Some(serial) = self.links.get(mac) else {
+            return LanMacAdmission::Denied("peer MAC is not on an active FTTR ONU bridge port");
+        };
+        if self
+            .onus
+            .values()
+            .filter(|sn| sn.as_str() == serial.as_str())
+            .count()
+            != 1
+        {
+            return LanMacAdmission::Denied("peer ONU is not uniquely online");
+        }
+        if !self.is_mqtt_eligible_serial(serial) {
+            return LanMacAdmission::Denied("peer ONU does not use FTTR MQTT management");
+        }
+        if let Some(verified_mac) = self.verified_reports.get(serial) {
+            if verified_mac == mac {
+                return LanMacAdmission::VerifiedSubOnu {
+                    serial: serial.clone(),
+                };
+            }
+            return LanMacAdmission::Denied(
+                "peer MAC is a downstream client, not the verified sub-ONU management MAC",
+            );
+        }
+        if self.verified_reports.values().any(|old| old == mac) {
+            return LanMacAdmission::Denied("peer MAC is already bound to another sub-ONU");
+        }
+        LanMacAdmission::OnboardingCandidate {
+            serial: serial.clone(),
+        }
+    }
+
+    /// Promote a cold-start onboarding candidate to the ONU's verified management
+    /// MAC after `lan_guard` independently validates its HL202 telemetry archive
+    /// against both the peer's ARP-bound MAC and the ONU's optical serial.
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub(crate) fn promote_onboarding_verified(
+        &mut self,
+        serial: &str,
+        mac: &str,
+        time: u64,
+    ) -> bool {
+        if !self.topology_active_at(time) {
+            return false;
+        }
+        if serial.len() != 12 || !serial.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        let Some(mac) = normalize_target(mac) else {
+            return false;
+        };
+        if u8::from_str_radix(&mac[..2], 16)
+            .ok()
+            .is_none_or(|b| b & 1 != 0)
+            || mac == "000000000000"
+        {
+            return false;
+        }
+        let serial = serial.to_ascii_uppercase();
+        if !self.is_mqtt_eligible_serial(&serial)
+            || self
+                .onus
+                .values()
+                .filter(|sn| sn.as_str() == serial.as_str())
+                .count()
+                != 1
+            || self.links.get(&mac).map(String::as_str) != Some(serial.as_str())
+        {
+            return false;
+        }
+        if let Some(existing) = self.verified_reports.get(&serial) {
+            return existing == &mac;
+        }
+        if self.verified_reports.values().any(|old| old == &mac) {
+            return false;
+        }
+        let other_fresh_source = self.sources.iter().any(|(other_mac, source)| {
+            other_mac != &mac
+                && source.last_seen <= time
+                && time - source.last_seen <= FRESHNESS
+                && self.links.get(other_mac).map(String::as_str) == Some(serial.as_str())
+        });
+        if other_fresh_source || self.verified_reports.len() >= 64 {
+            return false;
+        }
+        self.verified_reports.insert(serial, mac);
+        true
     }
 
     pub fn resolve(&self, selection: &Selection, time: u64) -> Result<Snapshot, &'static str> {
