@@ -38,6 +38,7 @@ const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const MAX_ONBOARDING_TELEMETRY_BYTES: usize = 512 * 1024;
 const MAX_ARP_TABLE_BYTES: u64 = 512 * 1024;
 const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LAN_ONBOARDING_VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const LAN_FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const LAN_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LAN_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -254,6 +255,21 @@ impl PeerConnectionGuard {
                 decrement_count(&mut counts.onboarding_by_serial, &serial);
             }
         }
+    }
+
+    fn is_client_id_claimed_by_other(&self, client_id: &str) -> Result<bool, &'static str> {
+        if client_id.is_empty() {
+            return Ok(false);
+        }
+        let counts = self
+            .tracker
+            .counts
+            .lock()
+            .map_err(|_| "peer tracker unavailable")?;
+        Ok(counts
+            .client_ids
+            .get(client_id)
+            .is_some_and(|(owner_mac, _)| owner_mac != &self.mac))
     }
 
     fn claim_client_id(&self, client_id: &str) -> Result<(), &'static str> {
@@ -931,6 +947,7 @@ type PromoteFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 struct ProxyConfig {
     connect_timeout: Duration,
+    onboarding_verify_timeout: Duration,
     frame_timeout: Duration,
     revalidate_interval: Duration,
     log_limiter: Arc<GuardLogLimiter>,
@@ -1022,20 +1039,58 @@ async fn proxy_lan_connection(
     let promote_verified = config.promote_verified;
     let client_guard = config.peer_guard;
     let connect_timeout = config.connect_timeout;
+    let onboarding_verify_timeout = config.onboarding_verify_timeout;
     let frame_timeout = config.frame_timeout;
     let mut admission = admission;
     let client_to_server = async move {
         let mut buf = Vec::with_capacity(4096);
         let mut connected = false;
-        let connect_deadline = tokio::time::Instant::now() + connect_timeout;
+        let now = tokio::time::Instant::now();
+        let connect_deadline = now + connect_timeout;
+        let onboarding_deadline = matches!(admission, PeerAdmission::OnboardingCandidate { .. })
+            .then_some(now + onboarding_verify_timeout);
+        let mut pending_client_id: Option<String> = None;
         let mut idle_timeout = LAN_DEFAULT_IDLE_TIMEOUT;
         let mut stream_chunk = [0u8; 8192];
 
         loop {
+            if client_flag.load(Ordering::Acquire) {
+                if let PeerAdmission::OnboardingCandidate { bound_mac, serial } = &admission {
+                    if let (Some(guard), Some(cid)) = (&client_guard, pending_client_id.take()) {
+                        if let Err(reason) = guard.claim_client_id(&cid) {
+                            client_limiter.log(peer_addr, "blocked", reason);
+                            break;
+                        }
+                    }
+                    admission = PeerAdmission::SubOnu {
+                        bound_mac: bound_mac.clone(),
+                        serial: serial.clone(),
+                    };
+                }
+            }
+            let active_onboarding_deadline =
+                if matches!(admission, PeerAdmission::OnboardingCandidate { .. }) {
+                    onboarding_deadline
+                } else {
+                    None
+                };
+            if let Some(ob_dl) = active_onboarding_deadline {
+                if tokio::time::Instant::now() >= ob_dl {
+                    client_limiter.log(peer_addr, "closed", "onboarding verification timed out");
+                    break;
+                }
+            }
             let first_byte_deadline = if connected {
-                Some(tokio::time::Instant::now() + idle_timeout)
+                let idle_dl = tokio::time::Instant::now() + idle_timeout;
+                Some(match active_onboarding_deadline {
+                    Some(ob_dl) => idle_dl.min(ob_dl),
+                    None => idle_dl,
+                })
             } else {
-                Some(connect_deadline)
+                Some(match active_onboarding_deadline {
+                    Some(ob_dl) => connect_deadline.min(ob_dl),
+                    None => connect_deadline,
+                })
             };
             let header = match read_fixed_header(
                 &mut client_rx,
@@ -1048,17 +1103,48 @@ async fn proxy_lan_connection(
                 Ok(Some(header)) => header,
                 Ok(None) => break,
                 Err(reason) => {
-                    client_limiter.log(peer_addr, "closed", reason);
+                    if buf.is_empty()
+                        && active_onboarding_deadline.is_some()
+                        && client_flag.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    let msg = if active_onboarding_deadline
+                        .is_some_and(|ob_dl| tokio::time::Instant::now() >= ob_dl)
+                    {
+                        "onboarding verification timed out"
+                    } else {
+                        reason
+                    };
+                    client_limiter.log(peer_addr, "closed", msg);
                     break;
                 }
             };
             // Sync asynchronous promotion if revalidator observed verified status.
             if client_flag.load(Ordering::Acquire) {
                 if let PeerAdmission::OnboardingCandidate { bound_mac, serial } = &admission {
+                    if let (Some(guard), Some(cid)) = (&client_guard, pending_client_id.take()) {
+                        if let Err(reason) = guard.claim_client_id(&cid) {
+                            client_limiter.log(peer_addr, "blocked", reason);
+                            break;
+                        }
+                    }
                     admission = PeerAdmission::SubOnu {
                         bound_mac: bound_mac.clone(),
                         serial: serial.clone(),
                     };
+                }
+            }
+            let active_onboarding_deadline =
+                if matches!(admission, PeerAdmission::OnboardingCandidate { .. }) {
+                    onboarding_deadline
+                } else {
+                    None
+                };
+            if let Some(ob_dl) = active_onboarding_deadline {
+                if tokio::time::Instant::now() >= ob_dl {
+                    client_limiter.log(peer_addr, "closed", "onboarding verification timed out");
+                    break;
                 }
             }
             let Ok(packet_type) = header.packet_type() else {
@@ -1076,10 +1162,14 @@ async fn proxy_lan_connection(
 
             // Single absolute deadline covering the ENTIRE frame (read + upstream write)
             // so per-chunk trickling can never extend a PUBLISH indefinitely.
-            let frame_deadline = if connected {
+            let base_frame_deadline = if connected {
                 tokio::time::Instant::now() + frame_timeout
             } else {
                 connect_deadline
+            };
+            let frame_deadline = match active_onboarding_deadline {
+                Some(ob_dl) => base_frame_deadline.min(ob_dl),
+                None => base_frame_deadline,
             };
             let frame_len = header.frame_length();
             match packet_type {
@@ -1105,7 +1195,28 @@ async fn proxy_lan_connection(
                             }
                         };
                     if let Some(guard) = &client_guard {
-                        if let Err(reason) = guard.claim_client_id(&client_id) {
+                        if matches!(admission, PeerAdmission::OnboardingCandidate { .. }) {
+                            // Unverified onboarding candidates must not reserve a client_id
+                            // slot before proving HL202 identity, otherwise a spoofed LAN
+                            // peer could squat the real sub-ONU's client_id.
+                            match guard.is_client_id_claimed_by_other(&client_id) {
+                                Ok(true) => {
+                                    client_limiter.log(
+                                        peer_addr,
+                                        "blocked",
+                                        "MQTT client_id already claimed by another sub-ONU",
+                                    );
+                                    break;
+                                }
+                                Ok(false) => {
+                                    pending_client_id = Some(client_id);
+                                }
+                                Err(reason) => {
+                                    client_limiter.log(peer_addr, "blocked", reason);
+                                    break;
+                                }
+                            }
+                        } else if let Err(reason) = guard.claim_client_id(&client_id) {
                             client_limiter.log(peer_addr, "blocked", reason);
                             break;
                         }
@@ -1234,6 +1345,13 @@ async fn proxy_lan_connection(
                                 "onboarding peer could not be promoted to verified sub-ONU",
                             );
                             break;
+                        }
+                        if let (Some(guard), Some(cid)) = (&client_guard, pending_client_id.take())
+                        {
+                            if let Err(reason) = guard.claim_client_id(&cid) {
+                                client_limiter.log(peer_addr, "blocked", reason);
+                                break;
+                            }
                         }
                         admission = PeerAdmission::SubOnu {
                             bound_mac: bound_mac.clone(),
@@ -1431,19 +1549,17 @@ fn spawn_lan_guard(
     let peer_tracker = Arc::new(PeerConnectionTracker::default_tracker());
     let log_limiter = Arc::new(GuardLogLimiter::default_limiter());
     let promote_fn: PromoteFn = Arc::new(|serial: &str, mac: &str| {
-        let (promoted, snapshot) = crate::mqtt_identity::shared()
+        let (promoted, changed) = crate::mqtt_identity::shared()
             .lock()
             .map(|mut reg| {
-                let already_bound = reg.has_verified_binding(serial, mac);
+                let before = reg.verified_reports_snapshot();
                 let ok = reg.promote_onboarding_verified(serial, mac, unix_now_secs());
-                let snap = (ok && !already_bound).then(|| reg.verified_reports_snapshot());
-                (ok, snap)
+                let changed = reg.verified_reports_snapshot() != before;
+                (ok, changed)
             })
-            .unwrap_or((false, None));
-        if let Some(snapshot) = snapshot {
-            tokio::task::spawn_blocking(move || {
-                crate::mqtt_identity::persist_verified_reports(&snapshot);
-            });
+            .unwrap_or((false, false));
+        if changed {
+            tokio::task::spawn_blocking(crate::mqtt_identity::persist_verified_reports_from_shared);
         }
         promoted
     });
@@ -1495,6 +1611,7 @@ fn spawn_lan_guard(
                         health_topic,
                         ProxyConfig {
                             connect_timeout: LAN_CONNECT_TIMEOUT,
+                            onboarding_verify_timeout: LAN_ONBOARDING_VERIFY_TIMEOUT,
                             frame_timeout: LAN_FRAME_IO_TIMEOUT,
                             revalidate_interval: LAN_REVALIDATE_INTERVAL,
                             log_limiter: limiter,
@@ -1568,6 +1685,7 @@ fn spawn_lan_guard(
                     health_topic,
                     ProxyConfig {
                         connect_timeout: LAN_CONNECT_TIMEOUT,
+                        onboarding_verify_timeout: LAN_ONBOARDING_VERIFY_TIMEOUT,
                         frame_timeout: LAN_FRAME_IO_TIMEOUT,
                         revalidate_interval: LAN_REVALIDATE_INTERVAL,
                         log_limiter,
@@ -1825,6 +1943,7 @@ mod tests {
     ) -> ProxyConfig {
         ProxyConfig {
             connect_timeout,
+            onboarding_verify_timeout: LAN_ONBOARDING_VERIFY_TIMEOUT,
             frame_timeout,
             revalidate_interval,
             log_limiter: Arc::new(GuardLogLimiter::default_limiter()),
@@ -2929,5 +3048,118 @@ IP address       HW type     Flags       HW address            Mask     Device
             .unwrap();
         assert!(gb2.claim_client_id("shared-client").is_ok());
         drop((gb1, gb2));
+    }
+
+    #[test]
+    fn onboarding_candidate_times_out_despite_pingreq_and_cannot_squat_client_id() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let backend_task = tokio::spawn(async move {
+                if let Ok((mut s, _)) = backend_listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        // Reply CONNACK on CONNECT, PINGRESP on PINGREQ
+                        if buf[0] == 0x10 {
+                            let _ = s.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                        } else if buf[0] == 0xc0 {
+                            let _ = s.write_all(&[0xd0, 0x00]).await;
+                        }
+                    }
+                }
+            });
+
+            let proxy_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let tracker = Arc::new(PeerConnectionTracker::default_tracker());
+            let candidate = PeerAdmission::OnboardingCandidate {
+                bound_mac: "AABBCCDDEEFF".into(),
+                serial: "H3CT11112222".into(),
+            };
+            let candidate_guard = Arc::new(
+                tracker
+                    .try_acquire(Ipv4Addr::new(192, 168, 1, 90), &candidate)
+                    .unwrap(),
+            );
+            let proxy_guard = Arc::clone(&candidate_guard);
+            let proxy_task = tokio::spawn(async move {
+                let (client, peer_addr) = proxy_listener.accept().await.unwrap();
+                proxy_lan_connection(
+                    client,
+                    backend_addr,
+                    candidate,
+                    peer_addr,
+                    "/fttr/health/1".into(),
+                    ProxyConfig {
+                        connect_timeout: Duration::from_secs(2),
+                        onboarding_verify_timeout: Duration::from_millis(250),
+                        frame_timeout: Duration::from_secs(2),
+                        revalidate_interval: Duration::from_secs(10),
+                        log_limiter: Arc::new(GuardLogLimiter::default_limiter()),
+                        revalidate: None,
+                        promote_verified: None,
+                        peer_guard: Some(proxy_guard),
+                    },
+                )
+                .await;
+            });
+
+            let mut client = TokioTcpStream::connect(proxy_addr).await.unwrap();
+            let mut connect_pkt = vec![
+                0x10, 0x18, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x3c, 0x00, 0x0c,
+            ];
+            connect_pkt.extend_from_slice(b"hl202-target");
+            client.write_all(&connect_pkt).await.unwrap();
+            let mut connack = [0u8; 4];
+            client.read_exact(&mut connack).await.unwrap();
+            assert_eq!(connack, [0x20, 0x02, 0x00, 0x00]);
+
+            // While unverified candidate is connected, a verified SubOnu MUST still be
+            // able to claim the same client_id (candidate did not squat it).
+            let real_sub = PeerAdmission::SubOnu {
+                bound_mac: "112233445566".into(),
+                serial: "H3CT11112222".into(),
+            };
+            let real_guard = tracker
+                .try_acquire(Ipv4Addr::new(192, 168, 1, 91), &real_sub)
+                .unwrap();
+            assert!(real_guard.claim_client_id("hl202-target").is_ok());
+
+            // Sending PINGREQ repeatedly must NOT keep the unverified candidate alive past
+            // onboarding_verify_timeout.
+            let mut closed = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if client.write_all(&[0xc0, 0x00]).await.is_err() {
+                    closed = true;
+                    break;
+                }
+                let mut resp = [0u8; 2];
+                match tokio::time::timeout(Duration::from_millis(80), client.read(&mut resp)).await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        closed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert!(
+                closed,
+                "unverified onboarding candidate stayed open past deadline"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(1), proxy_task).await;
+            drop(real_guard);
+            drop(candidate_guard);
+            backend_task.abort();
+        });
     }
 }

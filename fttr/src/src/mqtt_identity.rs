@@ -188,15 +188,18 @@ fn persist_verified_reports_to(
 }
 
 #[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]
-pub(crate) fn persist_verified_reports(reports: &BTreeMap<String, String>) {
-    #[cfg(test)]
-    {
-        let _ = reports;
-    }
+pub(crate) fn persist_verified_reports_from_shared() {
     #[cfg(not(test))]
     {
+        static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+        let Ok(_guard) = PERSIST_LOCK.lock() else {
+            return;
+        };
+        let Ok(snapshot) = shared().lock().map(|reg| reg.verified_reports_snapshot()) else {
+            return;
+        };
         let dir = std::path::Path::new(PERSISTENT_VERIFIED_DIR);
-        if let Err(err) = persist_verified_reports_to(dir, reports) {
+        if let Err(err) = persist_verified_reports_to(dir, &snapshot) {
             eprintln!(
                 "[!] Failed to persist verified sub-ONU bindings to {}: {err}",
                 dir.display()
@@ -282,13 +285,7 @@ pub(crate) fn seed_verified_reports_from_disk() {
         }
     }
     if newly_seeded_from_tmpfs {
-        let snapshot = shared()
-            .lock()
-            .ok()
-            .map(|reg| reg.verified_reports_snapshot());
-        if let Some(snapshot) = snapshot {
-            persist_verified_reports(&snapshot);
-        }
+        persist_verified_reports_from_shared();
     }
 }
 

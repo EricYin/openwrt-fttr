@@ -1900,22 +1900,33 @@ async fn run_async(platform: PlatformContext) {
         _ = crate::runtime::termination() => {
             println!("[*] Termination signal received; shutting down Tianyi TYFZA1 FTTR controller...");
         }
-        Ok(fault) = fault_receiver => {
-            eprintln!("[-] {fault}");
+        result = fault_receiver => {
+            match result {
+                Ok(fault) => eprintln!("[-] {fault}"),
+                Err(_) => eprintln!("[-] TYFZA1 Cane runtime thread exited unexpectedly"),
+            }
             exit_code = 1;
         }
     }
 
+    stopping.store(true, Ordering::Release);
+    network::wake();
+    crate::runtime::request_stop();
+    let optical =
+        crate::runtime::spawn_blocking(move || shutdown_client.request(OpticalCommand::Shutdown));
+    let (optical, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(4), optical),
+        crate::runtime::shutdown(),
+    );
+    match optical {
+        Ok(Ok(Ok(_))) => (),
+        result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
+    }
+    let _ = cane_thread.join();
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
     #[cfg(feature = "acs")]
     crate::acs::shutdown();
-    let _ = shutdown_client.request(OpticalCommand::Shutdown);
-    stopping.store(true, Ordering::Release);
-    network::wake();
-    crate::runtime::request_stop();
-    let _ = cane_thread.join();
-    crate::runtime::shutdown().await;
     if exit_code == 0 && !crate::runtime::is_restart_shutdown() {
         if let Err(error) = vport::remove_ports() {
             eprintln!("[-] Shutdown VPORT removal: {error}");

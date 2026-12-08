@@ -249,12 +249,6 @@ impl Registry {
             .is_some_and(|v| v == &mac)
     }
 
-    #[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]
-    pub(crate) fn has_verified_serial(&self, serial: &str) -> bool {
-        let serial = serial.to_ascii_uppercase();
-        self.verified_reports.contains_key(&serial)
-    }
-
     /// Record only a report whose own serial and MAC agree with a fresh,
     /// unambiguous optical/FDB association. This is evidence, not permission
     /// to install a redirect; callers must revalidate current topology and lease.
