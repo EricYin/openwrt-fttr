@@ -1,6 +1,7 @@
 // Copyright 2026 Lazuli Kao / openwrt-fttr contributors
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod bearers;
 pub(crate) mod command;
 pub mod netifd;
 pub mod network;
@@ -14,6 +15,7 @@ pub mod network;
 pub mod npu;
 pub mod onu_lock;
 pub mod packet;
+pub(crate) mod ppe_config;
 pub mod service;
 pub(crate) mod wake;
 

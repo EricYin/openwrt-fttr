@@ -420,7 +420,11 @@ impl Drop for StagedTempFile {
     }
 }
 
-fn create_private_staging_file(dir: &Path, prefix: &str, suffix: &str) -> io::Result<(fs::File, StagedTempFile)> {
+fn create_private_staging_file(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> io::Result<(fs::File, StagedTempFile)> {
     use std::os::unix::fs::OpenOptionsExt;
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -566,20 +570,7 @@ fn initialize_hardware(
 
     // Publish UCI pin table before discovering any ONUs.
     if let Ok(mut engine) = pon_engine.lock() {
-        match crate::provisioning::load_config() {
-            Ok(config) => match RESOURCES.validate_pins(&config.onu_pins) {
-                Ok(()) => {
-                    engine.onu_pins = config.onu_pins;
-                    engine.pin_error = None;
-                }
-                Err(error) => {
-                    engine.pin_error = Some(error);
-                }
-            },
-            Err(error) => {
-                engine.pin_error = Some(error);
-            }
-        }
+        let _ = engine.sync_startup_pins(&RESOURCES, None);
     }
 
     let mut dev = CaneDevice::open()?;
@@ -1107,6 +1098,7 @@ fn parse_rtl9617c_fe_state(
         routed_enabled: Some(available && enabled && prepared),
         bridge_enabled: Some(l2fe_bridge || bridge_flows > 0),
         engine_attached: Some(available && prepared),
+        engine_path: None,
         forwarding_verified: fttr_hw_flows.map(|count| count > 0),
     }
 }
@@ -1883,12 +1875,31 @@ async fn run_async(platform: PlatformContext) {
                     engine: &pon_engine_loop,
                     stopping: &stopping_loop,
                 };
+                let mut handled_shutdown = false;
                 for request in optical_receiver.try_iter() {
+                    handled_shutdown |= matches!(request.command, OpticalCommand::Shutdown);
                     let response = optics.dispatch(&request, &mut backend, &stopping_loop);
                     let _ = request.reply.send(response);
                 }
-                let _ = backend.quiesce();
-                let _ = backend.set_tx(false);
+                // Bounded drain: main thread may send OpticalCommand::Shutdown right as
+                // `stopping` flips; wait briefly so it receives a clean confirmation
+                // without double-quiescing the optical backend.
+                let drain_deadline = Instant::now() + Duration::from_millis(500);
+                while !handled_shutdown && Instant::now() < drain_deadline {
+                    match optical_receiver.recv_timeout(Duration::from_millis(50)) {
+                        Ok(request) => {
+                            handled_shutdown |= matches!(request.command, OpticalCommand::Shutdown);
+                            let response = optics.dispatch(&request, &mut backend, &stopping_loop);
+                            let _ = request.reply.send(response);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if !handled_shutdown {
+                    let _ = backend.quiesce();
+                    let _ = backend.set_tx(false);
+                }
             }
             if let Ok(mut hub) = runtime_state().omci.lock() {
                 *hub = None;
@@ -1901,22 +1912,49 @@ async fn run_async(platform: PlatformContext) {
 
     let mut exit_code = 0;
     tokio::select! {
+        result = lifetime.wait(devices.clone()) => {
+            eprintln!("[-] Controller supervision stopped: {result:?}");
+            exit_code = 1;
+        }
         _ = crate::runtime::termination() => {
             println!("[*] Termination signal received; shutting down Tianyi TYFZA1 FTTR controller...");
         }
-        Ok(fault) = fault_receiver => {
-            eprintln!("[-] {fault}");
+        result = fault_receiver => {
+            match result {
+                Ok(fault) => eprintln!("[-] {fault}"),
+                Err(_) => eprintln!("[-] TYFZA1 Cane runtime thread exited unexpectedly"),
+            }
             exit_code = 1;
         }
     }
 
-    let _ = shutdown_client.request(OpticalCommand::Shutdown);
     stopping.store(true, Ordering::Release);
     network::wake();
-    let _ = cane_thread.join();
+    crate::runtime::request_stop();
+    let optical =
+        crate::runtime::spawn_blocking(move || shutdown_client.request(OpticalCommand::Shutdown));
+    let (optical, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(4), optical),
+        crate::runtime::shutdown(),
+    );
+    match optical {
+        Ok(Ok(Ok(_))) => (),
+        result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
+    }
+    let join_handle = crate::runtime::spawn_blocking(move || cane_thread.join());
+    match tokio::time::timeout(Duration::from_secs(4), join_handle).await {
+        Ok(Ok(Ok(()))) => (),
+        result => eprintln!("[-] TYFZA1 Cane runtime thread did not join cleanly: {result:?}"),
+    }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
-    drop(lifetime);
+    #[cfg(feature = "acs")]
+    crate::acs::shutdown();
+    if exit_code == 0 && !crate::runtime::is_restart_shutdown() {
+        if let Err(error) = vport::remove_ports() {
+            eprintln!("[-] Shutdown VPORT removal: {error}");
+        }
+    }
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -1948,10 +1986,7 @@ mod tests {
     fn private_staging_file_is_0600_unique_and_cleaned_up_on_drop() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "fttr-cane-stage-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("fttr-cane-stage-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let staged_path = {
             let (mut file, staged) =

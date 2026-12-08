@@ -39,6 +39,7 @@ struct Coordinator {
     known_targets: Vec<(Ipv4Addr, u16)>,
     known_orig_ports: BTreeSet<u16>,
     cleanup_pending: bool,
+    shutting_down: bool,
     cleanup_error: Option<String>,
     rule_error: Option<String>,
     listener_error: Option<String>,
@@ -57,6 +58,7 @@ impl Default for Coordinator {
             known_orig_ports: BTreeSet::from([DEFAULT_ACS_PORT]),
             // Inspect nftables on the first tick so orphaned tables from a prior crash are cleaned up.
             cleanup_pending: true,
+            shutting_down: false,
             cleanup_error: None,
             rule_error: None,
             listener_error: None,
@@ -777,6 +779,9 @@ where
 pub(crate) fn configure(config: &AcsBridgeConfig) {
     {
         let mut c = coordinator().lock().unwrap();
+        if c.shutting_down {
+            return;
+        }
         c.config = config.clone();
         for rule in &config.rules {
             c.known_orig_ports.insert(rule.target_port);
@@ -823,6 +828,12 @@ pub(crate) fn configure(config: &AcsBridgeConfig) {
 }
 
 pub(crate) fn shutdown() {
+    {
+        let mut c = coordinator().lock().unwrap();
+        c.shutting_down = true;
+        c.config.enabled = false;
+        c.cleanup_pending = true;
+    }
     crate::acs::set_redirect_paths(PathPolicy::default(), PathPolicy::default());
     let _ = crate::acs::configure_extra_listener(None);
     let mut c = coordinator().lock().unwrap();
@@ -856,6 +867,9 @@ pub(crate) fn tick(
 ) {
     let config = {
         let mut c = coordinator().lock().unwrap();
+        if c.shutting_down || crate::runtime::is_stopping() {
+            return;
+        }
         if !c.config.enabled {
             if c.cleanup_pending {
                 match try_cleanup_data_plane(
@@ -892,6 +906,9 @@ pub(crate) fn tick(
         .rules
         .iter()
         .any(|r| r.enabled && r.scope.includes_lan());
+    if crate::runtime::is_stopping() || coordinator().lock().unwrap().shutting_down {
+        return;
+    }
     let lan_listen_target = lan.lan_ip.map(|ip| format!("{ip}:{acs_port}"));
     let listener_result = if need_lan_listener {
         if let Some(target) = &lan_listen_target {
@@ -949,6 +966,12 @@ pub(crate) fn tick(
     );
 
     let mut c = coordinator().lock().unwrap();
+    if c.shutting_down || crate::runtime::is_stopping() {
+        drop(c);
+        crate::acs::set_redirect_paths(PathPolicy::default(), PathPolicy::default());
+        let _ = crate::acs::configure_extra_listener(None);
+        return;
+    }
     c.lan = lan.clone();
     c.listener_error = listener_error.clone();
     for port in &plan.orig_ports {
@@ -1101,6 +1124,7 @@ mod tests {
             bootstrap_adapter: "omci-acs".into(),
             provisioning_adapter: "generic-cwmp".into(),
             resolved_contract: None,
+            openwrt: Default::default(),
             connection_request: Default::default(),
             items: Vec::new(),
             wifi_cleanup: String::new(),

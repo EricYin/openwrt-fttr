@@ -14,6 +14,7 @@ pub mod management;
 #[cfg(feature = "mqtt")]
 pub mod mqtt;
 pub mod mqtt_bridge;
+pub(crate) mod omci_mailbox;
 pub(crate) mod optical_owner;
 pub(crate) mod pon_mac;
 pub mod profile;

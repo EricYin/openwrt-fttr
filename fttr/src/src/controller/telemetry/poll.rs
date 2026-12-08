@@ -9,6 +9,7 @@ use std::{
 };
 
 pub(in crate::controller) fn start(platform: PlatformContext, id: u8, token: Arc<AtomicBool>) {
+    super::optical::start();
     crate::runtime::spawn_service("ONU telemetry", async move {
         let mut collector = Collector::new(platform, id, token.clone());
         let mut next = Instant::now();
@@ -29,7 +30,10 @@ pub(in crate::controller) fn start(platform: PlatformContext, id: u8, token: Arc
                 collector = returned;
                 next = Instant::now() + Duration::from_secs(if result.is_ok() { 30 } else { 1 });
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = crate::runtime::cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+            }
         }
     });
 }

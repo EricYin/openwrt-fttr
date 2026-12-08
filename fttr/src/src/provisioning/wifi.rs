@@ -32,6 +32,7 @@ mod tests {
             omci_adapter: "hl202".into(),
             bootstrap_adapter: "manual-acs".into(),
             provisioning_adapter: "hl202-cu".into(),
+            openwrt: Default::default(),
             resolved_contract: None,
             connection_request: Default::default(),
             wifi_cleanup: "delete".into(),
@@ -638,7 +639,7 @@ impl Reconciler {
                         self.fail(ItemOutcome::Failed, "missing WLAN Enable readback");
                         return true;
                     };
-                    if matches!(value, "0" | "false") {
+                    if crate::cwmp::codec::boolean(value) == Some(false) {
                         let n = self.current.unwrap();
                         self.results.insert(n.to_string(),json!({"state":"disabled","instance":n,"task_id":task,"reason":"Enable=0 verified"}));
                         self.registry.pending = None;

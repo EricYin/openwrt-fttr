@@ -116,6 +116,7 @@ wire_enum!(ParameterKind {
     String => "string",
     Boolean => "boolean",
     UnsignedInt => "unsignedInt",
+    Int => "int",
 });
 
 pub use crate::domain::WifiSecurity;
@@ -156,12 +157,83 @@ pub struct Device {
     pub omci_adapter: String,
     pub bootstrap_adapter: String,
     pub provisioning_adapter: String,
+    pub openwrt: OpenwrtTargets,
     /// Runtime discovery result; never a configuration override.
     pub resolved_contract: Option<String>,
     pub connection_request: ConnectionRequest,
     pub items: Vec<Item>,
     pub wifi_cleanup: String,
     pub wifi_preserve: BTreeSet<u32>,
+}
+
+#[derive(Clone, Default, Serialize, PartialEq, Eq)]
+pub struct OpenwrtTargets {
+    pub managed: bool,
+    pub target: Option<OpenwrtTarget>,
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub struct OpenwrtTarget {
+    pub wlans: Vec<OpenwrtWlan>,
+    pub networks: Vec<OpenwrtNetwork>,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BusinessId(pub [u8; 16]);
+
+impl std::fmt::Display for BusinessId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+pub enum RadioBand {
+    Ghz2,
+    Ghz5,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LanPort {
+    Lan1,
+    Lan2,
+    Lan3,
+    Lan4,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+pub enum LanPolicy {
+    Tagged,
+    UntaggedPvid,
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub enum WlanSecurity {
+    Keep,
+    Open,
+    Keyed { mode: WifiSecurity, key: String },
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub struct OpenwrtWlan {
+    pub id: BusinessId,
+    pub band: RadioBand,
+    pub ssid: String,
+    pub enabled: bool,
+    pub broadcast: bool,
+    pub security: WlanSecurity,
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub struct OpenwrtNetwork {
+    pub id: BusinessId,
+    pub vid: std::num::NonZeroU16,
+    pub classification: Vec<String>,
+    pub ports: Vec<(LanPort, LanPolicy)>,
+    pub wlans: Vec<BusinessId>,
 }
 
 #[derive(Clone)]
@@ -227,10 +299,13 @@ impl ConnectionRequest {
 }
 
 impl Device {
+    pub(crate) fn uses_openwrt_omci(&self) -> bool {
+        self.provisioning_adapter == crate::adapters::provisioning::OPENWRT_OMCI
+    }
     pub fn backend_kind(&self) -> Backend {
         match self.provisioning_adapter.as_str() {
             "none" => Backend::Disabled,
-            "hl202-mqtt" => Backend::Command,
+            "hl202-mqtt" | crate::adapters::provisioning::OPENWRT_OMCI => Backend::Command,
             _ => Backend::Acs, // ACS identifiers are validated by the configuration compiler.
         }
     }
@@ -408,6 +483,7 @@ mod backend_tests {
             omci_adapter: "hl202".into(),
             bootstrap_adapter: "none".into(),
             provisioning_adapter: "hl202-mqtt".into(),
+            openwrt: Default::default(),
             resolved_contract: None,
             connection_request: ConnectionRequest::default(),
             items: vec![],

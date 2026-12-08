@@ -6,10 +6,6 @@
 //! provides persistence mechanics without choosing formats or retry behavior.
 pub(crate) use crate::bootstrap;
 mod config;
-#[cfg(any(
-    feature = "platform-fiberhome-an4475-g2",
-    feature = "platform-tianyi-tyfza1"
-))]
 pub(crate) use config::load as load_config;
 pub(crate) mod command;
 pub(crate) mod controller;
@@ -17,6 +13,8 @@ pub(crate) mod health_watch;
 pub(crate) mod link_identity;
 pub(crate) mod management_network;
 pub mod model;
+mod openwrt_omci;
+mod openwrt_target;
 mod policy;
 pub(crate) mod runtime_store;
 pub(crate) mod storage;

@@ -248,3 +248,70 @@ fn automatic_source_requires_one_online_onu() {
 
     assert!(source.is_none());
 }
+
+#[test]
+fn persistent_verified_reports_roundtrip_and_reject_insecure_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "fttr-mqtt-persist-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let snapshot = BTreeMap::from([("H3CT12345678".to_owned(), "1A2B3C4DA111".to_owned())]);
+    persist_verified_reports_to(&dir, &snapshot).unwrap();
+    let loaded = read_persisted_verified_reports_from(&dir);
+    assert_eq!(loaded, snapshot);
+
+    // Seeding into a fresh registry locks out bridged downstream clients immediately
+    // without reopening a cold-start onboarding window after reboot.
+    let mut reg = Registry::new("after-reboot".into());
+    for (serial, mac) in &loaded {
+        assert!(reg.seed_verified_report(serial, mac));
+    }
+    reg.update_topology(
+        online(),
+        Ok(BTreeMap::from([
+            ("1A2B3C4DA111".into(), "H3CT12345678".into()),
+            ("021122334455".into(), "H3CT12345678".into()),
+        ])),
+        500,
+    );
+    #[cfg(feature = "mqtt")]
+    {
+        assert_eq!(
+            reg.classify_lan_mac("1A2B3C4DA111", 500),
+            LanMacAdmission::VerifiedSubOnu {
+                serial: "H3CT12345678".into()
+            }
+        );
+        assert!(matches!(
+            reg.classify_lan_mac("021122334455", 500),
+            LanMacAdmission::Denied(_)
+        ));
+    }
+
+    // Group/world-readable file must be refused on load.
+    let file = dir.join(PERSISTENT_VERIFIED_FILE);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read_persisted_verified_reports_from(&dir).is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "mqtt")]
+#[test]
+fn explicit_non_mqtt_device_policy_overrides_h3ct_prefix() {
+    use std::collections::BTreeSet;
+
+    let mut reg = Registry::new("policy-test".into());
+    reg.update_topology(online(), Ok(links()), 100);
+    reg.set_mqtt_device_policy(BTreeSet::new(), BTreeSet::from(["H3CT12345678".to_owned()]));
+    assert!(matches!(
+        reg.classify_lan_mac("02AABBCCDDEE", 100),
+        LanMacAdmission::Denied(_)
+    ));
+}

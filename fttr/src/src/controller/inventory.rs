@@ -170,6 +170,7 @@ pub(crate) enum WorkerRequest {
     Mib(MibRequest),
     Attribute(super::attribute_probe::Request),
     Fec(super::fec::Request),
+    OmciMailbox(super::omci_mailbox::Request),
 }
 
 /// Default output is one JSON document; human-readable summary is a client view.
