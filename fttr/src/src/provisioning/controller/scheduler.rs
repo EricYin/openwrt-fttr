@@ -36,6 +36,20 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
     );
     controller().lock().unwrap().activate_pending_config();
     let configured = controller().lock().unwrap().config.clone();
+    if let Ok(mut registry) = crate::mqtt_identity::shared().lock() {
+        let mqtt_serials: BTreeSet<String> = configured
+            .devices
+            .iter()
+            .filter(|d| {
+                d.omci_adapter == "hl202"
+                    || d.provisioning_adapter == "hl202-mqtt"
+                    || d.bootstrap_adapter == "hl202-mqtt-acs"
+                    || (d.omci_adapter == "auto" && d.optical_sn.starts_with("H3CT"))
+            })
+            .map(|d| d.optical_sn.clone())
+            .collect();
+        registry.set_mqtt_eligible_serials(mqtt_serials);
+    }
     crate::controller::mqtt_bridge::tick(&online_onus, &interfaces, &configured.devices);
     // Bootstrap-free ACS consumers must also reach the new listener before the
     // old network is retired. They have no bootstrap record to satisfy that gate.

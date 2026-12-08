@@ -1,5 +1,7 @@
 //! Fresh MQTT source identities, independent of ACS configuration and Inform readiness.
 mod registry;
+#[cfg(feature = "mqtt")]
+pub(crate) use registry::LanMacAdmission;
 pub use registry::Registry;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -62,6 +64,68 @@ pub(crate) fn shared() -> &'static Mutex<Registry> {
             .as_nanos();
         Mutex::new(Registry::new(format!("{}-{epoch:x}", std::process::id())))
     })
+}
+
+/// Seed previously verified HL202 sub-ONU management MACs from the private
+/// warm-seed cache so `lan_guard` locks out downstream bridged clients on restart
+/// even before the sub-ONU sends its first post-restart telemetry report.
+#[cfg(all(feature = "mqtt", feature = "device-hl202"))]
+pub(crate) fn seed_verified_reports_from_disk() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let subdev_root = std::path::Path::new(crate::ipc::SUBDEV_DIR);
+    if crate::ipc::verify_private_dir(subdev_root).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(subdev_root) else {
+        return;
+    };
+    for entry in entries.flatten().take(64) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name();
+        let Some(topic_mac) = dir_name.to_str() else {
+            continue;
+        };
+        if !normalize_target(topic_mac).is_some_and(|v| v == topic_mac) {
+            continue;
+        }
+        if crate::ipc::verify_private_dir(&entry.path()).is_err() {
+            continue;
+        }
+        let bin_path = entry.path().join("telemetry.bin");
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&bin_path)
+        else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+            continue;
+        }
+        if let Ok(report) = crate::devices::hl202::telemetry::parse(&bytes) {
+            if let Some((serial, mac)) =
+                crate::devices::hl202::telemetry::identity_claim(&report, topic_mac)
+            {
+                if let Ok(mut reg) = shared().lock() {
+                    reg.seed_verified_report(&serial, &mac);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
