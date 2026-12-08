@@ -79,8 +79,7 @@ impl PlatformBackend for An4475G2 {
     }
 
     fn run(&self, platform: PlatformContext) -> Result<(), SelectionError> {
-        super::configure_resources()
-            .map_err(|error| SelectionError::InvalidResources(platform.id(), error))?;
+        super::configure_resources();
         runtime::run(platform);
         Ok(())
     }

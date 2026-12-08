@@ -566,20 +566,7 @@ fn initialize_hardware(
 
     // Publish UCI pin table before discovering any ONUs.
     if let Ok(mut engine) = pon_engine.lock() {
-        match crate::provisioning::load_config() {
-            Ok(config) => match RESOURCES.validate_pins(&config.onu_pins) {
-                Ok(()) => {
-                    engine.onu_pins = config.onu_pins;
-                    engine.pin_error = None;
-                }
-                Err(error) => {
-                    engine.pin_error = Some(error);
-                }
-            },
-            Err(error) => {
-                engine.pin_error = Some(error);
-            }
-        }
+        let _ = engine.sync_startup_pins(&RESOURCES, None);
     }
 
     let mut dev = CaneDevice::open()?;

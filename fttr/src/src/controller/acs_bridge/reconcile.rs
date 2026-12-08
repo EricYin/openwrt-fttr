@@ -1101,6 +1101,7 @@ mod tests {
             bootstrap_adapter: "omci-acs".into(),
             provisioning_adapter: "generic-cwmp".into(),
             resolved_contract: None,
+            openwrt: Default::default(),
             connection_request: Default::default(),
             items: Vec::new(),
             wifi_cleanup: String::new(),

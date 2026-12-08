@@ -1018,3 +1018,31 @@ fn reused_slot_rejects_the_old_generation_even_for_the_same_serial() {
     assert!(live_registration(&session, 0, serial, 4, &states).is_ok());
     assert!(live_registration(&session, 0, "TEST00000055", 4, &states).is_err());
 }
+
+#[test]
+fn allocation_blocked_rejects_o3_discovery_without_touching_hardware_slots() {
+    let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+    session.initialize(&mut no_sleep).unwrap();
+    session.set_allocation_blocked(Some(
+        "cfg0d0f15: unsupported option openwrt_omci_managed".into(),
+    ));
+    let report = session.poll_once(16, 16, &mut no_sleep).unwrap();
+    assert!(report.errors.is_empty());
+    session.check_timeouts(&mut no_sleep).unwrap();
+    let err = session
+        .process_o3_sn_discovery(
+            *b"TEST\x00\x00\x00\x01",
+            OnuUpstreamRate::Rate1p25G,
+            &mut no_sleep,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("allocation blocked"));
+    assert!(session.onus.is_empty());
+
+    session.set_allocation_blocked(None);
+    assert_eq!(
+        session.allocate_onu_slot(b"TEST\x00\x00\x00\x01").unwrap(),
+        (0, 0)
+    );
+}

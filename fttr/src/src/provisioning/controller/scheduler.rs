@@ -161,7 +161,11 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
             continue;
         }
         if d.backend_kind() == Backend::Command {
-            let reachable = mqtt_reachable;
+            let reachable = if d.uses_openwrt_omci() {
+                online.contains(&d.optical_sn)
+            } else {
+                mqtt_reachable
+            };
             if reachable {
                 fresh.insert(d.id.clone());
                 command_ready.insert(d.id.clone());
@@ -321,6 +325,7 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                     op.device.clone(),
                     op.apply,
                     op.id,
+                    op.revision.clone(),
                 );
             }
             if op.observes().is_some() {
@@ -527,10 +532,7 @@ fn schedule(c: &mut Controller, d: &Device, reachable: bool, new_boot: bool, tim
         c.schedule_observation(d, reachable, time);
         return;
     }
-    // A tmpfs checkpoint missing after reboot cannot establish the fate of old
-    // remote writes. Discover afresh, but require explicit apply to rearm writes.
-    let write_admitted =
-        c.snapshots.is_none() || crate::provisioning::runtime_store::approved(&d.optical_sn);
+    let write_admitted = c.automatic_write_admitted(d);
     if !write_admitted {
         let previous = c.previous_facts(&d.id);
         if reachable && previous.is_none() && c.config.enabled && c.config.automatic {

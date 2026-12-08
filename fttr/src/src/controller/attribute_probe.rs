@@ -16,7 +16,7 @@ use std::{
 
 // POLLHUP detects a closed peer without treating a write-half-close as a
 // disconnect: existing IPC clients may half-close after sending a request.
-fn peer_connected(stream: &UnixStream) -> bool {
+pub(crate) fn peer_connected(stream: &UnixStream) -> bool {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: 0,

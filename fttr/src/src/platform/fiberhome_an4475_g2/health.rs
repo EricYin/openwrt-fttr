@@ -66,24 +66,43 @@ pub(super) fn watch(
         if management.changed() {
             return Err(io::Error::other("OMCI management configuration changed"));
         }
-        if let Ok(request) = requests.try_recv() {
-            // An explicit MIB request starts a new ONU snapshot; discard any
-            // automatic upload before processing any diagnostic.
-            collector.interrupt_upload();
-            // The synchronous diagnostic may exceed the evidence deadline.
-            // Keep the port closed until a subsequent liveness GET succeeds.
-            gate.close()?;
+        while let Ok(request) = requests.try_recv() {
+            if cancellation.load(Ordering::Acquire) {
+                return Ok(());
+            }
             match request {
-                inventory::WorkerRequest::Fec(request) => {
-                    let result = fec::run(platform, &request, Some(cancellation.clone()));
+                inventory::WorkerRequest::OmciMailbox(request) => {
+                    let result = crate::controller::omci_mailbox::execute(
+                        platform,
+                        &request,
+                        cancellation.clone(),
+                    );
+                    if result.is_ok() {
+                        last_response = Instant::now();
+                        let _ = gate.responsive(last_response);
+                    }
                     let _ = request.reply.send(result);
                 }
+                inventory::WorkerRequest::Fec(request) => {
+                    // An explicit diagnostic can exceed the evidence deadline; close the port
+                    // until the subsequent liveness GET confirms the ONU is still responsive.
+                    collector.interrupt_upload();
+                    gate.close()?;
+                    let result = fec::run(platform, &request, Some(cancellation.clone()));
+                    let _ = request.reply.send(result);
+                    next_get = Instant::now();
+                }
                 inventory::WorkerRequest::Attribute(request) => {
+                    collector.interrupt_upload();
+                    gate.close()?;
                     let result =
                         attribute_probe::run(platform, &request, Some(cancellation.clone()));
                     let _ = request.reply.send(result);
+                    next_get = Instant::now();
                 }
                 inventory::WorkerRequest::Mib(request) => {
+                    collector.interrupt_upload();
+                    gate.close()?;
                     let result = if Instant::now() >= request.deadline {
                         Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -101,11 +120,9 @@ pub(super) fn watch(
                         )
                     };
                     let _ = request.reply.send(result);
+                    next_get = Instant::now();
                 }
             }
-            // Diagnostics may take a long time, but completing one is not an
-            // OMCI liveness response. Recheck before accepting the ONU as live.
-            next_get = Instant::now();
         }
         if Instant::now() >= next_get {
             match session.with_timeout(Duration::from_secs(4), |session| {

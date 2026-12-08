@@ -274,6 +274,39 @@ impl PonEngine {
         }
     }
 
+    /// Synchronize startup ONU-ID reservations from provisioning configuration.
+    /// Any validation failure latches `pin_error` and clears active pins so
+    /// allocation remains blocked while the daemon keeps ubus diagnostics online.
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1",
+    ))]
+    pub(crate) fn sync_startup_pins(
+        &mut self,
+        resources: &crate::platform::resources::Resources,
+        extra_error: Option<&str>,
+    ) -> Result<std::collections::BTreeMap<String, u8>, String> {
+        let result = match extra_error {
+            Some(error) => Err(error.to_owned()),
+            None => crate::provisioning::load_config().and_then(|config| {
+                resources.validate_pins(&config.onu_pins)?;
+                Ok(config.onu_pins)
+            }),
+        };
+        match result {
+            Ok(pins) => {
+                self.onu_pins = pins.clone();
+                self.pin_error = None;
+                Ok(pins)
+            }
+            Err(error) => {
+                self.onu_pins.clear();
+                self.pin_error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
     /// Adopt an ID already confirmed by the platform, rather than allocating a
     /// second, potentially different ID in the shared engine.
     #[cfg(test)]

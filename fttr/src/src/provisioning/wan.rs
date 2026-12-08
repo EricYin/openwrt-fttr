@@ -1110,6 +1110,7 @@ mod tests {
             omci_adapter: "hwtc".into(),
             bootstrap_adapter: "manual-acs".into(),
             provisioning_adapter: "hwtc-hw".into(),
+            openwrt: Default::default(),
             resolved_contract: None,
             connection_request: Default::default(),
             items: vec![Item {

@@ -255,7 +255,7 @@ fn persist_journal(
     }
     Ok(())
 }
-pub(super) fn active() -> Option<Management> {
+pub(crate) fn active() -> Option<Management> {
     let c = coordinator().lock().unwrap();
     c.ready
         .then(|| {

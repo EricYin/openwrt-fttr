@@ -1150,6 +1150,7 @@ mod tests {
             bootstrap_adapter: "none".into(),
             provisioning_adapter: "hl202-mqtt".into(),
             resolved_contract: None,
+            openwrt: Default::default(),
             connection_request: Default::default(),
             items: Vec::new(),
             wifi_cleanup: String::new(),

@@ -342,6 +342,68 @@ pub enum WifiCleanup {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
+pub struct OpenwrtChecklistItem {
+    pub package: u8,
+    pub kind: String,
+    pub selector: Option<String>,
+    pub disposition: String,
+    pub management_dependency: bool,
+    pub referenced_by: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[derive(Debug, Clone)]
+pub struct OpenwrtObjectDecision {
+    pub package: u8,
+    pub kind: String,
+    pub name: Option<String>,
+    pub decision: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[derive(Debug, Clone)]
+pub struct OpenwrtPreflight {
+    pub objects: Vec<OpenwrtObjectDecision>,
+    pub checklist: Vec<OpenwrtChecklistItem>,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub encoded_bytes: usize,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub checks: usize,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub peak_objects: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[derive(Debug, Clone)]
+pub struct OpenwrtBearerRecord {
+    pub service_id: String,
+    pub vid: u16,
+    pub scope: String,
+    pub bridge: String,
+    pub vport: String,
+    pub gem_id: u16,
+    pub ownership: String,
+    pub bridge_self_created: bool,
+    pub verified: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[derive(Debug, Clone)]
+pub struct OpenwrtBearerReply {
+    pub status: String,
+    pub verified: bool,
+    pub pending_cleanup: bool,
+    pub bearers: Vec<OpenwrtBearerRecord>,
+    pub released: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[derive(Debug, Clone)]
 pub struct ProvisioningStatus {
     pub state: OperationPhase,
     pub items: Vec<SyncItem>,
@@ -477,6 +539,24 @@ pub struct ProvisioningStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub automatic_write_admission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub preflight: Option<OpenwrtPreflight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub checklist: Option<Vec<OpenwrtChecklistItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub bearers: Option<OpenwrtBearerReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub pending_cleanup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub operation_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub effect_uncertain: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

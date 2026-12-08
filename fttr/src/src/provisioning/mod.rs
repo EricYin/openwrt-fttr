@@ -17,6 +17,8 @@ pub(crate) mod health_watch;
 pub(crate) mod link_identity;
 pub(crate) mod management_network;
 pub mod model;
+mod openwrt_omci;
+mod openwrt_target;
 mod policy;
 pub(crate) mod runtime_store;
 pub(crate) mod storage;

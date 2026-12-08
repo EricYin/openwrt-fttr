@@ -66,20 +66,18 @@ impl Controller {
         owners.next().is_none().then_some(owner)
     }
 
-    fn has_recoverable_tx(serial: &str) -> bool {
-        #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
-        return crate::devices::hl202::provisioning::has_recoverable_tx(serial);
-        #[cfg(not(all(feature = "device-hl202", feature = "mqtt")))]
-        {
-            let _ = serial;
-            false
+    fn has_recoverable_tx(d: &Device) -> bool {
+        if d.uses_openwrt_omci() {
+            return crate::provisioning::openwrt_omci::has_recoverable_tx(d);
         }
+        if d.provisioning_adapter == "hl202-mqtt" {
+            #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
+            return crate::devices::hl202::provisioning::has_recoverable_tx(&d.optical_sn);
+        }
+        false
     }
 
     pub(super) fn recover_selected(&mut self, target: &str, apply: bool) -> Result<u64, String> {
-        if !cfg!(all(feature = "device-hl202", feature = "mqtt")) {
-            return Err("HL202 transaction recovery not compiled".into());
-        }
         if self.pending_config.is_some() || self.snapshots.as_ref().is_some_and(|s| s.blocked()) {
             return Err("configuration or recovery storage blocks recovery".into());
         }
@@ -91,9 +89,16 @@ impl Controller {
             .devices
             .iter()
             .filter(|d| d.id == target || d.optical_sn == target);
-        let d = devices.next().ok_or("select one configured HL202 device")?;
-        if devices.next().is_some() || d.provisioning_adapter != "hl202-mqtt" {
-            return Err("select one configured HL202 device".into());
+        let d = devices.next().ok_or("select one configured device")?;
+        if devices.next().is_some()
+            || (d.provisioning_adapter != "hl202-mqtt" && !d.uses_openwrt_omci())
+        {
+            return Err("select one configured recoverable device".into());
+        }
+        if d.provisioning_adapter == "hl202-mqtt"
+            && !cfg!(all(feature = "device-hl202", feature = "mqtt"))
+        {
+            return Err("HL202 transaction recovery not compiled".into());
         }
         if self.operations.contains_key(&d.id)
             || self.resets.blocks(&d.optical_sn)
@@ -101,7 +106,7 @@ impl Controller {
         {
             return Err("active operation, reset, or authorization blocks recovery".into());
         }
-        if !self.business_ready(d) {
+        if !d.uses_openwrt_omci() && !self.business_ready(d) {
             return Err("waiting for a fresh authorized MQTT binding".into());
         }
         let owner = self
@@ -117,7 +122,7 @@ impl Controller {
             false,
         );
         op.command_mut()
-            .expect("HL202 owns a command backend")
+            .expect("recoverable device owns a command backend")
             .recovers = Some(owner);
         self.operations.insert(d.id.clone(), op);
         self.dirty = true;
@@ -136,14 +141,14 @@ impl Controller {
             .devices
             .iter()
             .filter(|d| {
-                d.provisioning_adapter == "hl202-mqtt"
+                (d.provisioning_adapter == "hl202-mqtt" || d.uses_openwrt_omci())
                     && (target == "all" || target == d.id || target == d.optical_sn)
                     && self.recovery_owner(d).is_some()
             })
             .cloned()
             .collect();
         if targets.is_empty() {
-            return Err("no matching HL202 device with an unresolved operation".into());
+            return Err("no matching device with an unresolved operation".into());
         }
         for d in &targets {
             if !crate::omci_auth::allowed(&d.optical_sn) {
@@ -152,12 +157,12 @@ impl Controller {
             if self.operations.contains_key(&d.id) || self.resets.blocks(&d.optical_sn) {
                 return Err("active operation or reset blocks recovery".into());
             }
-            if !self.business_ready(d) {
+            if !d.uses_openwrt_omci() && !self.business_ready(d) {
                 return Err("waiting for a fresh authorized MQTT binding".into());
             }
         }
         if self.snapshots.is_some() {
-            for d in &targets {
+            for d in targets.iter().filter(|d| !d.uses_openwrt_omci()) {
                 crate::provisioning::runtime_store::approve(&d.optical_sn)
                     .map_err(|e| format!("record explicit write admission: {e}"))?;
             }
@@ -216,7 +221,7 @@ impl Controller {
     }
 
     pub(super) fn observation_view(&self, d: &Device) -> Option<Value> {
-        if d.provisioning_adapter != "hl202-mqtt" {
+        if d.provisioning_adapter != "hl202-mqtt" && !d.uses_openwrt_omci() {
             return None;
         }
         let old_id = self.recovery_owner(d)?["operation_id"].as_u64()?;
@@ -230,7 +235,7 @@ impl Controller {
             v["observes_operation_id"] == old_id || v["recovers_operation_id"] == old_id
         }) {
             view.clone()
-        } else if Self::has_recoverable_tx(&d.optical_sn) {
+        } else if Self::has_recoverable_tx(d) {
             json!({"state":"not_started","recovers_operation_id":old_id,
                 "old_execution":"unconfirmed","recovery_state":"retry_scheduled",
                 "manual_action":"checking remote execution status and verifying against original intent"})
@@ -248,12 +253,12 @@ impl Controller {
             || !self.config.enabled
             || !self.config.automatic
             || self.operations.contains_key(&d.id)
-            || d.provisioning_adapter != "hl202-mqtt"
+            || (d.provisioning_adapter != "hl202-mqtt" && !d.uses_openwrt_omci())
             || self.recovery_owner(d).is_none()
         {
             return;
         }
-        let recoverable = Self::has_recoverable_tx(&d.optical_sn);
+        let recoverable = Self::has_recoverable_tx(d);
         let episode = self.read_recovery.get(&d.id).cloned().unwrap_or_default();
         let recent = self.observations.get(&d.id);
         if recoverable {
@@ -270,14 +275,21 @@ impl Controller {
                 .map_or(0, |at| {
                     at.saturating_add(15 << episode.attempts.saturating_sub(1).min(3))
                 });
-            let write_admitted = self.snapshots.is_none()
-                || crate::provisioning::runtime_store::approved(&d.optical_sn);
+            let write_admitted = if d.uses_openwrt_omci() {
+                self.automatic_write_admitted(d)
+            } else {
+                self.snapshots.is_none()
+                    || crate::provisioning::runtime_store::approved(&d.optical_sn)
+            };
             if episode.attempts < 5
                 && time >= retry_at
                 && self.recover_selected(&d.id, write_admitted).is_ok()
             {
                 self.read_recovery.entry(d.id.clone()).or_default().attempts += 1;
             }
+            return;
+        }
+        if d.provisioning_adapter != "hl202-mqtt" {
             return;
         }
         if recent.is_some_and(|v| {
@@ -318,6 +330,30 @@ mod tests {
         c.next_id = 15;
         c.recovered.insert(d.id.clone(), old.clone());
         (c, d, old)
+    }
+
+    #[test]
+    fn openwrt_recovery_settles_old_owner_without_claiming_current_target() {
+        let (mut c, mut d, _) = fixture();
+        d.provisioning_adapter = "openwrt-omci".into();
+        d.openwrt.managed = true;
+        c.config.devices[0] = d.clone();
+        let id = c.recover_selected(&d.id, true).unwrap();
+        assert_eq!(c.operations[&d.id].recovers(), Some(15));
+        c.operations.get_mut(&d.id).unwrap().finish_command(
+            Ok(json!({"settled":true,"settled_operation_id":15,
+                "settled_revision":"old","settled_matches_current":false,
+                "recovery_outcome":"settled","readback_verified":false,
+                "write_performed":false,"items":[]})),
+            200,
+        );
+        c.compact_completed();
+        assert!(!c.unresolved_owner(&d));
+        assert!(!c.previous_facts(&d.id).unwrap().verified);
+        assert_eq!(
+            c.operation_view(id).unwrap()["settled_matches_current"],
+            false
+        );
     }
 
     #[test]

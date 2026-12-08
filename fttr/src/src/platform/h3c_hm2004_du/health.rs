@@ -357,6 +357,11 @@ fn run(
         }
         if let Some(request) = requests.and_then(|requests| requests.try_recv().ok()) {
             match request {
+                super::inventory::WorkerRequest::OmciMailbox(request) => {
+                    let _ = request.reply.send(Err(io::Error::other(
+                        "OMCI mailbox is unavailable on this platform",
+                    )));
+                }
                 super::inventory::WorkerRequest::Fec(request) => {
                     let result = super::fec::run(platform, &request, cancellation.clone());
                     let responsive = result.is_ok();

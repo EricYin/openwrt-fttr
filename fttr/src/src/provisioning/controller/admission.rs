@@ -21,6 +21,9 @@ fn reservation(device: &Device) -> usize {
         }
     }
     let mut count = Count(std::mem::size_of::<Device>());
+    if let Some(target) = &device.openwrt.target {
+        let _ = serde_json::to_writer(&mut count, target);
+    }
     for item in &device.items {
         count.0 = count
             .0
@@ -115,7 +118,13 @@ impl Operation {
             self.complete(time);
             return;
         }
-        let result = outcome.unwrap_or_else(|failure| json!({"items":self.device.items.iter().map(|i| json!({"id":i.id,"kind":i.kind,"service_type":i.service_type,"state":if failure.uncertain {ItemOutcome::Unknown} else {ItemOutcome::Blocked},"reason":failure.reason})).collect::<Vec<_>>(),"readback_verified":false,"effect_uncertain":failure.uncertain}));
+        let result = outcome.unwrap_or_else(|failure| {
+            let mut result = json!({"items":self.device.items.iter().map(|i| json!({"id":i.id,"kind":i.kind,"service_type":i.service_type,"state":if failure.uncertain {ItemOutcome::Unknown} else {ItemOutcome::Blocked},"reason":failure.reason})).collect::<Vec<_>>(),"readback_verified":false,"effect_uncertain":failure.uncertain});
+            if self.device.uses_openwrt_omci() {
+                result["operation_error"] = json!(failure.reason);
+            }
+            result
+        });
         let state = self
             .command_mut()
             .expect("command completion belongs to command owner");

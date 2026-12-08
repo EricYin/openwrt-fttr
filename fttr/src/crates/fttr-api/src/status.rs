@@ -131,6 +131,9 @@ pub struct DataPathOffloadStatus {
     pub routed_enabled: Option<bool>,
     pub bridge_enabled: Option<bool>,
     pub engine_attached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub engine_path: Option<crate::NpuEnginePath>,
     pub forwarding_verified: Option<bool>,
 }
 

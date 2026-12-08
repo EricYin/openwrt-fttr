@@ -1073,11 +1073,15 @@ fn initialize_hardware(
     engine: &Mutex<PonEngine>,
     stopping: &AtomicBool,
 ) -> io::Result<OpticalState> {
-    let loaded = crate::provisioning::load_config().map_err(io::Error::other)?;
-    super::active_resources()
-        .validate_pins(&loaded.onu_pins)
-        .map_err(io::Error::other)?;
-    let pins = loaded.onu_pins;
+    let pin_result = match engine.lock() {
+        Ok(mut engine) => {
+            engine.sync_startup_pins(super::active_resources(), super::startup_resource_error())
+        }
+        Err(_) => {
+            eprintln!("[-] FSL engine lock poisoned; blocking ONU allocation at startup");
+            Err("FSL engine lock poisoned".to_owned())
+        }
+    };
     let config = OltSessionConfig {
         nni_eth_tpid: super::initialization::defaults::IEEE_8021AD_TPID,
         init: super::initialization::InitConfig {
@@ -1089,17 +1093,16 @@ fn initialize_hardware(
     super::vport::prepare_nni_and_ports(NNI_INTERFACE, config.nni_gem_port_offset, stopping)?;
     let dev = Device::open(Path::new(FSL_DEVICE_PATH))?;
     let mut session = FslOltSession::new(dev, config);
-    session.set_onu_pins(pins.clone());
-    // Report the session-enforced set as the active pinning state: provisioning
-    // seeds the engine with the raw desired configuration, and a degraded set
-    // must show up as desired != active (pending_restart), not as enforced.
-    if let Ok(mut engine) = engine.lock() {
-        engine.onu_pins = pins;
-    } else {
-        // A poisoned engine lock leaves the status view on its seeded pin set
-        // while the session enforces the degraded set; say so instead of
-        // silently diverging.
-        eprintln!("[-] FSL engine lock poisoned; status keeps the seeded pin set");
+    match pin_result {
+        Ok(pins) => {
+            session.set_onu_pins(pins);
+            session.set_allocation_blocked(None);
+        }
+        Err(error) => {
+            eprintln!("[-] ONU allocation blocked by invalid startup configuration: {error}");
+            session.set_onu_pins(BTreeMap::new());
+            session.set_allocation_blocked(Some(error));
+        }
     }
     let initialized: io::Result<_> = (|| {
         session.initialize(&mut |delay| {
@@ -1620,20 +1623,15 @@ fn collect_direction_offload(
         .ok()
         .and_then(|raw| raw.trim().parse::<u8>().ok())
         .filter(|mask| *mask <= 7);
-    let attached = fs::read_to_string(ppe_path).ok().and_then(|raw| {
-        raw.lines().find_map(|line| match line.split_once(':') {
-            Some(("npu_attached", value)) => match value.trim() {
-                "0" => Some(false),
-                "1" => Some(true),
-                _ => None,
-            },
-            _ => None,
-        })
-    });
+    let engine = fs::read_to_string(ppe_path)
+        .ok()
+        .and_then(|raw| crate::platform::openwrt::ppe_config::parse_ppe_engine_config(&raw));
+    let attached = engine.map(|cfg| cfg.attached);
     status.offload.routed_enabled = directions.map(|mask| mask & 3 != 0);
     status.offload.bridge_enabled = directions.map(|mask| mask & 4 != 0);
     status.offload.enabled = directions.map(|mask| mask != 0);
     status.offload.engine_attached = attached;
+    status.offload.engine_path = engine.and_then(|cfg| cfg.path);
     for (field, value, path) in [
         (
             "offload_routed_enabled",
@@ -1682,6 +1680,19 @@ fn ipc_handler(
         if line == "BRIDGE SETUP" {
             let response = match network::setup_bridge() {
                 Ok(()) => serde_json::json!({"status": "success"}),
+                Err(error) => serde_json::json!({"status": "error", "error": error.to_string()}),
+            };
+            let _ = serde_json::to_writer(&mut stream, &response);
+            let _ = stream.write_all(b"\n");
+        } else if let Some(request) = line.strip_prefix("BEARER ") {
+            let response = match crate::platform::openwrt::bearers::handle_ipc(
+                request,
+                optics.platform,
+                &pon_engine,
+                &services,
+                &stream,
+            ) {
+                Ok(value) => value,
                 Err(error) => serde_json::json!({"status": "error", "error": error.to_string()}),
             };
             let _ = serde_json::to_writer(&mut stream, &response);
@@ -1741,6 +1752,16 @@ fn ipc_handler(
                 Ok(value) => value,
                 Err(error) => serde_json::json!({"status": "error", "error": error.to_string()}),
             };
+            let _ = serde_json::to_writer(&mut stream, &response);
+            let _ = stream.write_all(b"\n");
+        } else if let Some(request) = line.strip_prefix("OMCI_MAILBOX ") {
+            let result = serde_json::from_str::<crate::controller::omci_mailbox::Command>(request)
+                .map_err(std::io::Error::other)
+                .and_then(|command| {
+                    crate::controller::omci_mailbox::dispatch(command, &services, &stream)
+                });
+            let response =
+                result.unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("OMCI_SNAPSHOT ") {
@@ -2003,6 +2024,13 @@ async fn run_async(platform: PlatformContext) {
     let pon_engine = Arc::new(Mutex::new(PonEngine::new(platform.resources())));
     service::init_pon_engine(pon_engine.clone());
     crate::provisioning::start(pon_engine.clone());
+    if let Some(error) = super::startup_resource_error() {
+        if let Ok(mut engine) = pon_engine.lock() {
+            if engine.pin_error.is_none() {
+                engine.pin_error = Some(error.to_owned());
+            }
+        }
+    }
 
     let hardware_ready = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));

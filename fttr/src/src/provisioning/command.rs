@@ -135,9 +135,23 @@ impl Job {
         )
     }
 
-    pub(super) fn recover(device: Device, apply: bool, operation_id: u64) -> Self {
+    pub(super) fn recover(
+        device: Device,
+        apply: bool,
+        operation_id: u64,
+        revision: String,
+    ) -> Self {
         let auth_epoch = crate::omci_auth::serial_epoch(&device.optical_sn);
         Self::spawn(apply, Duration::from_secs(8 * 60), async move {
+            if device.uses_openwrt_omci() {
+                let epoch =
+                    auth_epoch.ok_or_else(|| Failure::from("OMCI authentication pending"))?;
+                return crate::runtime::spawn_blocking(move || {
+                    super::openwrt_omci::recover(device, revision, epoch)
+                })
+                .await
+                .map_err(|_| Failure::uncertain("OpenWrt OMCI recovery executor terminated"))?;
+            }
             #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
             if let Some(epoch) = auth_epoch.filter(|_| device.provisioning_adapter == "hl202-mqtt")
             {
@@ -166,6 +180,17 @@ impl Job {
         operation_id: u64,
     ) -> Self {
         let auth_epoch = crate::omci_auth::serial_epoch(&device.optical_sn);
+        if device.uses_openwrt_omci() {
+            return Self::spawn(apply, Duration::from_secs(14 * 60), async move {
+                let epoch =
+                    auth_epoch.ok_or_else(|| Failure::from("OMCI authentication pending"))?;
+                crate::runtime::spawn_blocking(move || {
+                    super::openwrt_omci::run(device, revision, apply, operation_id, epoch)
+                })
+                .await
+                .map_err(|_| Failure::uncertain("OpenWrt OMCI executor terminated"))?
+            });
+        }
         Self::spawn(apply, Duration::from_secs(8 * 60), async move {
             #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
             let outcome = if auth_epoch.is_none() {

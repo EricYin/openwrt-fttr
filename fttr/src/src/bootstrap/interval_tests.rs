@@ -14,6 +14,7 @@ fn connection_request_toggle_rechecks_verified_settings_when_only_flag_changes()
                 connection_request: Default::default(),
                 provisioning_adapter: "hl202-cu".into(),
                 resolved_contract: None,
+                openwrt: Default::default(),
                 items: Vec::new(),
                 wifi_cleanup: "preserve".into(),
                 wifi_preserve: Default::default(),

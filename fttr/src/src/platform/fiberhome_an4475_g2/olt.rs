@@ -215,6 +215,7 @@ pub struct FslOltSession<B: Bus> {
     registrations: BTreeMap<u8, (u64, u64)>,
     next_epoch: u64,
     onu_pins: BTreeMap<String, u8>,
+    allocation_blocked: Option<String>,
     state_entered_at: BTreeMap<u8, Instant>,
     losi_counts: BTreeMap<u8, u8>,
     lofi_counts: BTreeMap<u8, u8>,
@@ -245,6 +246,7 @@ impl<B: Bus> FslOltSession<B> {
             registrations: BTreeMap::new(),
             next_epoch: 0,
             onu_pins: BTreeMap::new(),
+            allocation_blocked: None,
             state_entered_at: BTreeMap::new(),
             losi_counts: BTreeMap::new(),
             lofi_counts: BTreeMap::new(),
@@ -321,6 +323,9 @@ impl<B: Bus> FslOltSession<B> {
     /// `GDBA_NA_NUM_CFG` (`fsldrv_gpon_gdba_alloc_info_conf`).
     pub fn configure_tcont_alloc(&mut self, cfg: &GdbaAllocConfig) -> io::Result<()> {
         self.require_initialized()?;
+        if cfg.enable {
+            self.require_allocation_allowed()?;
+        }
         configure_alloc(&mut self.mgmt.fsl, cfg)?;
         match configure_ds_active_pending_slot(
             &mut self.mgmt.fsl,
@@ -517,7 +522,22 @@ impl<B: Bus> FslOltSession<B> {
         self.onu_pins = pins;
     }
 
+    pub(crate) fn set_allocation_blocked(&mut self, reason: Option<String>) {
+        self.allocation_blocked = reason;
+    }
+
+    fn require_allocation_allowed(&self) -> io::Result<()> {
+        if let Some(reason) = &self.allocation_blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("allocation blocked by startup configuration: {reason}"),
+            ));
+        }
+        Ok(())
+    }
+
     fn allocate_onu_slot(&self, serial_number: &[u8; 8]) -> io::Result<(u16, u8)> {
+        self.require_allocation_allowed()?;
         let max_onus = self.config.init.max_onu_id.min(128);
         let identity = crate::pon_engine::ploam::GponOnu::new(
             0,
@@ -726,6 +746,7 @@ impl<B: Bus> FslOltSession<B> {
         checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
     ) -> io::Result<ManagedOnu> {
         self.require_initialized()?;
+        self.require_allocation_allowed()?;
         // Stock `fslstack_black_list_find_entry` and `fslstack_white_list_find_entry`
         // match by `(pon, sn)` regardless of ONU upstream rate; whitelist lookup
         // also updates the stored ONU type when the ONU re-discovers at a new rate.
@@ -834,6 +855,7 @@ impl<B: Bus> FslOltSession<B> {
         checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
     ) -> io::Result<ManagedOnu> {
         self.require_initialized()?;
+        self.require_allocation_allowed()?;
         let existing = *self.onus.get(&onu_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "unknown ONU-ID in OLT session")
         })?;
@@ -949,6 +971,7 @@ impl<B: Bus> FslOltSession<B> {
         checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
     ) -> io::Result<Option<ManagedOnu>> {
         self.require_initialized()?;
+        self.require_allocation_allowed()?;
         if record.message_id() != PLOAM_MSG_ACK {
             return Ok(None);
         }

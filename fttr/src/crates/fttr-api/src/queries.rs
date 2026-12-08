@@ -255,6 +255,14 @@ pub enum NpuAdmissionModel {
     DirectionOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub enum NpuEnginePath {
+    NpuAttached,
+    CpuDirect,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct NpuStatus {
@@ -274,6 +282,9 @@ pub struct NpuStatus {
     pub total_bytes_exact: String,
     pub supported: bool,
     pub engine_attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub engine_path: Option<NpuEnginePath>,
     pub bridge_offload_enabled: bool,
     pub wan_upstream: bool,
     pub wan_downstream: bool,
