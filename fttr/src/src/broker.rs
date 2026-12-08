@@ -364,10 +364,7 @@ impl PeerConnectionTracker {
         self: &Arc<Self>,
         ip: Ipv4Addr,
     ) -> Result<PendingArpGuard, &'static str> {
-        let mut counts = self
-            .counts
-            .lock()
-            .map_err(|_| "peer tracker unavailable")?;
+        let mut counts = self.counts.lock().map_err(|_| "peer tracker unavailable")?;
         if counts.pending_arp_by_ip.get(&ip).copied().unwrap_or(0) >= self.max_pending_arp_per_ip {
             return Err("per-IP pending ARP admission limit reached");
         }
@@ -392,10 +389,7 @@ impl PeerConnectionTracker {
                 return Err("peer tracker applies only to remote LAN peers");
             }
         };
-        let mut counts = self
-            .counts
-            .lock()
-            .map_err(|_| "peer tracker unavailable")?;
+        let mut counts = self.counts.lock().map_err(|_| "peer tracker unavailable")?;
         if counts.by_ip.get(&ip).copied().unwrap_or(0) >= self.max_per_ip {
             return Err("per-IP LAN MQTT connection limit reached");
         }
@@ -473,11 +467,7 @@ fn interface_for_ipv4(target: Ipv4Addr) -> Option<String> {
     found
 }
 
-fn parse_arp_macs(
-    arp_table: &str,
-    peer_ip: Ipv4Addr,
-    allowed_device: Option<&str>,
-) -> Vec<String> {
+fn parse_arp_macs(arp_table: &str, peer_ip: Ipv4Addr, allowed_device: Option<&str>) -> Vec<String> {
     let mut macs = Vec::new();
     for line in arp_table.lines().skip(1) {
         let mut cols = line.split_whitespace();
@@ -563,12 +553,10 @@ fn admit_lan_peer_in_registry(
         };
     };
     match registry.classify_lan_mac(mac, now) {
-        crate::mqtt_identity::LanMacAdmission::VerifiedSubOnu { serial } => {
-            PeerAdmission::SubOnu {
-                bound_mac: mac.clone(),
-                serial,
-            }
-        }
+        crate::mqtt_identity::LanMacAdmission::VerifiedSubOnu { serial } => PeerAdmission::SubOnu {
+            bound_mac: mac.clone(),
+            serial,
+        },
         crate::mqtt_identity::LanMacAdmission::OnboardingCandidate { serial } => {
             if cfg!(feature = "device-hl202") {
                 PeerAdmission::OnboardingCandidate {
@@ -778,8 +766,10 @@ fn lan_idle_timeout_for_keep_alive(keep_alive_secs: u16) -> Duration {
         return LAN_DEFAULT_IDLE_TIMEOUT;
     }
     // MQTT 3.1.1 §3.1.2.10 specifies 1.5x Keep Alive, clamped to avoid DoS pinning.
-    let secs = (u64::from(keep_alive_secs).saturating_mul(3) / 2)
-        .clamp(LAN_MIN_IDLE_TIMEOUT.as_secs(), LAN_MAX_IDLE_TIMEOUT.as_secs());
+    let secs = (u64::from(keep_alive_secs).saturating_mul(3) / 2).clamp(
+        LAN_MIN_IDLE_TIMEOUT.as_secs(),
+        LAN_MAX_IDLE_TIMEOUT.as_secs(),
+    );
     Duration::from_secs(secs)
 }
 
@@ -958,8 +948,11 @@ async fn proxy_lan_connection(
     config: ProxyConfig,
 ) {
     let _ = client.set_nodelay(true);
-    let Ok(Ok(upstream)) =
-        tokio::time::timeout(config.connect_timeout, TokioTcpStream::connect(backend_addr)).await
+    let Ok(Ok(upstream)) = tokio::time::timeout(
+        config.connect_timeout,
+        TokioTcpStream::connect(backend_addr),
+    )
+    .await
     else {
         return;
     };
@@ -1483,7 +1476,11 @@ fn spawn_lan_guard(
             // so remote LAN floods can never starve fttrd's own health probe.
             if peer_ip == listen_ip || peer_ip.is_loopback() {
                 let Ok(permit) = probe_permits.clone().try_acquire_owned() else {
-                    log_limiter.log(peer_addr, "rejected", "local probe connection limit reached");
+                    log_limiter.log(
+                        peer_addr,
+                        "rejected",
+                        "local probe connection limit reached",
+                    );
                     continue;
                 };
                 let health_topic = health_topic.clone();
@@ -1512,7 +1509,11 @@ fn spawn_lan_guard(
             }
 
             if !peer_tracker.has_ip_capacity(peer_ip) {
-                log_limiter.log(peer_addr, "rejected", "per-IP LAN MQTT connection limit reached");
+                log_limiter.log(
+                    peer_addr,
+                    "rejected",
+                    "per-IP LAN MQTT connection limit reached",
+                );
                 continue;
             }
             let pending_arp_guard = match peer_tracker.try_acquire_pending_arp(peer_ip) {
@@ -1617,8 +1618,10 @@ impl EmbeddedBroker {
         {
             return Err("MQTT requires explicit IPv4 listeners and nonzero ports".into());
         }
-        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            addresses.iter().copied().partition(|a| a.ip().is_loopback());
+        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) = addresses
+            .iter()
+            .copied()
+            .partition(|a| a.ip().is_loopback());
         if broker_addrs.is_empty() {
             return Err("MQTT requires a loopback listener alongside any LAN listener".into());
         }
@@ -1972,7 +1975,10 @@ IP address       HW type     Flags       HW address            Mask     Device
             parse_arp_macs(arp, Ipv4Addr::new(192, 168, 1, 52), Some("br-lan")),
             vec!["1A2B3C4DA111".to_string()]
         );
-        assert_eq!(interface_for_ipv4(Ipv4Addr::LOCALHOST).as_deref(), Some("lo"));
+        assert_eq!(
+            interface_for_ipv4(Ipv4Addr::LOCALHOST).as_deref(),
+            Some("lo")
+        );
     }
 
     #[test]

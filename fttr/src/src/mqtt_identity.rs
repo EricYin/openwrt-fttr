@@ -70,7 +70,10 @@ pub(crate) fn shared() -> &'static Mutex<Registry> {
 /// sysupgrade via `/lib/upgrade/keep.d/fttr`) storing verified `(serial -> mac)`
 /// sub-ONU management bindings so a reboot never re-opens a cold-start onboarding
 /// hijack window for bridged LAN clients.
-#[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]
+#[cfg_attr(
+    any(test, not(any(feature = "mqtt", feature = "device-hl202"))),
+    allow(dead_code)
+)]
 pub(crate) const PERSISTENT_VERIFIED_DIR: &str = "/etc/fttr/mqtt-identity";
 #[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]
 pub(crate) const PERSISTENT_VERIFIED_FILE: &str = "verified-subdevs.json";
