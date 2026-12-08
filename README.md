@@ -93,6 +93,7 @@ make package/luci-app-fttr/compile V=s
 | `CONFIG_FTTR_DEVICE_SCTY` | `device-scty` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_FIBERHOME` | `device-fiberhome` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_REALTEK` | `device-realtek` | ✅ | ❌ |
+| `CONFIG_FTTR_DEVICE_UMZQ` | `device-umzq` | ✅ | ❌ |
 | `CONFIG_FTTR_ACS` | `acs` | ✅ | ❌ |
 | `CONFIG_FTTR_MQTT` | `mqtt` | ✅ | ✅ |
 | `CONFIG_FTTR_NPU` | `npu` | ✅ | ✅ |
