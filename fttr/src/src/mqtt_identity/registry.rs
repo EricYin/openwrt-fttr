@@ -244,7 +244,9 @@ impl Registry {
             return false;
         };
         let serial = serial.to_ascii_uppercase();
-        self.verified_reports.get(&serial).is_some_and(|v| v == &mac)
+        self.verified_reports
+            .get(&serial)
+            .is_some_and(|v| v == &mac)
     }
 
     #[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]

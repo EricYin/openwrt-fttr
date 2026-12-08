@@ -4,14 +4,21 @@
 //! (ME 263) over OMCI. A model module can declare a CWMP source for those
 //! devices; this sampler reads it at a slow cadence without holding the OMCI
 //! lock and caches the last good value for the telemetry snapshot.
+#[cfg(feature = "acs")]
 use crate::{cwmp::transport::Command, runtime};
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+#[cfg(any(feature = "acs", test))]
+use serde_json::{json, Value};
+#[cfg(feature = "acs")]
+use std::collections::BTreeSet;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "acs")]
 const INTERVAL: Duration = Duration::from_secs(120);
 const MAX_AGE: Duration = Duration::from_secs(300);
 
@@ -44,6 +51,7 @@ pub(crate) fn sample(serial: &str) -> Option<Sample> {
         .cloned()
 }
 
+#[cfg(feature = "acs")]
 fn store(serial: &str, sample: Sample) {
     if let Ok(mut guard) = samples().lock() {
         guard.insert(serial.to_owned(), sample);
@@ -51,17 +59,20 @@ fn store(serial: &str, sample: Sample) {
 }
 
 /// SFF-8472 optical power is reported in units of 0.1 µW by some iHGU models.
+#[cfg(any(feature = "acs", test))]
 fn dbm(value: &str) -> Option<f64> {
     let raw = value.trim().parse::<f64>().ok()?;
     (raw > 0.0).then(|| 10.0 * (raw / 10_000.0).log10())
 }
 
+#[cfg(feature = "acs")]
 struct State {
     cwmp_id: String,
     task: Option<u64>,
     last_try: Instant,
 }
 
+#[cfg(feature = "acs")]
 impl State {
     fn new(cwmp_id: String) -> Self {
         Self {
@@ -72,6 +83,7 @@ impl State {
     }
 }
 
+#[cfg(feature = "acs")]
 pub(crate) fn start() {
     // Telemetry starts once per ONU; the CWMP sampler is global.
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -91,9 +103,13 @@ pub(crate) fn start() {
     });
 }
 
+#[cfg(not(feature = "acs"))]
+pub(crate) fn start() {}
+
 /// A child's CWMP id is learned from a real Inform, not stored in UCI.
 /// CWMP ids look like `MAC:ProductClass:Serial`; match the serial as a
 /// whole colon-delimited segment, never as a bare substring.
+#[cfg(any(feature = "acs", test))]
 fn registered_device(serial: &str, devices: &serde_json::Map<String, Value>) -> Option<String> {
     let upper = serial.to_ascii_uppercase();
     devices.keys().find_map(|id| {
@@ -103,6 +119,7 @@ fn registered_device(serial: &str, devices: &serde_json::Map<String, Value>) -> 
     })
 }
 
+#[cfg(feature = "acs")]
 fn cycle(mut states: BTreeMap<String, State>) -> (BTreeMap<String, State>, ()) {
     let Ok(config) = crate::provisioning::load_config() else {
         eprintln!("[optical] UCI configuration unavailable");

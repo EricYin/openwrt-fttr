@@ -233,7 +233,8 @@ pub(super) async fn run() {
                         let eval_time = received.max(identities.clock());
                         let already_bound = identities.has_verified_binding(&serial, &claimed_mac);
                         let had_serial = identities.has_verified_serial(&serial);
-                        let ok = identities.record_verified_report(&serial, &claimed_mac, eval_time);
+                        let ok =
+                            identities.record_verified_report(&serial, &claimed_mac, eval_time);
                         ((ok && !already_bound) || (!ok && had_serial))
                             .then(|| identities.verified_reports_snapshot())
                     } else {
