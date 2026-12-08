@@ -4,8 +4,10 @@
 //! Programming the FSL NNI TPID to `0x88a8` lets the standard Linux `8021q` stack demultiplex
 //! each ONU onto its own `fttr1..fttr128` netdev while preserving inner `0x8100` business/TR-069 VLANs.
 use super::active_resources;
-use crate::platform::openwrt::command::run_sync;
-use crate::platform::openwrt::network::{network_references_interface, owns_membership};
+use crate::platform::openwrt::command::{run_ip_batch, run_sync};
+use crate::platform::openwrt::network::{
+    network_references_interface, owns_membership, remove_downstream_receipts,
+};
 use std::{
     fs, io,
     path::Path,
@@ -49,6 +51,10 @@ fn run_ip_link(args: &[&str]) -> io::Result<()> {
         .map_err(|error| {
             io::Error::new(error.kind(), format!("ip link {}: {error}", args.join(" ")))
         })
+}
+
+fn is_port_mtu_1500(iface: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{iface}/mtu")).is_ok_and(|raw| raw.trim() == "1500")
 }
 
 fn matching_vlan_details(details: &str, vlan: &str, nni: &str, vid: u16) -> bool {
@@ -183,9 +189,8 @@ fn verify_no_dependencies(iface: &str) -> io::Result<()> {
 pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) -> io::Result<()> {
     let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Reject a foreign or legacy port before changing the NNI or any sibling.
+    // Use procfs/sysfs first to avoid spawning `ip` per port on warm restarts.
     for entry in active_resources().allocations {
-        // Same responsiveness rule as the creation loop below: this pass also
-        // shells out once per port.
         if stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"));
         }
@@ -194,7 +199,9 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
         };
         let vid = gem_to_vid(entry.gem_id, gem_offset)?;
         if Path::new(&format!("/sys/class/net/{iface}")).exists() {
-            verify_existing_port(iface, nni, vid)?;
+            if verify_existing_port_fast(iface, nni, vid).is_err() {
+                verify_existing_port(iface, nni, vid)?;
+            }
         }
     }
     // First inspect every owned out-of-range port; foreign interfaces are never removed.
@@ -246,10 +253,9 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
         ));
     }
 
+    const BATCH_CHUNK: usize = 32;
+    let mut batch = Vec::new();
     for entry in active_resources().allocations {
-        // 128 ports × several bounded `ip` calls each: keep a shutdown request
-        // responsive instead of finishing the whole loop. The next start
-        // re-runs this idempotent preparation for the remaining ports.
         if stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"));
         }
@@ -257,18 +263,26 @@ pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) 
             continue;
         };
         let vid = gem_to_vid(entry.gem_id, gem_offset)?;
-        let vid_str = vid.to_string();
         if Path::new(&format!("/sys/class/net/{iface}")).exists() {
-            verify_existing_port(iface, nni, vid)?;
+            if verify_existing_port_fast(iface, nni, vid).is_err() {
+                verify_existing_port(iface, nni, vid)?;
+            }
+            if !is_port_mtu_1500(iface) || !is_port_flags_down(iface)? {
+                batch.push(format!("link set {iface} mtu 1500 down"));
+            }
         } else {
-            run_ip_link(&[
-                "add", "link", nni, "name", iface, "type", "vlan", "protocol", "802.1ad", "id",
-                &vid_str,
-            ])?;
-            run_ip_link(&["set", iface, "alias", PORT_ALIAS])?;
+            batch.push(format!(
+                "link add link {nni} name {iface} type vlan protocol 802.1ad id {vid}"
+            ));
+            batch.push(format!("link set {iface} alias {PORT_ALIAS}"));
+            batch.push(format!("link set {iface} mtu 1500 down"));
         }
-        run_ip_link(&["set", iface, "mtu", "1500", "down"])?;
+        if batch.len() >= BATCH_CHUNK * 3 {
+            run_ip_batch(&batch, COMMAND_TIMEOUT)?;
+            batch.clear();
+        }
     }
+    run_ip_batch(&batch, COMMAND_TIMEOUT)?;
     Ok(())
 }
 
@@ -326,6 +340,33 @@ pub fn bring_all_ports_down() -> io::Result<()> {
     } else {
         Err(io::Error::other(errors.join("; ")))
     }
+}
+
+pub fn remove_ports() -> io::Result<()> {
+    let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gem_offset = super::initialization::defaults::DEFAULT_NNI_GEMPORT_OFFSET;
+    let mut commands = Vec::new();
+    let mut deleted = Vec::new();
+    for entry in active_resources().allocations {
+        let Some(iface) = entry.interface else {
+            continue;
+        };
+        if !Path::new(&format!("/sys/class/net/{iface}")).exists() {
+            continue;
+        }
+        let Ok(vid) = gem_to_vid(entry.gem_id, gem_offset) else {
+            continue;
+        };
+        if verify_existing_port_fast(iface, "fttr0", vid).is_ok()
+            && verify_no_dependencies(iface).is_ok()
+        {
+            commands.push(format!("link del dev {iface}"));
+            deleted.push(iface);
+        }
+    }
+    let result = run_ip_batch(&commands, COMMAND_TIMEOUT);
+    remove_downstream_receipts(&deleted);
+    result
 }
 
 #[cfg(test)]

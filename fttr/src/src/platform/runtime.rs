@@ -224,6 +224,7 @@ pub fn run() -> Result<(), SelectionError> {
 }
 
 pub fn run_selected(platform: super::context::PlatformContext) -> Result<(), SelectionError> {
+    crate::runtime::clear_restart_marker();
     platform.backend().run(platform)
 }
 

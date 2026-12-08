@@ -50,8 +50,14 @@ pub(super) fn start(server: Arc<Server>, listener: TcpListener) {
         }
         drop(listener);
         server.stopped.store(true, Ordering::Release);
-        // Existing sessions may complete, but cannot hold a retired endpoint forever.
-        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        // Existing sessions may complete during live rotation, but process shutdown
+        // should not burn the service drain deadline on idle keep-alive sockets.
+        let drain = if crate::runtime::is_stopping() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(30)
+        };
+        let _ = tokio::time::timeout(drain, async {
             while connections.join_next().await.is_some() {}
         })
         .await;

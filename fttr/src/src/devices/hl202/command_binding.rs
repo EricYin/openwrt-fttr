@@ -51,6 +51,35 @@ pub fn execute(
     crate::runtime::block_on(execute_async(selection, script, timeout))
 }
 
+const EXTERNAL_MAX_HOLD_SECS: u64 = 10;
+
+fn external_intent_stale(value: &serde_json::Value, serial: &str, now_secs: u64) -> bool {
+    if value["expires_at"]
+        .as_u64()
+        .is_some_and(|expires_at| now_secs >= expires_at)
+    {
+        return true;
+    }
+    if value["expires_at"].is_null()
+        && value["created_at"]
+            .as_u64()
+            .is_some_and(|created_at| now_secs >= created_at.saturating_add(EXTERNAL_MAX_HOLD_SECS))
+    {
+        return true;
+    }
+    let Some(recorded_gen) = value["binding_generation"].as_str() else {
+        return false;
+    };
+    let Ok(registry) = crate::mqtt_identity::shared().lock() else {
+        return false;
+    };
+    registry
+        .snapshots(now_secs)
+        .into_iter()
+        .find(|s| s.optical_sn.as_deref() == Some(serial) && s.reason == "ready")
+        .is_some_and(|live| live.binding_generation != recorded_gen)
+}
+
 pub async fn execute_async(
     selection: &Selection,
     script: &str,
@@ -69,11 +98,13 @@ pub async fn execute_async(
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let transaction = command::Transaction::acquire(&target.mqtt_mac)?;
     // Opaque external scripts have no idempotent replay contract. Persist only
-    // identity and intent metadata; never persist the script or its secrets.
+    // identity and bounded intent metadata; never persist the script or its secrets.
     let path = crate::provisioning::runtime_store::Record::External.path(&selection.optical_sn);
+    let created_at = now();
+    let expires_at = created_at.saturating_add(timeout.as_secs().clamp(1, EXTERNAL_MAX_HOLD_SECS));
     let intent = serde_json::json!({"schema_version":1,"pending":true,
         "binding_generation":selection.binding_generation,"onu_id":selection.onu_id,
-        "created_at":now()});
+        "created_at":created_at,"expires_at":expires_at});
     let save = |value: &serde_json::Value| -> io::Result<()> {
         crate::provisioning::storage::write_atomic(
             &path,
@@ -114,24 +145,43 @@ fn finish_external(
 }
 
 pub(super) fn ensure_no_pending(serial: &str) -> io::Result<()> {
-    for path in [
-        crate::provisioning::runtime_store::Record::External.path(serial),
-        super::provisioning::ownership_path(serial),
-    ] {
-        match crate::provisioning::storage::read(path) {
-            Ok(bytes) => {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                if value["pending"].as_bool() != Some(false) {
+    let external = crate::provisioning::runtime_store::Record::External.path(serial);
+    match crate::provisioning::storage::read(&external) {
+        Ok(bytes) => {
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if value["pending"].as_bool() != Some(false) {
+                if external_intent_stale(&value, serial, now()) {
+                    eprintln!(
+                        "[!] Clearing expired external command intent (stale generation or timeout)"
+                    );
+                    let _ = crate::provisioning::storage::remove_registry(&external);
+                } else {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "unresolved command intent; transaction-aware recovery required",
                     ));
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+
+    let native = super::provisioning::ownership_path(serial);
+    match crate::provisioning::storage::read(native) {
+        Ok(bytes) => {
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if value["pending"].as_bool() != Some(false) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unresolved command intent; transaction-aware recovery required",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -300,6 +350,44 @@ mod tests {
                 .unwrap();
             ensure_no_pending(serial).unwrap();
         }
+    }
+
+    #[test]
+    fn expired_or_stale_generation_external_intent_auto_clears() {
+        use crate::provisioning::{runtime_store::Record, storage};
+
+        let serial = "TEST00000019";
+        let path = Record::External.path(serial);
+        let expired = serde_json::json!({
+            "schema_version": 1,
+            "pending": true,
+            "binding_generation": "old-gen",
+            "created_at": 10,
+            "expires_at": 20,
+        });
+        storage::write_atomic(&path, &serde_json::to_vec(&expired).unwrap(), true).unwrap();
+        ensure_no_pending(serial).unwrap();
+        assert!(storage::read(&path).is_err());
+
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "pending": true,
+            "binding_generation": "old-gen",
+            "created_at": 10,
+        });
+        assert!(external_intent_stale(&legacy, serial, 20));
+        assert!(!external_intent_stale(&legacy, serial, 15));
+
+        let future = serde_json::json!({
+            "schema_version": 1,
+            "pending": true,
+            "binding_generation": "old-gen",
+            "created_at": now(),
+            "expires_at": now().saturating_add(600),
+        });
+        storage::write_atomic(&path, &serde_json::to_vec(&future).unwrap(), true).unwrap();
+        assert!(ensure_no_pending(serial).is_err());
+        let _ = storage::remove_registry(&path);
     }
 
     #[test]

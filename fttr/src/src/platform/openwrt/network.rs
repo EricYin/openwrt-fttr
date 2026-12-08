@@ -183,6 +183,23 @@ pub(crate) fn wake() {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn remove_downstream_receipts(ifaces: &[&str]) {
+    let _guard = SERVICE
+        .get()
+        .map(|s| s.reconcile_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    for iface in ifaces {
+        let _ = fs::remove_file(Path::new(RECEIPTS).join(iface));
+    }
+    let _ = fs::remove_dir(RECEIPTS);
+}
+
 pub(crate) fn status() -> Option<DownstreamStatus> {
     SERVICE.get().map(Downstream::status)
 }

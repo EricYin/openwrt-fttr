@@ -43,6 +43,33 @@ pub(crate) fn request_stop() {
     stop_signal().send_replace(true);
 }
 
+pub(crate) const RESTART_MARKER: &str = "/var/run/fttr-restarting";
+
+fn consume_restart_marker(path: &std::path::Path) -> bool {
+    if std::fs::symlink_metadata(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn clear_restart_marker() {
+    let _ = std::fs::remove_file(RESTART_MARKER);
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn is_restart_shutdown() -> bool {
+    static RESTART_SHUTDOWN: OnceLock<bool> = OnceLock::new();
+    *RESTART_SHUTDOWN.get_or_init(|| consume_restart_marker(std::path::Path::new(RESTART_MARKER)))
+}
+
 pub(crate) async fn cancelled() {
     let mut stop = stop_signal().subscribe();
     let _ = stop.wait_for(|stopping| *stopping).await;
@@ -159,5 +186,17 @@ mod tests {
             assert!(!rejected.load(Ordering::SeqCst));
             assert!(services().lock().unwrap().is_empty());
         });
+    }
+
+    #[test]
+    fn restart_marker_is_consumed_once() {
+        let marker =
+            std::env::temp_dir().join(format!("fttr-restart-marker-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        assert!(!consume_restart_marker(&marker));
+        std::fs::write(&marker, b"").unwrap();
+        assert!(consume_restart_marker(&marker));
+        assert!(!consume_restart_marker(&marker));
+        assert!(!marker.exists());
     }
 }

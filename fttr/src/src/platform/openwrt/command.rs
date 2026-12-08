@@ -1,6 +1,6 @@
 //! Bounded process execution for platform workers and reconcilers.
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     os::fd::AsRawFd,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -12,15 +12,77 @@ const MAX_SYNC_OUTPUT_BYTES: u64 = 65536;
 /// Bounded synchronous process execution with timeout and output limit.
 /// Drain a nonblocking pipe while the child runs, including after it exits.
 pub fn run_sync(program: &str, args: &[&str], timeout: Duration) -> io::Result<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
+    run_sync_inner(program, args, None, timeout)
+}
+
+/// Bounded synchronous process execution feeding `stdin_data` before waiting.
+#[cfg_attr(
+    not(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    )),
+    allow(dead_code)
+)]
+pub fn run_sync_with_stdin(
+    program: &str,
+    args: &[&str],
+    stdin_data: &[u8],
+    timeout: Duration,
+) -> io::Result<String> {
+    run_sync_inner(program, args, Some(stdin_data), timeout)
+}
+
+/// Execute `ip` link commands via `ip -batch -` in chunks, falling back per command on failure.
+#[cfg_attr(
+    not(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn run_ip_batch(commands: &[String], timeout: Duration) -> io::Result<()> {
+    const CHUNK: usize = 64;
+    for chunk in commands.chunks(CHUNK) {
+        let mut payload = String::new();
+        for cmd in chunk {
+            payload.push_str(cmd);
+            payload.push('\n');
+        }
+        if run_sync_with_stdin("ip", &["-batch", "-"], payload.as_bytes(), timeout).is_ok() {
+            continue;
+        }
+        for cmd in chunk {
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            run_sync("ip", &parts, timeout).map(|_| ())?;
+        }
+    }
+    Ok(())
+}
+
+fn run_sync_inner(
+    program: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
 
     let mut exit_status = None;
     let result = (|| {
+        if let Some(input) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(input)?;
+            }
+        }
         let mut stdout = child.stdout.take().unwrap();
         let fd = stdout.as_raw_fd();
         // SAFETY: stdout owns a live pipe descriptor throughout these calls.
