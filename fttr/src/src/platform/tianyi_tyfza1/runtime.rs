@@ -1893,6 +1893,10 @@ async fn run_async(platform: PlatformContext) {
 
     let mut exit_code = 0;
     tokio::select! {
+        result = lifetime.wait(devices.clone()) => {
+            eprintln!("[-] Controller supervision stopped: {result:?}");
+            exit_code = 1;
+        }
         _ = crate::runtime::termination() => {
             println!("[*] Termination signal received; shutting down Tianyi TYFZA1 FTTR controller...");
         }
@@ -1902,18 +1906,21 @@ async fn run_async(platform: PlatformContext) {
         }
     }
 
+    crate::controller::mqtt_bridge::shutdown();
+    crate::controller::acs_bridge::shutdown();
+    #[cfg(feature = "acs")]
+    crate::acs::shutdown();
     let _ = shutdown_client.request(OpticalCommand::Shutdown);
     stopping.store(true, Ordering::Release);
     network::wake();
+    crate::runtime::request_stop();
     let _ = cane_thread.join();
+    crate::runtime::shutdown().await;
     if exit_code == 0 && !crate::runtime::is_restart_shutdown() {
         if let Err(error) = vport::remove_ports() {
             eprintln!("[-] Shutdown VPORT removal: {error}");
         }
     }
-    crate::controller::mqtt_bridge::shutdown();
-    crate::controller::acs_bridge::shutdown();
-    drop(lifetime);
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

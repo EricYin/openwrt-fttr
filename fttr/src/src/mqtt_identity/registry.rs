@@ -22,6 +22,7 @@ pub struct Registry {
     links: BTreeMap<String, String>,
     verified_reports: BTreeMap<String, String>,
     mqtt_eligible_serials: BTreeSet<String>,
+    mqtt_ineligible_serials: BTreeSet<String>,
 }
 
 impl Registry {
@@ -38,6 +39,7 @@ impl Registry {
             links: BTreeMap::new(),
             verified_reports: BTreeMap::new(),
             mqtt_eligible_serials: BTreeSet::new(),
+            mqtt_ineligible_serials: BTreeSet::new(),
         }
     }
 
@@ -236,6 +238,21 @@ impl Registry {
         self.verified_reports.clone()
     }
 
+    #[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]
+    pub(crate) fn has_verified_binding(&self, serial: &str, mac: &str) -> bool {
+        let Some(mac) = normalize_target(mac) else {
+            return false;
+        };
+        let serial = serial.to_ascii_uppercase();
+        self.verified_reports.get(&serial).is_some_and(|v| v == &mac)
+    }
+
+    #[cfg_attr(not(any(feature = "mqtt", feature = "device-hl202")), allow(dead_code))]
+    pub(crate) fn has_verified_serial(&self, serial: &str) -> bool {
+        let serial = serial.to_ascii_uppercase();
+        self.verified_reports.contains_key(&serial)
+    }
+
     /// Record only a report whose own serial and MAC agree with a fresh,
     /// unambiguous optical/FDB association. This is evidence, not permission
     /// to install a redirect; callers must revalidate current topology and lease.
@@ -295,12 +312,20 @@ impl Registry {
         self.topology_error.as_deref()
     }
 
-    pub(crate) fn set_mqtt_eligible_serials(&mut self, serials: BTreeSet<String>) {
-        self.mqtt_eligible_serials = serials;
+    pub(crate) fn set_mqtt_device_policy(
+        &mut self,
+        eligible: BTreeSet<String>,
+        ineligible: BTreeSet<String>,
+    ) {
+        self.mqtt_eligible_serials = eligible;
+        self.mqtt_ineligible_serials = ineligible;
     }
 
     #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
     fn is_mqtt_eligible_serial(&self, serial: &str) -> bool {
+        if self.mqtt_ineligible_serials.contains(serial) {
+            return false;
+        }
         serial.starts_with("H3CT") || self.mqtt_eligible_serials.contains(serial)
     }
 

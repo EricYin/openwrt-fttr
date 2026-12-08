@@ -29,9 +29,11 @@ const RUMQTTD_MAX_CONNECTIONS: usize = 96;
 const MAX_LAN_CONNECTIONS: usize = 48;
 const MAX_LOCAL_PROBE_CONNECTIONS: usize = 8;
 const MAX_PENDING_ARP_ADMISSIONS: usize = 8;
+const MAX_PENDING_ARP_PER_IP: usize = 2;
 const MAX_CONNECTIONS_PER_PEER_MAC: usize = 4;
 const MAX_CONNECTIONS_PER_PEER_IP: usize = 4;
 const MAX_ONBOARDING_CONNECTIONS_PER_ONU: usize = 2;
+const MAX_LAN_CLIENT_ID_BYTES: usize = 64;
 const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const MAX_ONBOARDING_TELEMETRY_BYTES: usize = 512 * 1024;
 const MAX_ARP_TABLE_BYTES: u64 = 512 * 1024;
@@ -41,6 +43,7 @@ const LAN_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LAN_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const LAN_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const LAN_REVALIDATE_INTERVAL: Duration = Duration::from_secs(15);
+const LAN_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const GUARD_LOG_WINDOW: Duration = Duration::from_secs(10);
 const GUARD_LOG_BURST: usize = 16;
 
@@ -206,6 +209,8 @@ struct PeerCounts {
     by_ip: HashMap<Ipv4Addr, usize>,
     by_mac: HashMap<String, usize>,
     onboarding_by_serial: HashMap<String, usize>,
+    pending_arp_by_ip: HashMap<Ipv4Addr, usize>,
+    client_ids: HashMap<String, (String, usize)>,
 }
 
 struct PeerConnectionTracker {
@@ -213,6 +218,20 @@ struct PeerConnectionTracker {
     max_per_ip: usize,
     max_per_mac: usize,
     max_onboarding_per_onu: usize,
+    max_pending_arp_per_ip: usize,
+}
+
+struct PendingArpGuard {
+    tracker: Arc<PeerConnectionTracker>,
+    ip: Ipv4Addr,
+}
+
+impl Drop for PendingArpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.tracker.counts.lock() {
+            decrement_count(&mut counts.pending_arp_by_ip, &self.ip);
+        }
+    }
 }
 
 struct PeerConnectionGuard {
@@ -220,6 +239,7 @@ struct PeerConnectionGuard {
     ip: Ipv4Addr,
     mac: String,
     onboarding_serial: Mutex<Option<String>>,
+    claimed_client_id: Mutex<Option<String>>,
 }
 
 impl PeerConnectionGuard {
@@ -235,6 +255,36 @@ impl PeerConnectionGuard {
             }
         }
     }
+
+    fn claim_client_id(&self, client_id: &str) -> Result<(), &'static str> {
+        if client_id.is_empty() {
+            return Ok(());
+        }
+        let mut counts = self
+            .tracker
+            .counts
+            .lock()
+            .map_err(|_| "peer tracker unavailable")?;
+        if let Some((owner_mac, _)) = counts.client_ids.get(client_id) {
+            if owner_mac != &self.mac {
+                return Err("MQTT client_id already claimed by another sub-ONU");
+            }
+        }
+        let mut claimed = self
+            .claimed_client_id
+            .lock()
+            .map_err(|_| "peer tracker unavailable")?;
+        if claimed.is_some() {
+            return Err("MQTT client_id already bound on this connection");
+        }
+        let entry = counts
+            .client_ids
+            .entry(client_id.to_owned())
+            .or_insert_with(|| (self.mac.clone(), 0));
+        entry.1 += 1;
+        *claimed = Some(client_id.to_owned());
+        Ok(())
+    }
 }
 
 impl Drop for PeerConnectionGuard {
@@ -244,11 +294,31 @@ impl Drop for PeerConnectionGuard {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
+        let client_id = self
+            .claimed_client_id
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
         if let Ok(mut counts) = self.tracker.counts.lock() {
             decrement_count(&mut counts.by_ip, &self.ip);
             decrement_count(&mut counts.by_mac, &self.mac);
             if let Some(serial) = onboarding {
                 decrement_count(&mut counts.onboarding_by_serial, &serial);
+            }
+            if let Some(cid) = client_id {
+                let remove = if let Some((_, count)) = counts.client_ids.get_mut(&cid) {
+                    if *count <= 1 {
+                        true
+                    } else {
+                        *count -= 1;
+                        false
+                    }
+                } else {
+                    false
+                };
+                if remove {
+                    counts.client_ids.remove(&cid);
+                }
             }
         }
     }
@@ -271,6 +341,7 @@ impl PeerConnectionTracker {
             max_per_ip,
             max_per_mac,
             max_onboarding_per_onu,
+            max_pending_arp_per_ip: MAX_PENDING_ARP_PER_IP,
         }
     }
 
@@ -287,6 +358,24 @@ impl PeerConnectionTracker {
             .lock()
             .map(|c| c.by_ip.get(&ip).copied().unwrap_or(0) < self.max_per_ip)
             .unwrap_or(false)
+    }
+
+    fn try_acquire_pending_arp(
+        self: &Arc<Self>,
+        ip: Ipv4Addr,
+    ) -> Result<PendingArpGuard, &'static str> {
+        let mut counts = self
+            .counts
+            .lock()
+            .map_err(|_| "peer tracker unavailable")?;
+        if counts.pending_arp_by_ip.get(&ip).copied().unwrap_or(0) >= self.max_pending_arp_per_ip {
+            return Err("per-IP pending ARP admission limit reached");
+        }
+        *counts.pending_arp_by_ip.entry(ip).or_insert(0) += 1;
+        Ok(PendingArpGuard {
+            tracker: Arc::clone(self),
+            ip,
+        })
     }
 
     fn try_acquire(
@@ -337,8 +426,16 @@ impl PeerConnectionTracker {
             ip,
             mac,
             onboarding_serial: Mutex::new(onboarding_serial),
+            claimed_client_id: Mutex::new(None),
         })
     }
+}
+
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
+    )
 }
 
 fn interface_for_ipv4(target: Ipv4Addr) -> Option<String> {
@@ -489,18 +586,39 @@ fn admit_lan_peer_in_registry(
     }
 }
 
+async fn resolve_listen_iface_async(
+    listen_ip: Ipv4Addr,
+    cached: &Arc<Mutex<Option<String>>>,
+) -> Option<String> {
+    if let Ok(guard) = cached.lock() {
+        if let Some(iface) = guard.as_ref() {
+            return Some(iface.clone());
+        }
+    }
+    let resolved = tokio::task::spawn_blocking(move || interface_for_ipv4(listen_ip))
+        .await
+        .ok()
+        .flatten();
+    if let Some(ref iface) = resolved {
+        if let Ok(mut guard) = cached.lock() {
+            *guard = Some(iface.clone());
+        }
+    }
+    resolved
+}
+
 async fn admit_lan_peer_async(
     peer_ip: Ipv4Addr,
     listen_ip: Ipv4Addr,
-    allowed_device: Option<String>,
+    allowed_device: Arc<Mutex<Option<String>>>,
 ) -> PeerAdmission {
     if peer_ip == listen_ip || peer_ip.is_loopback() {
         return PeerAdmission::LocalProbe;
     }
-    if allowed_device.is_none() {
+    let Some(iface) = resolve_listen_iface_async(listen_ip, &allowed_device).await else {
         return PeerAdmission::Denied("LAN interface unavailable for ARP verification");
-    }
-    let arp_macs = lookup_arp_macs_async(peer_ip, allowed_device).await;
+    };
+    let arp_macs = lookup_arp_macs_async(peer_ip, Some(iface)).await;
     let now = unix_now_secs();
     let Ok(registry) = crate::mqtt_identity::shared().lock() else {
         return PeerAdmission::Denied("MQTT identity registry unavailable");
@@ -669,7 +787,7 @@ fn validate_connect_packet(
     body: &[u8],
     admission: &PeerAdmission,
     health_topic: &str,
-) -> Result<u16, &'static str> {
+) -> Result<(u16, String), &'static str> {
     let mut pos = 0;
     let _proto = read_mqtt_str(body, &mut pos)?;
     if body.len().saturating_sub(pos) < 4 {
@@ -679,7 +797,27 @@ fn validate_connect_packet(
     let flags = body[pos + 1];
     let keep_alive = u16::from_be_bytes([body[pos + 2], body[pos + 3]]);
     pos += 4; // level + flags + keep_alive(2)
-    let _client_id = read_mqtt_str(body, &mut pos)?;
+    let client_id = read_mqtt_str(body, &mut pos)?;
+    if !matches!(admission, PeerAdmission::LocalProbe) {
+        // MQTT 3.1.1 §3.1.2.4: disallow persistent sessions on LAN peers so
+        // arbitrary client_ids cannot fill rumqttd's Graveyard (OOM) or resume
+        // another sub-ONU's subscriptions.
+        if (flags & 0x02) == 0 {
+            return Err("disallowed persistent LAN MQTT session (clean_session=0)");
+        }
+        if client_id.len() > MAX_LAN_CLIENT_ID_BYTES {
+            return Err("oversized LAN MQTT client_id");
+        }
+        if client_id.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("invalid control character in LAN MQTT client_id");
+        }
+        if client_id
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fttr-"))
+        {
+            return Err("disallowed reserved LAN MQTT client_id prefix");
+        }
+    }
     if (flags & 0x04) != 0 {
         if (flags & 0x20) != 0 {
             return Err("disallowed LAN MQTT Will Retain flag");
@@ -692,7 +830,7 @@ fn validate_connect_packet(
             return Err("disallowed LAN MQTT Last Will topic");
         }
     }
-    Ok(keep_alive)
+    Ok((keep_alive, client_id.to_owned()))
 }
 
 fn validate_subscribe_packet(body: &[u8], admission: &PeerAdmission) -> Result<(), &'static str> {
@@ -965,14 +1103,20 @@ async fn proxy_lan_connection(
                         break;
                     }
                     let body = &buf[header.fixed_header_len..frame_len];
-                    let keep_alive = match validate_connect_packet(body, &admission, &health_topic)
-                    {
-                        Ok(ka) => ka,
-                        Err(reason) => {
+                    let (keep_alive, client_id) =
+                        match validate_connect_packet(body, &admission, &health_topic) {
+                            Ok(parsed) => parsed,
+                            Err(reason) => {
+                                client_limiter.log(peer_addr, "blocked", reason);
+                                break;
+                            }
+                        };
+                    if let Some(guard) = &client_guard {
+                        if let Err(reason) = guard.claim_client_id(&client_id) {
                             client_limiter.log(peer_addr, "blocked", reason);
                             break;
                         }
-                    };
+                    }
                     if write_all_deadline(&mut upstream_tx, &buf[..frame_len], frame_deadline)
                         .await
                         .is_err()
@@ -1286,7 +1430,7 @@ fn spawn_lan_guard(
         SocketAddr::V4(v4) => *v4.ip(),
         SocketAddr::V6(_) => return Err("LAN MQTT guard requires IPv4 listener".into()),
     };
-    let listen_iface = interface_for_ipv4(listen_ip);
+    let listen_iface = Arc::new(Mutex::new(interface_for_ipv4(listen_ip)));
     let health_topic = format!("/fttr/health/{}", std::process::id());
     let lan_permits = Arc::new(Semaphore::new(MAX_LAN_CONNECTIONS));
     let probe_permits = Arc::new(Semaphore::new(MAX_LOCAL_PROBE_CONNECTIONS));
@@ -1294,9 +1438,21 @@ fn spawn_lan_guard(
     let peer_tracker = Arc::new(PeerConnectionTracker::default_tracker());
     let log_limiter = Arc::new(GuardLogLimiter::default_limiter());
     let promote_fn: PromoteFn = Arc::new(|serial: &str, mac: &str| {
-        crate::mqtt_identity::shared()
+        let (promoted, snapshot) = crate::mqtt_identity::shared()
             .lock()
-            .is_ok_and(|mut reg| reg.promote_onboarding_verified(serial, mac, unix_now_secs()))
+            .map(|mut reg| {
+                let already_bound = reg.has_verified_binding(serial, mac);
+                let ok = reg.promote_onboarding_verified(serial, mac, unix_now_secs());
+                let snap = (ok && !already_bound).then(|| reg.verified_reports_snapshot());
+                (ok, snap)
+            })
+            .unwrap_or((false, None));
+        if let Some(snapshot) = snapshot {
+            tokio::task::spawn_blocking(move || {
+                crate::mqtt_identity::persist_verified_reports(&snapshot);
+            });
+        }
+        promoted
     });
 
     Ok(tokio::spawn(async move {
@@ -1304,9 +1460,18 @@ fn spawn_lan_guard(
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    return Err(format!(
-                        "LAN MQTT guard accept failed on {listen_addr}: {error}"
-                    ));
+                    if is_fatal_accept_error(&error) {
+                        return Err(format!(
+                            "LAN MQTT guard accept failed permanently on {listen_addr}: {error}"
+                        ));
+                    }
+                    log_limiter.log(
+                        listen_addr,
+                        "accept-error",
+                        &format!("transient accept error: {error}"),
+                    );
+                    tokio::time::sleep(LAN_ACCEPT_ERROR_BACKOFF).await;
+                    continue;
                 }
             };
             let peer_ip = match peer_addr {
@@ -1350,7 +1515,15 @@ fn spawn_lan_guard(
                 log_limiter.log(peer_addr, "rejected", "per-IP LAN MQTT connection limit reached");
                 continue;
             }
+            let pending_arp_guard = match peer_tracker.try_acquire_pending_arp(peer_ip) {
+                Ok(guard) => guard,
+                Err(reason) => {
+                    log_limiter.log(peer_addr, "rejected", reason);
+                    continue;
+                }
+            };
             let Ok(arp_permit) = arp_permits.clone().try_acquire_owned() else {
+                drop(pending_arp_guard);
                 log_limiter.log(peer_addr, "rejected", "admission queue full");
                 continue;
             };
@@ -1359,12 +1532,13 @@ fn spawn_lan_guard(
             let peer_tracker = Arc::clone(&peer_tracker);
             let log_limiter = Arc::clone(&log_limiter);
             let health_topic = health_topic.clone();
-            let allowed_iface = listen_iface.clone();
+            let allowed_iface = Arc::clone(&listen_iface);
             let promote_fn = Arc::clone(&promote_fn);
             tokio::spawn(async move {
                 let admission =
-                    admit_lan_peer_async(peer_ip, listen_ip, allowed_iface.clone()).await;
+                    admit_lan_peer_async(peer_ip, listen_ip, Arc::clone(&allowed_iface)).await;
                 drop(arp_permit);
+                drop(pending_arp_guard);
                 if let PeerAdmission::Denied(reason) = admission {
                     log_limiter.log(peer_addr, "rejected", reason);
                     return;
@@ -1381,7 +1555,7 @@ fn spawn_lan_guard(
                     }
                 };
                 let revalidate: RevalidateFn = Arc::new(move || {
-                    let iface = allowed_iface.clone();
+                    let iface = Arc::clone(&allowed_iface);
                     Box::pin(async move { admit_lan_peer_async(peer_ip, listen_ip, iface).await })
                 });
                 let _permit = permit;
@@ -2650,5 +2824,104 @@ IP address       HW type     Flags       HW address            Mask     Device
         assert_eq!(limiter.allow_at(t0), (false, 0));
         assert_eq!(limiter.allow_at(t0), (false, 0));
         assert_eq!(limiter.allow_at(t0 + Duration::from_secs(10)), (true, 2));
+
+        // Per-IP pending ARP cap prevents a single LAN host from exhausting global arp_permits.
+        let p1 = tracker.try_acquire_pending_arp(ip).unwrap();
+        let p2 = tracker.try_acquire_pending_arp(ip).unwrap();
+        assert!(tracker.try_acquire_pending_arp(ip).is_err());
+        let p_other = tracker
+            .try_acquire_pending_arp(Ipv4Addr::new(192, 168, 1, 99))
+            .unwrap();
+        drop(p1);
+        let p3 = tracker.try_acquire_pending_arp(ip).unwrap();
+        drop((p2, p3, p_other));
+
+        // Transient accept errors (EMFILE/ECONNABORTED) are non-fatal; EBADF is fatal.
+        assert!(!is_fatal_accept_error(&std::io::Error::from_raw_os_error(
+            libc::EMFILE
+        )));
+        assert!(!is_fatal_accept_error(&std::io::Error::from_raw_os_error(
+            libc::ECONNABORTED
+        )));
+        assert!(is_fatal_accept_error(&std::io::Error::from_raw_os_error(
+            libc::EBADF
+        )));
+    }
+
+    #[test]
+    fn lan_guard_connect_blocks_persistent_sessions_reserved_ids_and_cross_onu_takeover() {
+        use rumqttc::Connect;
+
+        let connect_body = |client_id: &str, clean_session: bool| -> Vec<u8> {
+            let mut conn = Connect::new(client_id);
+            conn.clean_session = clean_session;
+            let mut buf = bytes::BytesMut::new();
+            Packet::Connect(conn).write(&mut buf, usize::MAX).unwrap();
+            // Skip fixed header (byte1 + remaining_len varint).
+            let mut idx = 1usize;
+            while (buf[idx] & 0x80) != 0 {
+                idx += 1;
+            }
+            buf[idx + 1..].to_vec()
+        };
+
+        let sub_a = PeerAdmission::SubOnu {
+            bound_mac: "1A2B3C4DA111".into(),
+            serial: "H3CT12345678".into(),
+        };
+        let sub_b = PeerAdmission::SubOnu {
+            bound_mac: "1A2B3C4DA222".into(),
+            serial: "H3CT87654321".into(),
+        };
+        let health = "/fttr/health/999";
+
+        // clean_session=0 is rejected on remote LAN peers (prevents Graveyard OOM & hijack).
+        assert!(validate_connect_packet(&connect_body("hl202-1", false), &sub_a, health).is_err());
+        // Reserved "fttr-" prefix (case-insensitive) is rejected on remote LAN peers,
+        // protecting fttr-health-r / fttr-health-w-* from remote disconnect crashes.
+        assert!(
+            validate_connect_packet(&connect_body("fttr-health-r", true), &sub_a, health).is_err()
+        );
+        assert!(
+            validate_connect_packet(&connect_body("FTTR-health-w-0", true), &sub_a, health)
+                .is_err()
+        );
+        // Oversized client_id (> 64 bytes) is rejected on remote LAN peers.
+        let long_id = "a".repeat(MAX_LAN_CLIENT_ID_BYTES + 1);
+        assert!(validate_connect_packet(&connect_body(&long_id, true), &sub_a, health).is_err());
+        // Control characters in client_id are rejected.
+        assert!(validate_connect_packet(&connect_body("bad\nid", true), &sub_a, health).is_err());
+        // Normal clean_session=1 LAN client succeeds.
+        assert!(validate_connect_packet(&connect_body("hl202-ok", true), &sub_a, health).is_ok());
+        // LocalProbe is still permitted to use "fttr-health-r".
+        assert!(validate_connect_packet(
+            &connect_body("fttr-health-r", true),
+            &PeerAdmission::LocalProbe,
+            health
+        )
+        .is_ok());
+
+        // Cross-sub-ONU client_id isolation: sub_b cannot hijack sub_a's active client_id,
+        // while sub_a can reconnect with its own client_id and sub_b can use a distinct ID.
+        let tracker = Arc::new(PeerConnectionTracker::default_tracker());
+        let ga1 = tracker
+            .try_acquire(Ipv4Addr::new(192, 168, 1, 51), &sub_a)
+            .unwrap();
+        let ga2 = tracker
+            .try_acquire(Ipv4Addr::new(192, 168, 1, 51), &sub_a)
+            .unwrap();
+        let gb1 = tracker
+            .try_acquire(Ipv4Addr::new(192, 168, 1, 52), &sub_b)
+            .unwrap();
+        assert!(ga1.claim_client_id("shared-client").is_ok());
+        assert!(ga2.claim_client_id("shared-client").is_ok());
+        assert!(gb1.claim_client_id("shared-client").is_err());
+        assert!(gb1.claim_client_id("sub-b-client").is_ok());
+        drop((ga1, ga2));
+        let gb2 = tracker
+            .try_acquire(Ipv4Addr::new(192, 168, 1, 52), &sub_b)
+            .unwrap();
+        assert!(gb2.claim_client_id("shared-client").is_ok());
+        drop((gb1, gb2));
     }
 }
