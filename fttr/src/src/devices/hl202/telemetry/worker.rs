@@ -227,9 +227,20 @@ pub(super) async fn run() {
             };
             if let Ok((report, _)) = &result {
                 if let Some((serial, claimed_mac)) = super::identity_claim(report, &mac) {
-                    if let Ok(mut identities) = crate::mqtt_identity::shared().lock() {
+                    let snapshot_to_persist = if let Ok(mut identities) =
+                        crate::mqtt_identity::shared().lock()
+                    {
                         let eval_time = received.max(identities.clock());
-                        identities.record_verified_report(&serial, &claimed_mac, eval_time);
+                        let already_bound = identities.has_verified_binding(&serial, &claimed_mac);
+                        let had_serial = identities.has_verified_serial(&serial);
+                        let ok = identities.record_verified_report(&serial, &claimed_mac, eval_time);
+                        ((ok && !already_bound) || (!ok && had_serial))
+                            .then(|| identities.verified_reports_snapshot())
+                    } else {
+                        None
+                    };
+                    if let Some(snapshot) = snapshot_to_persist {
+                        crate::mqtt_identity::persist_verified_reports(&snapshot);
                     }
                     if let Some(payload) = payload.as_deref() {
                         // A warm seed is optional. Live identity and decoded reports
