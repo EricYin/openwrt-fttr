@@ -1875,12 +1875,31 @@ async fn run_async(platform: PlatformContext) {
                     engine: &pon_engine_loop,
                     stopping: &stopping_loop,
                 };
+                let mut handled_shutdown = false;
                 for request in optical_receiver.try_iter() {
+                    handled_shutdown |= matches!(request.command, OpticalCommand::Shutdown);
                     let response = optics.dispatch(&request, &mut backend, &stopping_loop);
                     let _ = request.reply.send(response);
                 }
-                let _ = backend.quiesce();
-                let _ = backend.set_tx(false);
+                // Bounded drain: main thread may send OpticalCommand::Shutdown right as
+                // `stopping` flips; wait briefly so it receives a clean confirmation
+                // without double-quiescing the optical backend.
+                let drain_deadline = Instant::now() + Duration::from_millis(500);
+                while !handled_shutdown && Instant::now() < drain_deadline {
+                    match optical_receiver.recv_timeout(Duration::from_millis(50)) {
+                        Ok(request) => {
+                            handled_shutdown |= matches!(request.command, OpticalCommand::Shutdown);
+                            let response = optics.dispatch(&request, &mut backend, &stopping_loop);
+                            let _ = request.reply.send(response);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if !handled_shutdown {
+                    let _ = backend.quiesce();
+                    let _ = backend.set_tx(false);
+                }
             }
             if let Ok(mut hub) = runtime_state().omci.lock() {
                 *hub = None;
@@ -1922,7 +1941,11 @@ async fn run_async(platform: PlatformContext) {
         Ok(Ok(Ok(_))) => (),
         result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
     }
-    let _ = cane_thread.join();
+    let join_handle = crate::runtime::spawn_blocking(move || cane_thread.join());
+    match tokio::time::timeout(Duration::from_secs(4), join_handle).await {
+        Ok(Ok(Ok(()))) => (),
+        result => eprintln!("[-] TYFZA1 Cane runtime thread did not join cleanly: {result:?}"),
+    }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
     #[cfg(feature = "acs")]

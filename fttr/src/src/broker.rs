@@ -11,7 +11,7 @@ use std::future::Future;
 use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
@@ -38,7 +38,7 @@ const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const MAX_ONBOARDING_TELEMETRY_BYTES: usize = 512 * 1024;
 const MAX_ARP_TABLE_BYTES: u64 = 512 * 1024;
 const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const LAN_ONBOARDING_VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+const LAN_ONBOARDING_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 const LAN_FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const LAN_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LAN_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -839,6 +839,60 @@ fn validate_connect_packet(
     Ok((keep_alive, client_id.to_owned()))
 }
 
+static ONBOARDING_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_onboarding_client_id(bound_mac: &str) -> String {
+    let seq = ONBOARDING_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("fttr-ob-{bound_mac}-{seq}")
+}
+
+fn rewrite_connect_client_id(
+    frame: &[u8],
+    fixed_header_len: usize,
+    new_client_id: &str,
+) -> Result<Vec<u8>, &'static str> {
+    if fixed_header_len == 0 || frame.len() < fixed_header_len {
+        return Err("malformed CONNECT frame");
+    }
+    let body = &frame[fixed_header_len..];
+    let mut pos = 0;
+    let _proto = read_mqtt_str(body, &mut pos)?;
+    if body.len().saturating_sub(pos) < 4 {
+        return Err("truncated CONNECT variable header");
+    }
+    pos += 4;
+    let cid_start = pos;
+    let _old_cid = read_mqtt_str(body, &mut pos)?;
+    let cid_end = pos;
+
+    let new_cid_len =
+        u16::try_from(new_client_id.len()).map_err(|_| "oversized isolated MQTT client_id")?;
+    let new_body_len = cid_start + 2 + new_client_id.len() + (body.len() - cid_end);
+    if new_body_len > MAX_CONTROL_PACKET_BYTES || new_body_len > MAX_REMAINING_BYTES {
+        return Err("oversized CONNECT");
+    }
+
+    let mut out = Vec::with_capacity(1 + 4 + new_body_len);
+    out.push(frame[0]);
+    let mut rem = new_body_len;
+    loop {
+        let mut byte = (rem % 128) as u8;
+        rem /= 128;
+        if rem > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if rem == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&body[..cid_start]);
+    out.extend_from_slice(&new_cid_len.to_be_bytes());
+    out.extend_from_slice(new_client_id.as_bytes());
+    out.extend_from_slice(&body[cid_end..]);
+    Ok(out)
+}
+
 fn validate_subscribe_packet(body: &[u8], admission: &PeerAdmission) -> Result<(), &'static str> {
     if body.len() < 2 {
         return Err("truncated SUBSCRIBE packet identifier");
@@ -1221,7 +1275,28 @@ async fn proxy_lan_connection(
                             break;
                         }
                     }
-                    if write_all_deadline(&mut upstream_tx, &buf[..frame_len], frame_deadline)
+                    let rewritten_connect =
+                        if let PeerAdmission::OnboardingCandidate { bound_mac, .. } = &admission {
+                            // Isolate unverified onboarding connections under an unforgeable
+                            // ephemeral client_id in rumqttd so an unverified peer can never
+                            // collide with or kick a cold-start or reconnecting sub-ONU.
+                            let isolated_id = next_onboarding_client_id(bound_mac);
+                            match rewrite_connect_client_id(
+                                &buf[..frame_len],
+                                header.fixed_header_len,
+                                &isolated_id,
+                            ) {
+                                Ok(frame) => Some(frame),
+                                Err(reason) => {
+                                    client_limiter.log(peer_addr, "blocked", reason);
+                                    break;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                    let connect_wire = rewritten_connect.as_deref().unwrap_or(&buf[..frame_len]);
+                    if write_all_deadline(&mut upstream_tx, connect_wire, frame_deadline)
                         .await
                         .is_err()
                     {
@@ -3160,6 +3235,128 @@ IP address       HW type     Flags       HW address            Mask     Device
             drop(real_guard);
             drop(candidate_guard);
             backend_task.abort();
+        });
+    }
+
+    #[test]
+    fn rewrite_connect_client_id_updates_varint_and_preserves_trailing_fields() {
+        // Construct a CONNECT frame whose body crosses the 127 -> 128 byte varint boundary
+        // when the client_id is replaced with a longer isolated identifier.
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x82, 0x00, 0x3c]);
+        body.extend_from_slice(&[0x00, 0x02, b'i', b'd']); // client_id = "id"
+        let username = "u".repeat(106);
+        body.extend_from_slice(&(username.len() as u16).to_be_bytes());
+        body.extend_from_slice(username.as_bytes());
+        assert_eq!(body.len(), 122); // fits in 1-byte Remaining Length
+
+        let mut frame = vec![0x10, body.len() as u8];
+        frame.extend_from_slice(&body);
+
+        let isolated = "fttr-ob-AABBCCDDEEFF-42";
+        let rewritten = rewrite_connect_client_id(&frame, 2, isolated).unwrap();
+        assert_eq!(rewritten[0], 0x10);
+        // New body length is 122 - 2 + 23 = 143 -> 2-byte varint [0x8f, 0x01].
+        assert_eq!(&rewritten[1..3], &[0x8f, 0x01]);
+        let new_body = &rewritten[3..];
+        assert_eq!(new_body.len(), 143);
+        let mut pos = 0;
+        assert_eq!(read_mqtt_str(new_body, &mut pos).unwrap(), "MQTT");
+        pos += 4;
+        assert_eq!(read_mqtt_str(new_body, &mut pos).unwrap(), isolated);
+        assert_eq!(read_mqtt_str(new_body, &mut pos).unwrap(), username);
+        assert_eq!(pos, new_body.len());
+    }
+
+    #[test]
+    fn onboarding_candidates_get_distinct_isolated_upstream_client_ids() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let seen_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen_for_backend = Arc::clone(&seen_ids);
+            let backend_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((mut s, _)) = backend_listener.accept().await {
+                        let mut buf = [0u8; 512];
+                        if let Ok(n) = s.read(&mut buf).await {
+                            if n > 2 && buf[0] == 0x10 {
+                                let mut rem_len_bytes = 1usize;
+                                while (buf[rem_len_bytes] & 0x80) != 0 {
+                                    rem_len_bytes += 1;
+                                }
+                                let body = &buf[1 + rem_len_bytes..n];
+                                let mut pos = 0;
+                                let _ = read_mqtt_str(body, &mut pos).unwrap();
+                                pos += 4;
+                                let cid = read_mqtt_str(body, &mut pos).unwrap().to_owned();
+                                seen_for_backend.lock().unwrap().push(cid);
+                                let _ = s.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let proxy_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let proxy_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (client, peer_addr) = proxy_listener.accept().await.unwrap();
+                    let candidate = PeerAdmission::OnboardingCandidate {
+                        bound_mac: "AABBCCDDEEFF".into(),
+                        serial: "H3CT11112222".into(),
+                    };
+                    tokio::spawn(async move {
+                        proxy_lan_connection(
+                            client,
+                            backend_addr,
+                            candidate,
+                            peer_addr,
+                            "/fttr/health/1".into(),
+                            ProxyConfig {
+                                connect_timeout: Duration::from_secs(2),
+                                onboarding_verify_timeout: Duration::from_secs(2),
+                                frame_timeout: Duration::from_secs(2),
+                                revalidate_interval: Duration::from_secs(10),
+                                log_limiter: Arc::new(GuardLogLimiter::default_limiter()),
+                                revalidate: None,
+                                promote_verified: None,
+                                peer_guard: None,
+                            },
+                        )
+                        .await;
+                    });
+                }
+            });
+
+            let mut connect_pkt = vec![
+                0x10, 0x18, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x3c, 0x00, 0x0c,
+            ];
+            connect_pkt.extend_from_slice(b"hl202-target");
+
+            for _ in 0..2 {
+                let mut client = TokioTcpStream::connect(proxy_addr).await.unwrap();
+                client.write_all(&connect_pkt).await.unwrap();
+                let mut connack = [0u8; 4];
+                client.read_exact(&mut connack).await.unwrap();
+                assert_eq!(connack, [0x20, 0x02, 0x00, 0x00]);
+            }
+
+            let _ = tokio::time::timeout(Duration::from_secs(2), backend_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), proxy_task).await;
+
+            let ids = seen_ids.lock().unwrap().clone();
+            assert_eq!(ids.len(), 2);
+            assert!(ids[0].starts_with("fttr-ob-AABBCCDDEEFF-"));
+            assert!(ids[1].starts_with("fttr-ob-AABBCCDDEEFF-"));
+            assert_ne!(ids[0], ids[1]);
+            assert_ne!(ids[0], "hl202-target");
+            assert_ne!(ids[1], "hl202-target");
         });
     }
 }

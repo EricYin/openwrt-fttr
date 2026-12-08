@@ -1126,10 +1126,6 @@ async fn run_async(platform: PlatformContext) {
             false
         }
     };
-    crate::controller::mqtt_bridge::shutdown();
-    crate::controller::acs_bridge::shutdown();
-    #[cfg(feature = "acs")]
-    crate::acs::shutdown();
     #[cfg(feature = "npu")]
     npu.stop();
     crate::runtime::request_stop();
@@ -1143,6 +1139,10 @@ async fn run_async(platform: PlatformContext) {
         Ok(Ok(Ok(_))) => (),
         result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
     }
+    crate::controller::mqtt_bridge::shutdown();
+    crate::controller::acs_bridge::shutdown();
+    #[cfg(feature = "acs")]
+    crate::acs::shutdown();
     if restart {
         std::process::exit(1);
     }
