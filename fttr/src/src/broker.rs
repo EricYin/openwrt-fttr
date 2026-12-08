@@ -22,6 +22,10 @@ const MAX_REMAINING_BYTES: usize = crate::mqtt_limits::MAX_PACKET_BYTES - 5;
 const MAX_LAN_CONNECTIONS: usize = 64;
 const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LAN_FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const LAN_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const LAN_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const LAN_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct EmbeddedBroker {
     handle: Option<JoinHandle<Result<(), String>>>,
@@ -108,7 +112,7 @@ fn fatal(error: &str) -> ! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PeerAdmission {
     LocalProbe,
-    SubOnu { bound_mac: Option<String> },
+    SubOnu { bound_mac: String },
     Denied(&'static str),
 }
 
@@ -154,28 +158,23 @@ fn lookup_arp_macs(peer_ip: Ipv4Addr) -> Vec<String> {
 fn admit_lan_peer_in_registry(
     peer_ip: Ipv4Addr,
     listen_ip: Ipv4Addr,
-    enforce_fttr_fdb: bool,
     arp_lookup: impl FnOnce(Ipv4Addr) -> Vec<String>,
     registry: &crate::mqtt_identity::Registry,
 ) -> PeerAdmission {
     if peer_ip == listen_ip || peer_ip.is_loopback() {
         return PeerAdmission::LocalProbe;
     }
-    if !enforce_fttr_fdb {
-        return PeerAdmission::SubOnu { bound_mac: None };
+    if !registry.topology_active() {
+        return PeerAdmission::Denied("FTTR topology not active yet");
     }
     let arp_macs = arp_lookup(peer_ip);
-    if !registry.topology_active() {
-        let bound_mac = (arp_macs.len() == 1).then(|| arp_macs[0].clone());
-        return PeerAdmission::SubOnu { bound_mac };
-    }
     let fttr_macs: Vec<String> = arp_macs
         .into_iter()
         .filter(|mac| registry.is_known_fttr_mac(mac))
         .collect();
     match fttr_macs.as_slice() {
         [only] => PeerAdmission::SubOnu {
-            bound_mac: Some(only.clone()),
+            bound_mac: only.clone(),
         },
         [] => PeerAdmission::Denied("peer MAC is not on an active FTTR ONU bridge port"),
         _ => PeerAdmission::Denied("ambiguous ARP/FDB MAC binding for peer IP"),
@@ -185,24 +184,19 @@ fn admit_lan_peer_in_registry(
 fn admit_lan_peer_with(
     peer_ip: Ipv4Addr,
     listen_ip: Ipv4Addr,
-    enforce_fttr_fdb: bool,
     arp_lookup: impl FnOnce(Ipv4Addr) -> Vec<String>,
 ) -> PeerAdmission {
     if peer_ip == listen_ip || peer_ip.is_loopback() {
         return PeerAdmission::LocalProbe;
     }
-    if !enforce_fttr_fdb {
-        return PeerAdmission::SubOnu { bound_mac: None };
-    }
     let Ok(registry) = crate::mqtt_identity::shared().lock() else {
         return PeerAdmission::Denied("MQTT identity registry unavailable");
     };
-    admit_lan_peer_in_registry(peer_ip, listen_ip, enforce_fttr_fdb, arp_lookup, &registry)
+    admit_lan_peer_in_registry(peer_ip, listen_ip, arp_lookup, &registry)
 }
 
 fn extract_exact_mac(segment: &str) -> Option<String> {
-    if segment.is_empty() || segment.contains(['/', '\\', '+', '#', '\0']) || segment.contains("..")
-    {
+    if segment.is_empty() || segment.contains(['/', '\\', '+', '#', '\0']) || segment.contains("..") {
         return None;
     }
     crate::mqtt_identity::normalize_target(segment)
@@ -220,7 +214,7 @@ fn lan_publish_allowed(topic: &str, admission: &PeerAdmission, health_topic: &st
                 let Some(mac) = crate::mqtt_identity::normalize_target(rest) else {
                     return false;
                 };
-                return bound_mac.as_deref().is_none_or(|expected| expected == mac);
+                return bound_mac.as_str() == mac;
             }
             if let Some(rest) = topic
                 .strip_prefix("/fttr/subdev/exec/")
@@ -232,7 +226,7 @@ fn lan_publish_allowed(topic: &str, admission: &PeerAdmission, health_topic: &st
                 let Some(mac) = extract_exact_mac(mac_part) else {
                     return false;
                 };
-                return bound_mac.as_deref().is_none_or(|expected| expected == mac);
+                return bound_mac.as_str() == mac;
             }
             false
         }
@@ -256,7 +250,7 @@ fn lan_subscribe_allowed(filter: &str, admission: &PeerAdmission) -> bool {
                 let Some(mac) = extract_exact_mac(mac_part) else {
                     return false;
                 };
-                return bound_mac.as_deref().is_none_or(|expected| expected == mac);
+                return bound_mac.as_str() == mac;
             }
             false
         }
@@ -277,11 +271,21 @@ fn read_mqtt_str<'a>(input: &'a [u8], pos: &mut usize) -> Result<&'a str, &'stat
     Ok(text)
 }
 
+fn lan_idle_timeout_for_keep_alive(keep_alive_secs: u16) -> Duration {
+    if keep_alive_secs == 0 {
+        return LAN_DEFAULT_IDLE_TIMEOUT;
+    }
+    // MQTT 3.1.1 §3.1.2.10 specifies 1.5x Keep Alive, clamped to avoid DoS pinning.
+    let secs = (u64::from(keep_alive_secs).saturating_mul(3) / 2)
+        .clamp(LAN_MIN_IDLE_TIMEOUT.as_secs(), LAN_MAX_IDLE_TIMEOUT.as_secs());
+    Duration::from_secs(secs)
+}
+
 fn validate_connect_packet(
     body: &[u8],
     admission: &PeerAdmission,
     health_topic: &str,
-) -> Result<(), &'static str> {
+) -> Result<u16, &'static str> {
     let mut pos = 0;
     let _proto = read_mqtt_str(body, &mut pos)?;
     if body.len().saturating_sub(pos) < 4 {
@@ -289,6 +293,7 @@ fn validate_connect_packet(
     }
     let _level = body[pos];
     let flags = body[pos + 1];
+    let keep_alive = u16::from_be_bytes([body[pos + 2], body[pos + 3]]);
     pos += 4; // level + flags + keep_alive(2)
     let _client_id = read_mqtt_str(body, &mut pos)?;
     if (flags & 0x04) != 0 {
@@ -297,7 +302,7 @@ fn validate_connect_packet(
             return Err("disallowed LAN MQTT Last Will topic");
         }
     }
-    Ok(())
+    Ok(keep_alive)
 }
 
 fn validate_subscribe_packet(body: &[u8], admission: &PeerAdmission) -> Result<(), &'static str> {
@@ -339,7 +344,7 @@ async fn read_into_buf(
         let n = match deadline {
             Some(at) => tokio::time::timeout_at(at, read_fut)
                 .await
-                .map_err(|_| "LAN MQTT connect timeout")?
+                .map_err(|_| "LAN MQTT read timeout")?
                 .map_err(|_| "LAN MQTT read error")?,
             None => read_fut.await.map_err(|_| "LAN MQTT read error")?,
         };
@@ -354,18 +359,25 @@ async fn read_into_buf(
 async fn read_fixed_header(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     buf: &mut Vec<u8>,
-    deadline: Option<tokio::time::Instant>,
+    first_byte_deadline: Option<tokio::time::Instant>,
+    frame_timeout: Duration,
 ) -> Result<Option<FixedHeader>, &'static str> {
-    if buf.is_empty() && !read_into_buf(reader, buf, 1, deadline).await? {
+    if buf.is_empty() && !read_into_buf(reader, buf, 1, first_byte_deadline).await? {
         return Ok(None);
     }
+    // Once the first byte of a packet arrives, bound the remaining header bytes tightly
+    // so half-frame trickling cannot pin a connection slot past frame_timeout.
+    let hdr_deadline = Some(match first_byte_deadline {
+        Some(at) => at.min(tokio::time::Instant::now() + frame_timeout),
+        None => tokio::time::Instant::now() + frame_timeout,
+    });
     let byte1 = buf[0];
     let mut remaining_len = 0usize;
     let mut shift = 0usize;
     let mut len_len = 0usize;
     loop {
         len_len += 1;
-        if !read_into_buf(reader, buf, 1 + len_len, deadline).await? {
+        if !read_into_buf(reader, buf, 1 + len_len, hdr_deadline).await? {
             return Err("unexpected EOF in MQTT fixed header");
         }
         let byte = buf[len_len];
@@ -391,6 +403,27 @@ async fn proxy_lan_connection(
     peer_addr: SocketAddr,
     health_topic: String,
 ) {
+    proxy_lan_connection_with_timeouts(
+        client,
+        backend_addr,
+        admission,
+        peer_addr,
+        health_topic,
+        LAN_CONNECT_TIMEOUT,
+        LAN_FRAME_IO_TIMEOUT,
+    )
+    .await;
+}
+
+async fn proxy_lan_connection_with_timeouts(
+    client: TokioTcpStream,
+    backend_addr: SocketAddr,
+    admission: PeerAdmission,
+    peer_addr: SocketAddr,
+    health_topic: String,
+    connect_timeout: Duration,
+    frame_timeout: Duration,
+) {
     let _ = client.set_nodelay(true);
     let Ok(upstream) = TokioTcpStream::connect(backend_addr).await else {
         return;
@@ -407,19 +440,27 @@ async fn proxy_lan_connection(
     let client_to_server = async move {
         let mut buf = Vec::with_capacity(4096);
         let mut connected = false;
-        let connect_deadline = tokio::time::Instant::now() + LAN_CONNECT_TIMEOUT;
+        let connect_deadline = tokio::time::Instant::now() + connect_timeout;
+        let mut idle_timeout = LAN_DEFAULT_IDLE_TIMEOUT;
         let mut stream_chunk = [0u8; 8192];
 
         loop {
-            let deadline = (!connected).then_some(connect_deadline);
-            let header = match read_fixed_header(&mut client_rx, &mut buf, deadline).await {
-                Ok(Some(header)) => header,
-                Ok(None) => break,
-                Err(reason) => {
-                    eprintln!("[!] LAN MQTT guard closed {peer_addr}: {reason}");
-                    break;
-                }
+            let first_byte_deadline = if connected {
+                Some(tokio::time::Instant::now() + idle_timeout)
+            } else {
+                Some(connect_deadline)
             };
+            let header =
+                match read_fixed_header(&mut client_rx, &mut buf, first_byte_deadline, frame_timeout)
+                    .await
+                {
+                    Ok(Some(header)) => header,
+                    Ok(None) => break,
+                    Err(reason) => {
+                        eprintln!("[!] LAN MQTT guard closed {peer_addr}: {reason}");
+                        break;
+                    }
+                };
             let Ok(packet_type) = header.packet_type() else {
                 eprintln!("[!] LAN MQTT guard closed {peer_addr}: invalid packet type");
                 break;
@@ -433,6 +474,11 @@ async fn proxy_lan_connection(
                 break;
             }
 
+            let frame_deadline = if connected {
+                Some(tokio::time::Instant::now() + frame_timeout)
+            } else {
+                Some(connect_deadline)
+            };
             let frame_len = header.frame_length();
             match packet_type {
                 PacketType::Connect => {
@@ -441,21 +487,25 @@ async fn proxy_lan_connection(
                         break;
                     }
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, frame_len, deadline).await,
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
                     }
                     let body = &buf[header.fixed_header_len..frame_len];
-                    if let Err(reason) = validate_connect_packet(body, &admission, &health_topic) {
-                        eprintln!("[!] LAN MQTT guard blocked {peer_addr}: {reason}");
-                        break;
-                    }
+                    let keep_alive = match validate_connect_packet(body, &admission, &health_topic) {
+                        Ok(ka) => ka,
+                        Err(reason) => {
+                            eprintln!("[!] LAN MQTT guard blocked {peer_addr}: {reason}");
+                            break;
+                        }
+                    };
                     if upstream_tx.write_all(&buf[..frame_len]).await.is_err() {
                         break;
                     }
                     buf.drain(..frame_len);
                     connected = true;
+                    idle_timeout = lan_idle_timeout_for_keep_alive(keep_alive);
                 }
                 PacketType::Publish => {
                     let qos = (header.byte1 >> 1) & 0x03;
@@ -465,15 +515,14 @@ async fn proxy_lan_connection(
                     }
                     let topic_len_end = header.fixed_header_len + 2;
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, topic_len_end, None).await,
+                        read_into_buf(&mut client_rx, &mut buf, topic_len_end, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
                     }
-                    let topic_len = u16::from_be_bytes([
-                        buf[header.fixed_header_len],
-                        buf[header.fixed_header_len + 1],
-                    ]) as usize;
+                    let topic_len =
+                        u16::from_be_bytes([buf[header.fixed_header_len], buf[header.fixed_header_len + 1]])
+                            as usize;
                     let min_remaining = 2 + topic_len + if qos > 0 { 2 } else { 0 };
                     if header.remaining_len < min_remaining {
                         eprintln!("[!] LAN MQTT guard closed {peer_addr}: truncated PUBLISH topic");
@@ -481,7 +530,7 @@ async fn proxy_lan_connection(
                     }
                     let topic_end = topic_len_end + topic_len;
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, topic_end, None).await,
+                        read_into_buf(&mut client_rx, &mut buf, topic_end, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
@@ -505,12 +554,17 @@ async fn proxy_lan_connection(
                     let mut io_failed = false;
                     while left > 0 {
                         let want = left.min(stream_chunk.len());
-                        match client_rx.read(&mut stream_chunk[..want]).await {
-                            Ok(0) | Err(_) => {
+                        match tokio::time::timeout(
+                            frame_timeout,
+                            client_rx.read(&mut stream_chunk[..want]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
                                 io_failed = true;
                                 break;
                             }
-                            Ok(n) => {
+                            Ok(Ok(n)) => {
                                 if upstream_tx.write_all(&stream_chunk[..n]).await.is_err() {
                                     io_failed = true;
                                     break;
@@ -532,7 +586,7 @@ async fn proxy_lan_connection(
                         break;
                     }
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
@@ -555,7 +609,7 @@ async fn proxy_lan_connection(
                         break;
                     }
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
@@ -573,7 +627,7 @@ async fn proxy_lan_connection(
                         break;
                     }
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
@@ -588,7 +642,7 @@ async fn proxy_lan_connection(
                         break;
                     }
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, frame_deadline).await,
                         Ok(true)
                     ) {
                         break;
@@ -620,7 +674,6 @@ fn spawn_lan_guard(
     listener: TcpListener,
     listen_addr: SocketAddr,
     backend_addr: SocketAddr,
-    enforce_fttr_fdb: bool,
 ) -> Result<tokio::task::JoinHandle<Result<(), String>>, String> {
     listener
         .set_nonblocking(true)
@@ -638,17 +691,14 @@ fn spawn_lan_guard(
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    return Err(format!(
-                        "LAN MQTT guard accept failed on {listen_addr}: {error}"
-                    ));
+                    return Err(format!("LAN MQTT guard accept failed on {listen_addr}: {error}"));
                 }
             };
             let peer_ip = match peer_addr {
                 SocketAddr::V4(v4) => *v4.ip(),
                 SocketAddr::V6(_) => continue,
             };
-            let admission =
-                admit_lan_peer_with(peer_ip, listen_ip, enforce_fttr_fdb, lookup_arp_macs);
+            let admission = admit_lan_peer_with(peer_ip, listen_ip, lookup_arp_macs);
             if let PeerAdmission::Denied(reason) = admission {
                 eprintln!("[!] LAN MQTT guard rejected {peer_addr}: {reason}");
                 continue;
@@ -703,10 +753,8 @@ impl EmbeddedBroker {
         {
             return Err("MQTT requires explicit IPv4 listeners and nonzero ports".into());
         }
-        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) = addresses
-            .iter()
-            .copied()
-            .partition(|a| a.ip().is_loopback());
+        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) =
+            addresses.iter().copied().partition(|a| a.ip().is_loopback());
         if broker_addrs.is_empty() {
             return Err("MQTT requires a loopback listener alongside any LAN listener".into());
         }
@@ -734,7 +782,7 @@ impl EmbeddedBroker {
         let backend_addr = broker_addrs[0];
         let mut guard_handles = Vec::with_capacity(lan_listeners.len());
         for (listen_addr, listener) in lan_listeners {
-            guard_handles.push(spawn_lan_guard(listener, listen_addr, backend_addr, true)?);
+            guard_handles.push(spawn_lan_guard(listener, listen_addr, backend_addr)?);
         }
         let mut broker = Self {
             handle: Some(handle),
@@ -905,7 +953,7 @@ mod tests {
     fn lan_mqtt_policy_allows_subonu_and_blocks_lan_command_injection_and_eavesdropping() {
         let health = "/fttr/health/1234";
         let bound = PeerAdmission::SubOnu {
-            bound_mac: Some("1A2B3C4DA111".into()),
+            bound_mac: "1A2B3C4DA111".into(),
         };
 
         // Real HL202 sub-ONU operations for its own MAC are permitted.
@@ -1041,7 +1089,7 @@ IP address       HW type     Flags       HW address            Mask     Device
             let guard_task = tokio::spawn(async move {
                 while let Ok((stream, peer)) = guard_listener.accept().await {
                     let admission = PeerAdmission::SubOnu {
-                        bound_mac: Some("1A2B3C4DA111".into()),
+                        bound_mac: "1A2B3C4DA111".into(),
                     };
                     tokio::spawn(proxy_lan_connection(
                         stream,
@@ -1201,17 +1249,31 @@ IP address       HW type     Flags       HW address            Mask     Device
     }
 
     #[test]
-    fn lan_peer_admission_enforces_fttr_fdb_membership_when_topology_active() {
+    fn lan_peer_admission_fails_closed_before_topology_and_enforces_fttr_fdb() {
         let listen = Ipv4Addr::new(192, 168, 1, 1);
         let mut reg = crate::mqtt_identity::Registry::new("lan-guard-test".into());
         assert_eq!(
-            admit_lan_peer_in_registry(listen, listen, true, |_| vec![], &reg),
+            admit_lan_peer_in_registry(listen, listen, |_| vec![], &reg),
             PeerAdmission::LocalProbe
         );
         assert_eq!(
-            admit_lan_peer_in_registry(Ipv4Addr::LOCALHOST, listen, true, |_| vec![], &reg),
+            admit_lan_peer_in_registry(Ipv4Addr::LOCALHOST, listen, |_| vec![], &reg),
             PeerAdmission::LocalProbe
         );
+        // Before FTTR topology becomes active, remote LAN peers MUST fail closed.
+        assert!(matches!(
+            admit_lan_peer_in_registry(
+                Ipv4Addr::new(192, 168, 1, 52),
+                listen,
+                |_| vec!["1A2B3C4DA111".into()],
+                &reg
+            ),
+            PeerAdmission::Denied(_)
+        ));
+        assert!(matches!(
+            admit_lan_peer_in_registry(Ipv4Addr::new(192, 168, 1, 52), listen, |_| vec![], &reg),
+            PeerAdmission::Denied(_)
+        ));
 
         reg.update_topology(
             std::collections::BTreeMap::from([(1, "H3CT12345678".into())]),
@@ -1226,33 +1288,95 @@ IP address       HW type     Flags       HW address            Mask     Device
             admit_lan_peer_in_registry(
                 Ipv4Addr::new(192, 168, 1, 52),
                 listen,
-                true,
                 |_| vec!["1A2B3C4DA111".into()],
                 &reg
             ),
             PeerAdmission::SubOnu {
-                bound_mac: Some("1A2B3C4DA111".into())
+                bound_mac: "1A2B3C4DA111".into()
             }
         );
         assert!(matches!(
             admit_lan_peer_in_registry(
                 Ipv4Addr::new(192, 168, 1, 99),
                 listen,
-                true,
                 |_| vec!["DEADBEEFCAFE".into()],
                 &reg
             ),
             PeerAdmission::Denied(_)
         ));
         assert!(matches!(
-            admit_lan_peer_in_registry(
-                Ipv4Addr::new(192, 168, 1, 99),
-                listen,
-                true,
-                |_| vec![],
-                &reg
-            ),
+            admit_lan_peer_in_registry(Ipv4Addr::new(192, 168, 1, 99), listen, |_| vec![], &reg),
             PeerAdmission::Denied(_)
         ));
+    }
+
+    #[test]
+    fn lan_guard_closes_stalled_half_frame_after_connect() {
+        use rumqttc::Connect;
+
+        let mut conn_bytes = bytes::BytesMut::new();
+        Packet::Connect(Connect::new("slowloris-client"))
+            .write(&mut conn_bytes, usize::MAX)
+            .unwrap();
+
+        assert_eq!(lan_idle_timeout_for_keep_alive(0), LAN_DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(lan_idle_timeout_for_keep_alive(10), LAN_MIN_IDLE_TIMEOUT);
+        assert_eq!(lan_idle_timeout_for_keep_alive(60), Duration::from_secs(90));
+        assert_eq!(lan_idle_timeout_for_keep_alive(65535), LAN_MAX_IDLE_TIMEOUT);
+
+        crate::runtime::block_on(async {
+            let backend = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend.local_addr().unwrap();
+            let backend_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = backend.accept().await {
+                    tokio::spawn(async move {
+                        let mut tmp = [0u8; 256];
+                        if sock.read(&mut tmp).await.unwrap_or(0) > 0 {
+                            let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    });
+                }
+            });
+
+            let guard_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let guard_addr = guard_listener.local_addr().unwrap();
+            let guard_task = tokio::spawn(async move {
+                if let Ok((stream, peer)) = guard_listener.accept().await {
+                    proxy_lan_connection_with_timeouts(
+                        stream,
+                        backend_addr,
+                        PeerAdmission::SubOnu {
+                            bound_mac: "1A2B3C4DA111".into(),
+                        },
+                        peer,
+                        "/fttr/health/999".into(),
+                        Duration::from_secs(2),
+                        Duration::from_millis(120),
+                    )
+                    .await;
+                }
+            });
+
+            let mut cli = TokioTcpStream::connect(guard_addr).await.unwrap();
+            cli.write_all(&conn_bytes).await.unwrap();
+            let mut ack = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(2), cli.read_exact(&mut ack))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ack, [0x20, 0x02, 0x00, 0x00]);
+
+            // Send only 2 bytes of a PUBLISH packet claiming 20 bytes remaining, then stall.
+            cli.write_all(&[0x30, 20]).await.unwrap();
+            let mut eof = [0u8; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut eof))
+                .await
+                .expect("stalled half-frame was not closed before timeout");
+            assert!(matches!(closed, Ok(0) | Err(_)));
+
+            guard_task.abort();
+            backend_task.abort();
+        });
     }
 }
