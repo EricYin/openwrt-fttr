@@ -317,6 +317,19 @@ pub(crate) fn ipc_handler(
             };
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
+        } else if let Some(request) = line.strip_prefix("BEARER ") {
+            let response = match crate::platform::openwrt::bearers::handle_ipc(
+                request,
+                optics.platform,
+                &pon_engine,
+                &services,
+                &stream,
+            ) {
+                Ok(value) => value,
+                Err(error) => serde_json::json!({"status":"error","error":error.to_string()}),
+            };
+            let _ = serde_json::to_writer(&mut stream, &response);
+            let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("HL202 ") {
             #[cfg(feature = "device-hl202")]
             super::hl202::start(

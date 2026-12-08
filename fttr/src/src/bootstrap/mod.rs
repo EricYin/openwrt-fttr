@@ -1374,6 +1374,7 @@ mod tests {
             .into(),
             provisioning_adapter: "hl202-cu".into(),
             resolved_contract: None,
+            openwrt: Default::default(),
             connection_request: Default::default(),
             items: Vec::new(),
             wifi_cleanup: "preserve".into(),

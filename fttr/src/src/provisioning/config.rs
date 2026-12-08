@@ -293,7 +293,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             _ => {
                 return Err(format!(
                     "{id}: wifi_cleanup must be preserve, delete or disable"
-                ))
+                ));
             }
         };
         let wifi_preserve = s
@@ -336,6 +336,8 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             port,
             ..Default::default()
         };
+        let managed = boolean(s.get("openwrt_omci_managed"), device::OPENWRT_OMCI_MANAGED)
+            .map_err(|error| format!("{id}: openwrt_omci_managed: {error}"))?;
         cfg.devices.push(Device {
             id: id.clone(),
             optical_sn: s.get("optical_sn").to_ascii_uppercase(),
@@ -343,6 +345,10 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             omci_adapter: omci_adapter.into(),
             bootstrap_adapter: bootstrap_adapter.into(),
             provisioning_adapter: provisioning_adapter.into(),
+            openwrt: super::model::OpenwrtTargets {
+                managed,
+                target: None,
+            },
             resolved_contract: None,
             connection_request,
             items: Vec::new(),
@@ -449,7 +455,9 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                             v.contains(&format!("ssid:{}:{}", if base == 0 { 2 } else { 5 }, slot))
                         })
                 }) {
-                    return Err(format!("{id}: device_service requires explicit port_binding interface for this WLAN object"));
+                    return Err(format!(
+                        "{id}: device_service requires explicit port_binding interface for this WLAN object"
+                    ));
                 }
             }
         } else {
@@ -683,7 +691,14 @@ mod tests {
     fn gpon_auth_accepts_exactly_one_representation_and_never_inherits_partial_credentials() {
         use crate::omci_auth::Policy;
         let global = "config omci_auth 'global'\n option schema_version '1'\n option auth_mode 'ploam_password'\n";
-        for invalid in ["", "option auth_password 'logical'", "option auth_ploam_password '01234567890'", "option auth_ploam_password_hex 'abc'", "option auth_ploam_password_hex '0000000000000000000z'", "option auth_ploam_password 'x'\n option auth_ploam_password_hex '00000000000000000001'"] {
+        for invalid in [
+            "",
+            "option auth_password 'logical'",
+            "option auth_ploam_password '01234567890'",
+            "option auth_ploam_password_hex 'abc'",
+            "option auth_ploam_password_hex '0000000000000000000z'",
+            "option auth_ploam_password 'x'\n option auth_ploam_password_hex '00000000000000000001'",
+        ] {
             assert!(parse(&format!("{global} {invalid}\n")).is_err());
         }
         let parsed = parse(&format!("{global} option auth_ploam_password ' pw '\n")).unwrap();
@@ -784,7 +799,9 @@ mod tests {
     #[test]
     fn hwtc_selection_is_explicit_and_legacy_alias_is_rejected() {
         let config = |adapter: &str| {
-            format!("config device 'child'\n option optical_sn 'HWTC1234ABCD'\n option cwmp_id 'child-id'\n option omci_adapter '{adapter}'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'")
+            format!(
+                "config device 'child'\n option optical_sn 'HWTC1234ABCD'\n option cwmp_id 'child-id'\n option omci_adapter '{adapter}'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'"
+            )
         };
         assert_eq!(
             parse_expanded(&config("hwtc")).is_ok(),

@@ -89,6 +89,20 @@ impl Facts {
         if snapshot["backend"]["effective"] == "command" {
             facts.verified &= snapshot["readback_verified"] == true;
         }
+        facts.failed |= snapshot["operation_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+        if snapshot["provisioning_adapter"] == crate::adapters::provisioning::OPENWRT_OMCI
+            && snapshot["items"].as_array().is_some_and(|a| a.is_empty())
+            && snapshot["readback_verified"] == true
+            && phase == Some(OperationPhase::Completed)
+            && !facts.failed
+            && !facts.unresolved
+            && !facts.reconcile
+            && !facts.drift
+        {
+            facts.verified = true;
+        }
         facts
     }
 }
@@ -114,6 +128,20 @@ impl Operation {
                     .flat_map(|key| result[key].as_object().into_iter().flat_map(|m| m.values())),
             );
             facts.verified &= result["readback_verified"] == true;
+            facts.failed |= result["operation_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+            if self.device.uses_openwrt_omci()
+                && self.device.items.is_empty()
+                && result["readback_verified"] == true
+                && self.stage == OperationPhase::Completed
+                && !facts.failed
+                && !facts.unresolved
+                && !facts.reconcile
+                && !facts.drift
+            {
+                facts.verified = true;
+            }
             facts
         } else if let super::Execution::Acs(state) = &self.execution {
             let mut facts = Facts::collect(
@@ -148,6 +176,38 @@ impl Operation {
                 std::iter::empty(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod command_error_tests {
+    use super::*;
+
+    #[test]
+    fn recovered_command_error_without_items_is_blocked_not_verified() {
+        let snapshot = json!({
+            "state": "completed",
+            "mode": "apply",
+            "items": [],
+            "backend": {"effective": "command"},
+            "operation_error": "V0 write unavailable",
+            "readback_verified": false
+        });
+        let facts = Facts::recovered(&snapshot);
+        assert!(facts.failed);
+        assert!(!facts.verified);
+
+        let empty_ok = json!({
+            "state": "completed",
+            "mode": "apply",
+            "provisioning_adapter": "openwrt-omci",
+            "items": [],
+            "backend": {"effective": "command"},
+            "readback_verified": true
+        });
+        let empty_facts = Facts::recovered(&empty_ok);
+        assert!(!empty_facts.failed);
+        assert!(empty_facts.verified);
     }
 }
 

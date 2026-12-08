@@ -376,6 +376,9 @@ impl Controller {
         }
         devices.retain(|d| d.backend() != "disabled");
         if let Some(item) = item {
+            if devices.iter().any(Device::uses_openwrt_omci) {
+                return Err("OpenWrt OMCI requires full-device synchronization".into());
+            }
             if devices
                 .iter()
                 .any(|d| d.items.iter().any(|i| i.id == item && i.wan_ref.is_some()))
@@ -391,6 +394,14 @@ impl Controller {
         }
         if devices.is_empty() {
             return Err("no configured device matches target".into());
+        }
+        for device in devices.iter().filter(|device| device.uses_openwrt_omci()) {
+            if device.openwrt.target.is_none() {
+                return Err("no complete OpenWrt OMCI template is assigned".into());
+            }
+            if apply && !device.openwrt.managed {
+                return Err("OpenWrt OMCI management is disabled for this device".into());
+            }
         }
         if !cfg!(any(feature = "acs", test)) && devices.iter().any(|d| d.backend() == "acs") {
             return Err("ACS backend not compiled; select an available per-device backend".into());
@@ -428,7 +439,7 @@ impl Controller {
             return Err("unresolved prior write; transaction-aware recovery required before a new plan or apply".into());
         }
         if apply && self.snapshots.is_some() {
-            for device in &devices {
+            for device in devices.iter().filter(|device| !device.uses_openwrt_omci()) {
                 super::runtime_store::approve(&device.optical_sn)
                     .map_err(|e| format!("record explicit write admission: {e}"))?;
             }
@@ -467,7 +478,7 @@ impl Controller {
                     }
                 }
             }
-            if d.items.is_empty() {
+            if d.backend_kind() == Backend::Acs && d.items.is_empty() {
                 op.stage = OperationPhase::WanReconciling;
             }
             self.recovered.remove(&d.id);
@@ -476,6 +487,15 @@ impl Controller {
         }
         Ok(ids)
     }
+
+    fn automatic_write_admitted(&self, device: &Device) -> bool {
+        if device.uses_openwrt_omci() {
+            self.config.enabled && self.config.automatic && device.openwrt.managed
+        } else {
+            self.snapshots.is_none() || super::runtime_store::approved(&device.optical_sn)
+        }
+    }
+
     fn snapshot(&self) -> Value {
         let mut status = self.business_snapshot();
         status["onu_pins"] = json!(self.config.onu_pins);
@@ -511,7 +531,13 @@ impl Controller {
                 operation["next_retry_at"] = json!(next_retry);
             }
             operation["read_recovery"] = json!(self.read_recovery.get(&d.id));
-            operation["automatic_write_admission"] = json!(if self.snapshots.is_none() || super::runtime_store::approved(&d.optical_sn) { "approved" } else { "explicit_apply_required" });
+            operation["automatic_write_admission"] = json!(if self.automatic_write_admitted(d) {
+                "approved"
+            } else if d.uses_openwrt_omci() && !d.openwrt.managed {
+                "management_disabled"
+            } else {
+                "explicit_apply_required"
+            });
             if !management_fresh && matches!(operation["state"].as_str(), Some("waiting" | "recovering")) {
                 operation["state"] = json!("waiting_management");
             }
@@ -531,11 +557,44 @@ impl Controller {
             operation["items"]=json!(items);
             let ssids: Vec<_> = items.iter().filter(|i| i["kind"] == "ssid").cloned().collect();
             let services: Vec<_> = items.iter().filter(|i| i["kind"] != "ssid").cloned().collect();
-            let wifi_sync=if d.backend() == "disabled" { "disabled" } else if operation["wifi_lifecycle"].as_object().is_some_and(|m|m.values().any(|i|matches!(ItemOutcome::from_result(i),Some(ItemOutcome::Blocked|ItemOutcome::Failed|ItemOutcome::Unknown)))) {
+            let wifi_sync = if d.backend() == "disabled" {
+                "disabled"
+            } else if d.uses_openwrt_omci() && ssids.is_empty() {
+                if operation["effect_uncertain"] == true
+                    || operation["operation_error"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    "attention_required"
+                } else if operation["state"] == "recovering" {
+                    "recovering"
+                } else if operation["readback_verified"] == true
+                    && operation["state"] == "completed"
+                {
+                    "verified"
+                } else if operation["state"] == "not_started" {
+                    "not_configured"
+                } else {
+                    "pending"
+                }
+            } else if operation["wifi_lifecycle"].as_object().is_some_and(|m| {
+                m.values().any(|i| {
+                    matches!(
+                        ItemOutcome::from_result(i),
+                        Some(ItemOutcome::Blocked | ItemOutcome::Failed | ItemOutcome::Unknown)
+                    )
+                })
+            }) {
                 "attention_required"
-            } else if operation["state"] == "recovering" || ssids.iter().any(|i| ItemOutcome::from_result(i) == Some(ItemOutcome::ReconcileRequired)) {
+            } else if operation["state"] == "recovering"
+                || ssids
+                    .iter()
+                    .any(|i| ItemOutcome::from_result(i) == Some(ItemOutcome::ReconcileRequired))
+            {
                 "recovering"
-            } else if operation["state"] == "waiting_management" || (!management_fresh && operation["state"] != "completed") {
+            } else if operation["state"] == "waiting_management"
+                || (!management_fresh && operation["state"] != "completed")
+            {
                 "waiting_management"
             } else if operation["wifi_stage"].is_string() && operation["wifi_stage"] != "done" {
                 "pending"
@@ -1158,6 +1217,7 @@ mod tests {
                 omci_adapter: "hl202".into(),
                 bootstrap_adapter: "manual-acs".into(),
                 provisioning_adapter: "hl202-cu".into(),
+                openwrt: Default::default(),
                 resolved_contract: None,
                 connection_request: Default::default(),
                 items: vec![item],

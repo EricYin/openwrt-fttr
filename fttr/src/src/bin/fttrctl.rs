@@ -13,14 +13,16 @@ mod hl202;
 #[cfg(feature = "device-hl202")]
 #[path = "fttrctl/mqtt_command.rs"]
 mod mqtt_command;
+#[cfg(feature = "platform-fiberhome-an4475-g2")]
+#[path = "fttrctl/omci_mailbox.rs"]
+mod omci_mailbox_command;
 #[path = "fttrctl/pon_stats.rs"]
 mod pon_stats_command;
 #[cfg(feature = "device-hl202")]
 use mqtt_command::handle as handle_mqtt_command;
 
 fn print_usage() {
-    let usage =
-        "Usage: fttrctl <command> [arguments]\n\n\
+    let usage = "Usage: fttrctl <command> [arguments]\n\n\
 Commands:\n  \
   capabilities [--json] [--daemon]  Report compiled support (optionally from running fttrd)\n  \
   config check|reload  Validate or reload /etc/config/fttr desired state\n  \
@@ -36,6 +38,7 @@ Commands:\n  \
   us-fec ONU_ID [on|off|status] [--json]  Read or toggle per-ONU upstream FEC (AN4475-G2)\n  \
   hardware DEVICE COMMAND  Exclusive offline register/memory diagnostics (JSON; hardware help)\n  \
   pon-stats ONU_ID [--samples N] [--interval-ms N] [--json]  Read-only AN4475-G2 PON counters / PHY\n  \
+  omci-mailbox ONU_ID SERIAL GENERATION [--management-caps | --management-inventory | --echo TEXT | --uci-get PACKAGE SECTION OPTION INDEX | --uci-section PACKAGE INDEX | --uci-option PACKAGE SECTION INDEX | --uci-preview-set PACKAGE SECTION OPTION < VALUE_FILE | --uci-stage-raw < REQUEST_FILE]  OMCI private mailbox (0xff98) / UCI diagnostics\n  \
   fpga-read <addr>     Directly read 32-bit FPGA hardware register\n  \
   fpga-diag [ONU_ID|all] [--samples N] [--interval-ms N] [--json] [--offline]\n  \
   fpga-write <a> <v>   Directly write 32-bit FPGA hardware register\n  \
@@ -46,8 +49,7 @@ Commands:\n  \
   exec [options] <mac> <command>  Execute, wait for combined output and exit status\n  \
   cmd [options] <mac> <command>   Dispatch without waiting for device execution\n  \
   broadcast [options] <command>  Broadcast dispatch, or --wait for per-device replies\n  \
-  help                 Show this help message"
-    ;
+  help                 Show this help message";
     for line in usage.lines() {
         let command = line.split_whitespace().next().unwrap_or("");
         if !cfg!(any(
@@ -66,7 +68,9 @@ Commands:\n  \
         ) {
             continue;
         }
-        if !cfg!(feature = "platform-fiberhome-an4475-g2") && command == "pon-stats" {
+        if !cfg!(feature = "platform-fiberhome-an4475-g2")
+            && matches!(command, "pon-stats" | "omci-mailbox")
+        {
             continue;
         }
         if !cfg!(feature = "device-hl202")
@@ -124,9 +128,15 @@ fn handle_offload(args: &[String]) {
                     return;
                 }
                 let flag = |value, valid| offload_reading(if value { "YES" } else { "NO" }, valid);
+                let engine_state = match (status.engine_attached, status.engine_path) {
+                    (true, Some(fttr_api::NpuEnginePath::NpuAttached)) => "YES (NPU-attached)",
+                    (true, Some(fttr_api::NpuEnginePath::CpuDirect)) => "YES (CPU direct)",
+                    (true, None) => "YES",
+                    (false, _) => "NO",
+                };
                 println!(
                     "    Engine attached: {} | Saved FTTR policy enabled: {}",
-                    flag(status.engine_attached, status.engine_valid),
+                    offload_reading(engine_state, status.engine_valid),
                     flag(status.bridge_offload_enabled, status.config_valid)
                 );
                 let active_ports = if status.active_ports.is_empty() {
@@ -307,11 +317,15 @@ fn wire_name(value: &impl serde::Serialize) -> String {
 }
 
 fn print_status_table(status: &FttrSystemStatus) {
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!(
         "                         FTTR Micro-OLT Subsystem Status                               "
     );
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     // 0. Micro-OLT Core Status (FPGA / ASIC)
     let fpga_badge = match status.fpga_status.as_str() {
@@ -398,14 +412,20 @@ fn print_status_table(status: &FttrSystemStatus) {
     println!();
 
     // 2. Switch Ports Table
-    println!("------------------------------------------------------------------------------------------");
+    println!(
+        "------------------------------------------------------------------------------------------"
+    );
     println!(" Downstream ports");
-    println!("----------------------------------------------------------------------------------------------------");
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
     println!(
         " {:<6} {:<10} {:<10} {:<12} {:<8} {:<16} {:<24}",
         "Port", "Interface", "Carrier", "Link Speed", "ONU-ID", "ONU Serial", "Link State"
     );
-    println!("----------------------------------------------------------------------------------------------------");
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
 
     let mut active_count = 0;
     let mut in_prog_count = 0;
@@ -445,7 +465,9 @@ fn print_status_table(status: &FttrSystemStatus) {
             p.port, p.interface, p.status, speed, onu_id_str, onu_sn_str, link_state
         );
     }
-    println!("----------------------------------------------------------------------------------------------------");
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
     let total_ports = status.switch_ports.len();
     if in_prog_count > 0 {
         println!(
@@ -459,9 +481,13 @@ fn print_status_table(status: &FttrSystemStatus) {
 
     // 3. Sub-Gateways Details (if any)
     if !status.sub_gateways.is_empty() {
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
         println!(" Active Sub-Gateway Telemetry & Mesh Details");
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
         for sg in &status.sub_gateways {
             println!(
                 "[+] Sub-Gateway #{} [{}] - {} {}",
@@ -601,7 +627,9 @@ fn print_status_table(status: &FttrSystemStatus) {
             println!();
         }
     }
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 }
 
 fn parse_optical_args(args: &[String]) -> Result<(&'static str, bool), String> {
@@ -795,7 +823,9 @@ fn main() {
             Ok((cmd, is_json)) => handle_optical_command(cmd, is_json),
             Err(err) => {
                 eprintln!("[-] {err}");
-                eprintln!("Usage: fttrctl optical <on|off|status|reload|shutdown|shutdown-offline> [--json|-j]");
+                eprintln!(
+                    "Usage: fttrctl optical <on|off|status|reload|shutdown|shutdown-offline> [--json|-j]"
+                );
                 exit(1);
             }
         },
@@ -821,6 +851,14 @@ fn main() {
                 exit(1);
             }
         }
+        #[cfg(feature = "platform-fiberhome-an4475-g2")]
+        "omci-mailbox" => match omci_mailbox_command::run(&args[2..]) {
+            Ok(code) => exit(code),
+            Err(error) => {
+                eprintln!("OMCI mailbox: {error}");
+                exit(1);
+            }
+        },
         "fpga-read" => {
             if args.len() < 3 {
                 eprintln!("Usage: fttrctl fpga-read <hex_or_dec_addr>");
@@ -919,7 +957,10 @@ fn main() {
                 for (name, ev) in &opt.measurements {
                     let raw_val = ev.raw.as_deref().unwrap_or("-");
                     let reason_val = ev.reason.as_deref().unwrap_or("none");
-                    println!("      - {name:<22}: raw={raw_val:<6} unit={:<5} source=\"{}\" (reason: {reason_val})", ev.unit, ev.source);
+                    println!(
+                        "      - {name:<22}: raw={raw_val:<6} unit={:<5} source=\"{}\" (reason: {reason_val})",
+                        ev.unit, ev.source
+                    );
                 }
             }
         }
@@ -977,7 +1018,9 @@ fn main() {
                         match serde_json::from_str::<FttrSystemStatus>(&resp) {
                             Ok(parsed) => print_status_table(&parsed),
                             Err(e) => {
-                                eprintln!("[-] Failed to parse daemon status ({e}). Raw response:\n{resp}");
+                                eprintln!(
+                                    "[-] Failed to parse daemon status ({e}). Raw response:\n{resp}"
+                                );
                             }
                         }
                     }
@@ -989,14 +1032,20 @@ fn main() {
                         .unwrap_or_default();
                     if fpga_st.eq_ignore_ascii_case("programming") {
                         if is_json {
-                            println!("{{\"fpga_status\": \"programming\", \"message\": \"FPGA bitstream is currently programming in background, please wait...\"}}");
+                            println!(
+                                "{{\"fpga_status\": \"programming\", \"message\": \"FPGA bitstream is currently programming in background, please wait...\"}}"
+                            );
                         } else {
-                            println!("[*] FPGA 位流正在内核后台烧录中（Micro-OLT 硬件正在初始化，约需数十秒），请稍候...");
+                            println!(
+                                "[*] FPGA 位流正在内核后台烧录中（Micro-OLT 硬件正在初始化，约需数十秒），请稍候..."
+                            );
                         }
                         return;
                     } else if fpga_st.eq_ignore_ascii_case("failed") {
                         if is_json {
-                            println!("{{\"fpga_status\": \"failed\", \"error\": \"FPGA bitstream programming failed in kernel\"}}");
+                            println!(
+                                "{{\"fpga_status\": \"failed\", \"error\": \"FPGA bitstream programming failed in kernel\"}}"
+                            );
                         } else {
                             eprintln!(
                                 "[!] 错误：内核 FPGA 位流烧录失败！请检查系统日志（dmesg）。"
@@ -1085,12 +1134,16 @@ fn main() {
                     "--progress-id" if progress_id.is_none() => {
                         progress_id = options.next().filter(|value| !value.is_empty()).cloned();
                         if progress_id.is_none() {
-                            eprintln!("Usage: fttrctl mib ONU_ID [--summary|--json] [--tables] [--progress-id ID]");
+                            eprintln!(
+                                "Usage: fttrctl mib ONU_ID [--summary|--json] [--tables] [--progress-id ID]"
+                            );
                             exit(1);
                         }
                     }
                     _ => {
-                        eprintln!("Usage: fttrctl mib ONU_ID [--summary|--json] [--tables] [--progress-id ID]");
+                        eprintln!(
+                            "Usage: fttrctl mib ONU_ID [--summary|--json] [--tables] [--progress-id ID]"
+                        );
                         exit(1);
                     }
                 }

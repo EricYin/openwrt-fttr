@@ -1,5 +1,8 @@
 //! Public group/template model. Expanded sections are private compiler output.
-use super::config::{self, Config, Section};
+use super::{
+    config::{self, Config, Section},
+    model::{Item, ItemKind, LanPort, OpenwrtTarget},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn emit(out: &mut Vec<(String, Section)>, kind: &str, id: &str, s: &Section) {
@@ -119,7 +122,7 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
             other => {
                 return Err(format!(
                     "acs_redirect {id} unsupported scope {other}; expected lan, management or both"
-                ))
+                ));
             }
         };
         let (target_ip, target_prefix) = parse_target_cidr(s.get("target_ip"))?;
@@ -176,9 +179,84 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
         rules,
     })
 }
+pub(super) fn openwrt_items(target: &OpenwrtTarget) -> Vec<Item> {
+    let mut items = Vec::new();
+    for net in &target.networks {
+        let service_type = if net.classification.iter().any(|c| c == "INTERNET") {
+            "internet".to_string()
+        } else if !net.classification.is_empty() {
+            net.classification.join(",").to_ascii_lowercase()
+        } else {
+            "other".to_string()
+        };
+        let empty = |id: String, kind: ItemKind, service_type: String| Item {
+            wlan_intent: None,
+            binding_intent: None,
+            id,
+            kind,
+            service_type,
+            parameters: Vec::new(),
+            guard: None,
+            blocked: None,
+            wan_ref: None,
+            auto_instance: None,
+            wan_intent: None,
+        };
+        items.push(empty(
+            net.id.to_string(),
+            ItemKind::DeviceService,
+            service_type.clone(),
+        ));
+        for &(port, _) in &net.ports {
+            let role = match port {
+                LanPort::Lan1 => "lan1",
+                LanPort::Lan2 => "lan2",
+                LanPort::Lan3 => "lan3",
+                LanPort::Lan4 => "lan4",
+            };
+            items.push(empty(
+                format!("{}:{role}", net.id),
+                ItemKind::PortBinding,
+                service_type.clone(),
+            ));
+        }
+    }
+    for wlan in &target.wlans {
+        items.push(Item {
+            wlan_intent: None,
+            binding_intent: None,
+            id: wlan.id.to_string(),
+            kind: ItemKind::Ssid,
+            service_type: "wifi".into(),
+            parameters: Vec::new(),
+            guard: None,
+            blocked: None,
+            wan_ref: None,
+            auto_instance: None,
+            wan_intent: None,
+        });
+    }
+    items
+}
+
 pub fn compile(text: &str) -> Result<Config, String> {
     compile_view(&crate::config::View::parse(text)?)
 }
+fn resolve_wifi<'a>(
+    rows: &'a [(String, Section)],
+    template: &str,
+    reference: &str,
+) -> Result<&'a str, String> {
+    let mut matches = rows.iter().filter(|(id, row)| {
+        row.kind == "wifi" && row.get("template") == template && id == reference
+    });
+    matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .map(|(id, _)| id.as_str())
+        .ok_or_else(|| format!("{template}: missing, ambiguous or cross-template SSID reference"))
+}
+
 pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String> {
     // Optical state belongs to the controller, not the expanded provisioning plan.
     // Share its validation so config check and optical startup accept the same input.
@@ -297,6 +375,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "omci_adapter",
                 "bootstrap_adapter",
                 "provisioning_adapter",
+                "openwrt_omci_managed",
                 "group",
                 "wifi_cleanup",
                 "connection_request",
@@ -316,8 +395,17 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "priority",
                 "ssid",
                 "port",
+                "tagged_port",
             ],
-            "wifi" => &["template", "ssid", "radio", "security", "key"],
+            "wifi" => &[
+                "template",
+                "ssid",
+                "radio",
+                "security",
+                "key",
+                "enabled",
+                "broadcast",
+            ],
             "management" => &[
                 "enabled",
                 "mode",
@@ -389,11 +477,9 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 s.number("priority", 7)?;
             }
             for wifi in list(s, "ssid") {
-                if get(&all, wifi, "wifi")?.get("template") != s.get("template") {
-                    return Err(format!("{id}: SSID belongs to another template"));
-                }
+                resolve_wifi(&all, s.get("template"), wifi)?;
             }
-            for port in list(s, "port") {
+            for port in list(s, "port").chain(list(s, "tagged_port")) {
                 if !matches!(port, "lan1" | "lan2" | "lan3" | "lan4") {
                     return Err(format!("{id}: invalid LAN port"));
                 }
@@ -426,6 +512,9 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "{id}: wifi_cleanup must be preserve, disable or delete"
             ));
         }
+        if s.kind == "device" && !matches!(s.get("openwrt_omci_managed"), "" | "0" | "1") {
+            return Err(format!("{id}: openwrt_omci_managed must be 0 or 1"));
+        }
     }
     for (template, _) in all.iter().filter(|(_, s)| s.kind == "template") {
         let mut bound = BTreeSet::new();
@@ -436,6 +525,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             for endpoint in list(s, "ssid")
                 .map(|s| format!("ssid:{s}"))
                 .chain(list(s, "port").map(|s| format!("port:{s}")))
+                .chain(list(s, "tagged_port").map(|s| format!("port:{s}")))
             {
                 if !bound.insert(endpoint) {
                     return Err(format!("{template}: endpoint bound to multiple networks"));
@@ -445,6 +535,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     }
     let mut expanded = Vec::new();
     let mut order = BTreeMap::<String, Vec<String>>::new();
+    let mut openwrt = BTreeMap::new();
     for (id, s) in all
         .iter()
         .filter(|(_, s)| matches!(s.kind.as_str(), "acs" | "provisioning"))
@@ -452,9 +543,6 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         emit(&mut expanded, &s.kind, id, s);
     }
     for (device, d) in all.iter().filter(|(_, s)| s.kind == "device") {
-        let group = get(&all, d.get("group"), "group")?;
-        let template_id = group.get("template");
-        get(&all, template_id, "template")?;
         let mut dev = d.clone();
         if dev.get("wifi_cleanup").is_empty() {
             dev.options.insert(
@@ -470,6 +558,18 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             )],
         );
         emit(&mut expanded, "device", device, &dev);
+        if d.get("provisioning_adapter") == crate::adapters::provisioning::OPENWRT_OMCI {
+            if !d.get("group").is_empty() {
+                let group = get(&all, d.get("group"), "group")?;
+                openwrt.insert(
+                    device.clone(),
+                    super::openwrt_target::compile(&all, group.get("template"))?,
+                );
+            }
+            continue;
+        }
+        let group = get(&all, d.get("group"), "group")?;
+        let template_id = group.get("template");
         let mut wifi_instances = BTreeMap::new();
         let mut slots = [0u32; 2];
         let mut ids = Vec::new();
@@ -555,16 +655,20 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                     ],
                 ),
             );
+            if list(s, "tagged_port").next().is_some() {
+                return Err(format!("{id}: tagged LAN is not supported by this backend"));
+            }
             let interfaces: Vec<String> = list(s, "ssid")
-                .map(|id| {
-                    format!(
+                .map(|reference| {
+                    let id = resolve_wifi(&all, template_id, reference)?;
+                    Ok(format!(
                         "ssid:{}:{}",
                         if wifi_instances[id] <= 4 { 2 } else { 5 },
                         (wifi_instances[id] - 1) % 4 + 1
-                    )
+                    ))
                 })
-                .chain(list(s, "port").map(|p| format!("lan:{}", &p[3..])))
-                .collect();
+                .chain(list(s, "port").map(|p| Ok(format!("lan:{}", &p[3..]))))
+                .collect::<Result<_, String>>()?;
             if !interfaces.is_empty() {
                 let binding = format!("{device}__binding__{id}");
                 bindings.push(binding.clone());
@@ -627,26 +731,35 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         .filter(|(_, s)| s.kind == "group")
         .map(|(id, s)| (id.clone(), s.get("template").into()))
         .collect();
-    cfg.labels = all
-        .iter()
-        .map(|(id, s)| {
-            (
-                id.clone(),
-                if !s.get("name").is_empty() {
-                    s.get("name").into()
-                } else if s.kind == "wifi" {
-                    s.get("ssid").into()
-                } else if s.kind == "device" {
-                    s.get("optical_sn").into()
-                } else {
-                    id.clone()
-                },
-            )
-        })
-        .collect();
+    cfg.labels.clear();
+    for (id, s) in &all {
+        let label: String = if !s.get("name").is_empty() {
+            s.get("name").into()
+        } else if s.kind == "wifi" {
+            s.get("ssid").into()
+        } else if s.kind == "device" {
+            s.get("optical_sn").into()
+        } else {
+            id.clone()
+        };
+        cfg.labels.insert(id.clone(), label.clone());
+        if matches!(s.kind.as_str(), "wifi" | "network") && !s.get("template").is_empty() {
+            let bid = super::openwrt_target::derive_business_id(&s.kind, s.get("template"), id)
+                .to_string();
+            cfg.labels.insert(bid.clone(), label.clone());
+            if s.kind == "network" {
+                for port in list(s, "port").chain(list(s, "tagged_port")) {
+                    cfg.labels.insert(
+                        format!("{bid}:{port}"),
+                        format!("{label} ({})", port.to_ascii_uppercase()),
+                    );
+                }
+            }
+        }
+    }
     cfg.assignments = all
         .iter()
-        .filter(|(_, s)| s.kind == "device")
+        .filter(|(_, s)| s.kind == "device" && !s.get("group").is_empty())
         .map(|(id, s)| {
             (
                 id.clone(),
@@ -663,8 +776,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     cfg.devices
         .sort_by_key(|d| all.iter().position(|(id, _)| id == &d.id).unwrap());
     for d in &mut cfg.devices {
-        d.items
-            .sort_by_key(|i| order[&d.id].iter().position(|id| id == &i.id).unwrap());
+        d.openwrt.target = openwrt.remove(&d.id);
+        if let Some(target) = &d.openwrt.target {
+            d.items = openwrt_items(target);
+        } else if let Some(expected) = order.get(&d.id) {
+            d.items
+                .sort_by_key(|i| expected.iter().position(|id| id == &i.id).unwrap());
+        }
     }
     // Listener changes activate host configuration without scheduling business sync.
     let mut canonical = String::new();
@@ -734,6 +852,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 &device.provisioning_adapter,
                 &device.wifi_cleanup,
                 &device.wifi_preserve,
+                &device.openwrt,
                 &device.items,
             ),
         )
@@ -836,7 +955,9 @@ mod tests {
                 "{option}"
             );
         }
-        let duplicate = format!("{base} option onu_id '0'\nconfig device 'other'\n option optical_sn 'TEST12345678'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n option onu_id '0'\n");
+        let duplicate = format!(
+            "{base} option onu_id '0'\nconfig device 'other'\n option optical_sn 'TEST12345678'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n option onu_id '0'\n"
+        );
         assert!(super::compile(&duplicate)
             .err()
             .unwrap()
@@ -965,7 +1086,9 @@ mod tests {
         ] {
             assert!(super::compile(&format!("{base}{bad}")).is_err(), "{bad}");
         }
-        let ambiguous = format!("{base}config device 'H3CT1234ABCD'\n option optical_sn 'H3CT1234ABCE'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\nconfig acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'H3CT1234ABCD'\n");
+        let ambiguous = format!(
+            "{base}config device 'H3CT1234ABCD'\n option optical_sn 'H3CT1234ABCE'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\nconfig acs_redirect 'bad'\n option target_ip '10.0.0.1'\n option path '*'\n option device 'H3CT1234ABCD'\n"
+        );
         let error = super::compile(&ambiguous).err().unwrap();
         assert!(error.contains("ambiguous device target"), "{error}");
     }
@@ -1021,7 +1144,7 @@ mod tests {
                 .vlans,
             [46]
         );
-        let business="config template 't'\nconfig network 'n'\n option template 't'\n option vlan '46'\n list service_list 'INTERNET'\n";
+        let business = "config template 't'\nconfig network 'n'\n option template 't'\n option vlan '46'\n list service_list 'INTERNET'\n";
         let error = super::compile(&format!(
             "{head} list vlan '47'\n list vlan '46'\n{business}"
         ))
@@ -1036,7 +1159,7 @@ mod tests {
         ignore = "requires HWTC ACS adapter"
     )]
     fn configuration_outputs_only_business_intent_before_discovery() {
-        let text="config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'HWTC1234ABCD'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hwtc-hw'\n option group 'g'\nconfig network 'n'\n option template 't'\n option vlan '66'\n list service_list 'OTHER'\n list port 'lan2'\nconfig wifi 'w'\n option template 't'\n option ssid 'test'\n option radio '5g'";
+        let text = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'HWTC1234ABCD'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hwtc-hw'\n option group 'g'\nconfig network 'n'\n option template 't'\n option vlan '66'\n list service_list 'OTHER'\n list port 'lan2'\nconfig wifi 'w'\n option template 't'\n option ssid 'test'\n option radio '5g'";
         let cfg = super::compile(text).unwrap();
         assert!(cfg.devices[0]
             .items
@@ -1044,10 +1167,11 @@ mod tests {
             .all(|i| i.parameters.is_empty() && i.guard.is_none()));
         assert!(cfg.devices[0].items.iter().any(|i| i.wan_intent.is_some()));
         assert!(cfg.devices[0].items.iter().any(|i| i.wlan_intent.is_some()));
-        assert!(cfg.devices[0].items.iter().any(|i| i
-            .binding_intent
-            .as_ref()
-            .is_some_and(|b| b.endpoints == [super::super::model::EndpointRef::Lan(2)])));
+        assert!(cfg.devices[0].items.iter().any(|i| {
+            i.binding_intent
+                .as_ref()
+                .is_some_and(|b| b.endpoints == [super::super::model::EndpointRef::Lan(2)])
+        }));
     }
 
     #[test]
@@ -1095,8 +1219,8 @@ mod tests {
         }
         let config = |option: &str| {
             format!(
-            "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'h3c'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'generic'\n option provisioning_adapter 'hl202-cu'\n option bootstrap_adapter 'omci-acs'\n option group 'g'\nconfig device 'k155'\n option optical_sn 'HWTC12345678'\n option omci_adapter 'hwtc'\n option provisioning_adapter 'hwtc-hw'\n option bootstrap_adapter 'manual-acs'\n option group 'g'\n{option}"
-        )
+                "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'h3c'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'generic'\n option provisioning_adapter 'hl202-cu'\n option bootstrap_adapter 'omci-acs'\n option group 'g'\nconfig device 'k155'\n option optical_sn 'HWTC12345678'\n option omci_adapter 'hwtc'\n option provisioning_adapter 'hwtc-hw'\n option bootstrap_adapter 'manual-acs'\n option group 'g'\n{option}"
+            )
         };
         let default = compile(&config("")).unwrap();
         assert!(default
@@ -1134,7 +1258,10 @@ mod tests {
     fn bootstrap_and_business_choices_are_independent_and_only_business_changes_schedule_sync() {
         for bootstrap in crate::adapters::bootstrap::available() {
             for provisioning in crate::adapters::provisioning::available() {
-                let text = format!("config management 'management'\n option address '192.0.2.1/24'\n list vlan '46'\nconfig template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option group 'g'\n option omci_adapter 'generic'\n option bootstrap_adapter '{}'\n option provisioning_adapter '{}'\n", bootstrap.id, provisioning.id);
+                let text = format!(
+                    "config management 'management'\n option address '192.0.2.1/24'\n list vlan '46'\nconfig template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option group 'g'\n option omci_adapter 'generic'\n option bootstrap_adapter '{}'\n option provisioning_adapter '{}'\n",
+                    bootstrap.id, provisioning.id
+                );
                 let config = super::compile(&text).unwrap();
                 assert_eq!(config.devices[0].bootstrap_adapter, bootstrap.id);
                 assert_eq!(config.devices[0].provisioning_adapter, provisioning.id);
@@ -1156,6 +1283,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn openwrt_v0_template_derives_deterministic_ids_across_reorder_and_edits() {
+        use super::compile;
+
+        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'TEST12345678'\n option group 'g'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'openwrt-omci'\n option openwrt_omci_managed '1'\n";
+        let first = "config wifi 'first'\n option template 't'\n option radio '2g'\n option ssid 'Lab24'\n option security 'none'\n";
+        let second = "config wifi 'second'\n option template 't'\n option radio '5g'\n option ssid 'Lab5'\n option security 'none'\n";
+        let network = "config network 'isolated'\n option template 't'\n option vlan '123'\n list service_list 'OTHER'\n list port 'lan1'\n list tagged_port 'lan2'\n list ssid 'first'\n list ssid 'second'\n";
+        let compiled = compile(&format!("{base}{first}{second}{network}")).unwrap();
+        let reordered = compile(&format!("{base}{second}{first}{network}")).unwrap();
+        let renamed_ssid = compile(&format!(
+            "{base}{}{second}{network}",
+            first.replace("Lab24", "Lab24Updated")
+        ))
+        .unwrap();
+        let target = compiled.devices[0].openwrt.target.as_ref().unwrap();
+        assert_eq!(target.wlans.len(), 2);
+        assert_eq!(target.networks[0].wlans.len(), 2);
+        let item_ids: Vec<&str> = compiled.devices[0]
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        let reordered_ids: Vec<&str> = reordered.devices[0]
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        let edited_ids: Vec<&str> = renamed_ssid.devices[0]
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(item_ids.len(), 5);
+        assert_eq!(item_ids, reordered_ids);
+        assert_eq!(item_ids, edited_ids);
+        let first_id = target
+            .wlans
+            .iter()
+            .find(|w| w.ssid == "Lab24")
+            .unwrap()
+            .id
+            .to_string();
+        let net_id = target.networks[0].id.to_string();
+        assert_eq!(
+            compiled.labels.get(&first_id).map(String::as_str),
+            Some("Lab24")
+        );
+        assert_eq!(
+            compiled
+                .labels
+                .get(&format!("{net_id}:lan2"))
+                .map(String::as_str),
+            Some("isolated (LAN2)")
+        );
+        assert!(compiled.devices[0].openwrt.target == reordered.devices[0].openwrt.target);
+        assert_eq!(
+            compiled.device_revision("d"),
+            reordered.device_revision("d")
+        );
+        assert!(compile(&format!(
+            "{base}{first}{second}{}",
+            network.replace("'second'", "'missing'")
+        ))
+        .is_err());
+
+        let anon = compile(&format!(
+            "{base}config wifi\n option template 't'\n option radio '2g'\n option ssid 'Anon24'\n option security 'none'\nconfig network\n option template 't'\n option vlan '124'\n list service_list 'OTHER'\n list ssid '_anon_wifi_3'\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            anon.devices[0].openwrt.target.as_ref().unwrap().wlans.len(),
+            1
+        );
+
+        let empty = compile(base).unwrap();
+        let target = empty.devices[0].openwrt.target.as_ref().unwrap();
+        assert!(target.wlans.is_empty() && target.networks.is_empty());
+        let unassigned = compile(&base.replace(" option group 'g'\n", "")).unwrap();
+        assert!(unassigned.devices[0].openwrt.target.is_none());
+        assert_ne!(empty.device_revision("d"), unassigned.device_revision("d"));
+        assert!(compile(&format!("{base} list omci_wlan '2g:1:legacy'\n")).is_err());
     }
     #[test]
     #[cfg_attr(
@@ -1185,7 +1396,10 @@ mod tests {
             .find(|i| i.kind == ItemKind::PortBinding)
             .unwrap();
         assert!(binding.blocked.is_none());
-        assert_eq!(binding.parameters[0].value, "InternetGatewayDevice.LANDevice.1.WLANConfiguration.2,InternetGatewayDevice.LANDevice.1.WLANConfiguration.6");
+        assert_eq!(
+            binding.parameters[0].value,
+            "InternetGatewayDevice.LANDevice.1.WLANConfiguration.2,InternetGatewayDevice.LANDevice.1.WLANConfiguration.6"
+        );
     }
     #[test]
     fn custom_vlan_service_list_supports_multiple_tokens() {
@@ -1242,9 +1456,13 @@ mod tests {
     #[test]
     fn custom_vlan_service_list_rejects_tr069_and_untagged_internet_is_not_managed() {
         let head = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\n";
-        let tr069 = format!("{head}config network 'n'\n option template 't'\n option vlan '123'\n list service_list 'IPTV,TR069'");
+        let tr069 = format!(
+            "{head}config network 'n'\n option template 't'\n option vlan '123'\n list service_list 'IPTV,TR069'"
+        );
         assert!(compile(&tr069).err().unwrap().contains("TR069"));
-        let untagged = format!("{head}config network 'n'\n option template 't'\n option vlan '0'\n list service_list 'INTERNET'");
+        let untagged = format!(
+            "{head}config network 'n'\n option template 't'\n option vlan '0'\n list service_list 'INTERNET'"
+        );
         assert!(compile(&untagged)
             .err()
             .unwrap()
@@ -1261,7 +1479,7 @@ mod tests {
         ignore = "requires both device contracts"
     )]
     fn wpa2_uses_device_beacon_contract() {
-        let text="config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'h'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\nconfig device 'k'\n option optical_sn 'HWTC12345678'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hwtc-hw'\n option group 'g'\nconfig wifi 'w'\n option template 't'\n option ssid 'test'\n option radio '2g'\n option security 'wpa2-psk'\n option key 'testpassword'";
+        let text = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'h'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\nconfig device 'k'\n option optical_sn 'HWTC12345678'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hwtc-hw'\n option group 'g'\nconfig wifi 'w'\n option template 't'\n option ssid 'test'\n option radio '2g'\n option security 'wpa2-psk'\n option key 'testpassword'";
         let cfg = compile(text).unwrap();
         for d in &cfg.devices {
             let beacon = d.items[0]
@@ -1451,7 +1669,7 @@ mod tests {
         ignore = "requires HWTC ACS adapter"
     )]
     fn enabled_ssid_requires_radio_but_disabled_ssid_does_not_disable_shared_radio() {
-        let text="config device 'd'\n option optical_sn 'HWTC1234ABCD'\n option cwmp_id 'test:hwtc'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hwtc-hw'\nconfig wifi_profile 'a'\n option ssid 'enabled'\n option enabled '1'\nconfig wifi_profile 'b'\n option ssid 'disabled'\n option enabled '0'\nconfig ssid 'a'\n option device 'd'\n option profile 'a'\n option radio '2g'\n option slot '1'\nconfig ssid 'b'\n option device 'd'\n option profile 'b'\n option radio '2g'\n option slot '2'";
+        let text = "config device 'd'\n option optical_sn 'HWTC1234ABCD'\n option cwmp_id 'test:hwtc'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hwtc-hw'\nconfig wifi_profile 'a'\n option ssid 'enabled'\n option enabled '1'\nconfig wifi_profile 'b'\n option ssid 'disabled'\n option enabled '0'\nconfig ssid 'a'\n option device 'd'\n option profile 'a'\n option radio '2g'\n option slot '1'\nconfig ssid 'b'\n option device 'd'\n option profile 'b'\n option radio '2g'\n option slot '2'";
         let text = text
             .replace("config ssid 'a'", "config ssid 'ssid_a'")
             .replace("config ssid 'b'", "config ssid 'ssid_b'");
@@ -1491,7 +1709,7 @@ mod tests {
         ignore = "requires HL202 ACS adapter"
     )]
     fn wlan_cleanup_defaults_to_disable_and_explicit_policy_is_preserved() {
-        let base="config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'";
+        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'";
         assert_eq!(compile(base).unwrap().devices[0].wifi_cleanup, "disable");
         for policy in ["preserve", "disable", "delete"] {
             let text = format!("{base}\n option wifi_cleanup '{policy}'");
@@ -1505,7 +1723,7 @@ mod tests {
         ignore = "requires HL202 ACS adapter"
     )]
     fn group_expansion_keeps_creation_order_and_no_public_indices() {
-        let text="config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\nconfig network 'z'\n option template 't'\n option vlan '100'\n list service_list 'INTERNET'\nconfig network 'a'\n option template 't'\n option vlan '43'\n list service_list 'OTHER'\nconfig wifi 'w5'\n option template 't'\n option ssid 'five'\n option radio '5g'\nconfig wifi 'w2'\n option template 't'\n option ssid 'two'\n option radio '2g'";
+        let text = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT12345678'\n option omci_adapter 'hl202'\n option bootstrap_adapter 'manual-acs'\n option provisioning_adapter 'hl202-cu'\n option group 'g'\nconfig network 'z'\n option template 't'\n option vlan '100'\n list service_list 'INTERNET'\nconfig network 'a'\n option template 't'\n option vlan '43'\n list service_list 'OTHER'\nconfig wifi 'w5'\n option template 't'\n option ssid 'five'\n option radio '5g'\nconfig wifi 'w2'\n option template 't'\n option ssid 'two'\n option radio '2g'";
         let cfg = compile(text).unwrap();
         let d = &cfg.devices[0];
         assert_eq!(

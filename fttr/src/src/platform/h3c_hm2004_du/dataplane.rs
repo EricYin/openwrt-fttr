@@ -166,16 +166,10 @@ fn collect_offload(
             .and_then(|raw| raw.trim().parse::<u16>().ok())
             .and_then(|mask| (id < 16).then(|| mask & (1u16 << id) != 0))
     };
-    let attached = fs::read_to_string(ppe_path).ok().and_then(|raw| {
-        raw.lines().find_map(|line| match line.split_once(':') {
-            Some(("npu_attached", value)) => match value.trim() {
-                "0" => Some(false),
-                "1" => Some(true),
-                _ => None,
-            },
-            _ => None,
-        })
-    });
+    let engine = fs::read_to_string(ppe_path)
+        .ok()
+        .and_then(|raw| crate::platform::openwrt::ppe_config::parse_ppe_engine_config(&raw));
+    let attached = engine.map(|cfg| cfg.attached);
     status.offload.routed_enabled = enabled(mask_path);
     status.offload.bridge_enabled = enabled(bridge_path);
     status.offload.enabled = match (status.offload.routed_enabled, status.offload.bridge_enabled) {
@@ -184,6 +178,7 @@ fn collect_offload(
         _ => None,
     };
     status.offload.engine_attached = attached;
+    status.offload.engine_path = engine.and_then(|cfg| cfg.path);
     for (field, value, path) in [
         (
             "offload_routed_enabled",
@@ -473,6 +468,10 @@ mod tests {
         collect_offload(&mut status, 1, &mask, &bridge, &ppe);
         assert_eq!(status.offload.enabled, Some(true));
         assert_eq!(status.offload.engine_attached, Some(true));
+        assert_eq!(
+            status.offload.engine_path,
+            Some(fttr_api::NpuEnginePath::NpuAttached)
+        );
         assert_eq!(status.offload.forwarding_verified, None);
         assert!(status.measurements["offload_forwarding_proof"]
             .reason
@@ -491,6 +490,14 @@ mod tests {
         collect_offload(&mut status, 1, &mask, &bridge, &ppe);
         assert_eq!(status.offload.enabled, None);
         assert_eq!(status.offload.engine_attached, None);
+        assert_eq!(status.offload.engine_path, None);
+        fs::write(&ppe, "npu_attached: 0\nppe_initialized: 1\n").unwrap();
+        collect_offload(&mut status, 1, &mask, &bridge, &ppe);
+        assert_eq!(status.offload.engine_attached, Some(true));
+        assert_eq!(
+            status.offload.engine_path,
+            Some(fttr_api::NpuEnginePath::CpuDirect)
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }

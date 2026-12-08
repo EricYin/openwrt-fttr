@@ -134,20 +134,19 @@ fn populate_uci_config(status: &mut NpuStatus, config_path: &Path) {
 fn populate_ppe_config(status: &mut NpuStatus, ppe_debug_path: &Path) -> Option<bool> {
     let mut flow_stats_enabled = None;
     if let Ok(ppe_cfg) = fs::read_to_string(ppe_debug_path.join("config")) {
-        status.engine_attached = ppe_cfg.lines().any(|l| l.trim() == "npu_attached: 1");
-        status.engine_valid = ppe_cfg
-            .lines()
-            .any(|l| matches!(l.trim(), "npu_attached: 0" | "npu_attached: 1"));
-        flow_stats_enabled = ppe_cfg.lines().find_map(|l| match l.trim() {
-            "flow_stats_enabled: 0" => Some(false),
-            "flow_stats_enabled: 1" => Some(true),
-            _ => None,
-        });
+        if let Some(engine) =
+            crate::platform::openwrt::ppe_config::parse_ppe_engine_config(&ppe_cfg)
+        {
+            status.engine_valid = true;
+            status.engine_attached = engine.attached;
+            status.engine_path = engine.path;
+            flow_stats_enabled = engine.flow_stats_enabled;
+        }
     }
     if !status.engine_valid {
         status
             .errors
-            .push("PPE config: missing or invalid npu_attached".into());
+            .push("PPE config: missing or invalid ppe_initialized/npu_attached".into());
     }
     flow_stats_enabled
 }
@@ -409,6 +408,43 @@ mod tests {
     }
 
     #[test]
+    fn populate_ppe_config_supports_legacy_npu_and_cpu_direct() {
+        let dir = std::env::temp_dir().join(format!("fttr-ppe-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("config"), "npu_attached: 1\n").unwrap();
+        let mut legacy = new_status(NpuAdmissionModel::PortMask);
+        assert_eq!(populate_ppe_config(&mut legacy, &dir), None);
+        assert!(legacy.engine_valid && legacy.engine_attached);
+        assert_eq!(
+            legacy.engine_path,
+            Some(fttr_api::NpuEnginePath::NpuAttached)
+        );
+
+        fs::write(
+            dir.join("config"),
+            "npu_attached: 0\nppe_initialized: 1\nflow_stats_enabled: 0\n",
+        )
+        .unwrap();
+        let mut cpu_direct = new_status(NpuAdmissionModel::DirectionOnly);
+        assert_eq!(populate_ppe_config(&mut cpu_direct, &dir), Some(false));
+        assert!(cpu_direct.engine_valid && cpu_direct.engine_attached);
+        assert_eq!(
+            cpu_direct.engine_path,
+            Some(fttr_api::NpuEnginePath::CpuDirect)
+        );
+
+        fs::write(dir.join("config"), "npu_attached: 0\nppe_initialized: 0\n").unwrap();
+        let mut detached = new_status(NpuAdmissionModel::DirectionOnly);
+        assert_eq!(populate_ppe_config(&mut detached, &dir), None);
+        assert!(detached.engine_valid && !detached.engine_attached);
+        assert_eq!(detached.engine_path, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unavailable_and_placeholder_counters_are_not_measured_zeroes() {
         assert!(parse_ppe_entry("index state packets bytes").is_none());
         let missing = parse_ppe_entry("00001 BND IPv4 5T orig=a->b").unwrap();
@@ -466,6 +502,7 @@ mod tests {
         assert!(s.supported);
         assert_eq!(s.admission_model, Some(NpuAdmissionModel::PortMask));
         assert!(s.engine_attached);
+        assert_eq!(s.engine_path, Some(fttr_api::NpuEnginePath::NpuAttached));
         assert!(s.bridge_offload_enabled);
         assert_eq!(s.bridge_offload_mask, 14);
         assert_eq!(s.active_ports, vec!["fttr2", "fttr3", "fttr4"]);
@@ -541,6 +578,7 @@ mod tests {
         assert!(s.supported);
         assert_eq!(s.admission_model, Some(NpuAdmissionModel::DirectionOnly));
         assert!(s.engine_valid && s.engine_attached);
+        assert_eq!(s.engine_path, Some(fttr_api::NpuEnginePath::NpuAttached));
         assert!(s.direction_mask_valid);
         assert_eq!(s.direction_mask, 3);
         assert!(!s.mask_valid && !s.routed_mask_valid);
@@ -556,18 +594,47 @@ mod tests {
             "003b0 BND IPv4 5T orig=192.0.2.1:1->192.0.2.2:2 packets=0 bytes=0\n",
         )
         .unwrap();
-        for (config, valid) in [
-            ("npu_attached: 1\n", false),
-            ("npu_attached: 1\nflow_stats_enabled: 0\n", false),
-            ("npu_attached: 1\nflow_stats_enabled: 1\n", true),
+        for (config, valid, expected_path) in [
+            (
+                "npu_attached: 1\n",
+                false,
+                Some(fttr_api::NpuEnginePath::NpuAttached),
+            ),
+            (
+                "npu_attached: 1\nflow_stats_enabled: 0\n",
+                false,
+                Some(fttr_api::NpuEnginePath::NpuAttached),
+            ),
+            (
+                "npu_attached: 1\nflow_stats_enabled: 1\n",
+                true,
+                Some(fttr_api::NpuEnginePath::NpuAttached),
+            ),
+            (
+                "npu_attached: 0\nppe_initialized: 1\nflow_stats_enabled: 0\n",
+                false,
+                Some(fttr_api::NpuEnginePath::CpuDirect),
+            ),
         ] {
             fs::write(ppe_dir.join("config"), config).unwrap();
             let s = status_from_direction_only(&cfg_path, &ppe_dir, &airoha_dir, &net_dir);
+            assert!(s.engine_valid && s.engine_attached);
+            assert_eq!(s.engine_path, expected_path);
             assert!(s.flows_valid);
             assert_eq!(s.bound_entries, 1);
             assert_eq!(s.bound_flows[0].counters_valid, valid);
             assert_eq!(s.counters_valid, valid);
         }
+
+        fs::write(
+            ppe_dir.join("config"),
+            "npu_attached: 0\nppe_initialized: 0\n",
+        )
+        .unwrap();
+        let detached = status_from_direction_only(&cfg_path, &ppe_dir, &airoha_dir, &net_dir);
+        assert!(detached.engine_valid);
+        assert!(!detached.engine_attached);
+        assert_eq!(detached.engine_path, None);
 
         fs::write(airoha_dir.join("fttr_offload_directions"), "9\n").unwrap();
         let bad = status_from_direction_only(&cfg_path, &ppe_dir, &airoha_dir, &net_dir);

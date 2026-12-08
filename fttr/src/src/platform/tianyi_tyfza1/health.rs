@@ -98,6 +98,12 @@ pub(super) fn watch(
                     };
                     let _ = request.reply.send(result);
                 }
+                inventory::WorkerRequest::OmciMailbox(request) => {
+                    let _ = request.reply.send(Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "OMCI mailbox is unavailable on this platform",
+                    )));
+                }
             }
             next_get = Instant::now();
         }

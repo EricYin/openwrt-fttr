@@ -1,4 +1,4 @@
-use fttr_api::{Availability, ConfigCheckReply, NpuStatus, NPU_STATUS};
+use fttr_api::{Availability, ConfigCheckReply, NpuEnginePath, NpuStatus, NPU_STATUS};
 use serde_json::json;
 
 #[test]
@@ -21,11 +21,13 @@ fn npu_json_numbers_and_exact_strings_keep_the_existing_wire_format() {
     let status = NpuStatus {
         total_packets: 9_007_199_254_740_993,
         total_packets_exact: "9007199254740993".into(),
+        engine_path: Some(NpuEnginePath::CpuDirect),
         ..Default::default()
     };
     let wire = serde_json::to_value(&status).unwrap();
     assert_eq!(wire["total_packets"].as_u64(), Some(9_007_199_254_740_993));
     assert_eq!(wire["total_packets_exact"], "9007199254740993");
+    assert_eq!(wire["engine_path"], "cpu_direct");
     assert_eq!(serde_json::from_value::<NpuStatus>(wire).unwrap(), status);
     assert_eq!(NPU_STATUS.availability, Availability::Npu);
 }
