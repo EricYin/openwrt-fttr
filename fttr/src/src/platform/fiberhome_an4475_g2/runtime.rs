@@ -2657,6 +2657,10 @@ async fn run_async(platform: PlatformContext) {
     crate::acs::shutdown();
     #[cfg(feature = "npu")]
     npu.stop();
+    // Signal fsl_thread and downstream network worker before joining Tokio
+    // shutdown so hardware quiesce does not wait behind async task drain.
+    stopping.store(true, Ordering::Release);
+    network::wake();
     crate::runtime::request_stop();
     let optical =
         crate::runtime::spawn_blocking(move || shutdown_client.request(OpticalCommand::Shutdown));
@@ -2668,12 +2672,13 @@ async fn run_async(platform: PlatformContext) {
         Ok(Ok(Ok(_))) => (),
         result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
     }
-    // Defensive: the optical client usually set this before dispatching Shutdown;
-    // keep the store so the fsl loop also stops when the client never got through.
-    stopping.store(true, Ordering::Release);
-    network::wake();
     if let Some(handle) = fsl_thread {
         let _ = handle.join();
+    }
+    if !restart && !crate::runtime::is_restart_shutdown() {
+        if let Err(error) = super::vport::remove_ports() {
+            eprintln!("[-] Shutdown VPORT removal: {error}");
+        }
     }
     if restart {
         std::process::exit(1);

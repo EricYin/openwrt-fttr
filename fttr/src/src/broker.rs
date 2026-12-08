@@ -201,7 +201,8 @@ fn admit_lan_peer_with(
 }
 
 fn extract_exact_mac(segment: &str) -> Option<String> {
-    if segment.is_empty() || segment.contains(['/', '\\', '+', '#', '\0']) || segment.contains("..") {
+    if segment.is_empty() || segment.contains(['/', '\\', '+', '#', '\0']) || segment.contains("..")
+    {
         return None;
     }
     crate::mqtt_identity::normalize_target(segment)
@@ -439,7 +440,10 @@ async fn proxy_lan_connection(
                         eprintln!("[!] LAN MQTT guard closed {peer_addr}: oversized CONNECT");
                         break;
                     }
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, frame_len, deadline).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, deadline).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
                     let body = &buf[header.fixed_header_len..frame_len];
@@ -460,19 +464,26 @@ async fn proxy_lan_connection(
                         break;
                     }
                     let topic_len_end = header.fixed_header_len + 2;
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, topic_len_end, None).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, topic_len_end, None).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
-                    let topic_len =
-                        u16::from_be_bytes([buf[header.fixed_header_len], buf[header.fixed_header_len + 1]])
-                            as usize;
+                    let topic_len = u16::from_be_bytes([
+                        buf[header.fixed_header_len],
+                        buf[header.fixed_header_len + 1],
+                    ]) as usize;
                     let min_remaining = 2 + topic_len + if qos > 0 { 2 } else { 0 };
                     if header.remaining_len < min_remaining {
                         eprintln!("[!] LAN MQTT guard closed {peer_addr}: truncated PUBLISH topic");
                         break;
                     }
                     let topic_end = topic_len_end + topic_len;
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, topic_end, None).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, topic_end, None).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
                     let Ok(topic) = std::str::from_utf8(&buf[topic_len_end..topic_end]) else {
@@ -520,7 +531,10 @@ async fn proxy_lan_connection(
                         eprintln!("[!] LAN MQTT guard closed {peer_addr}: invalid SUBSCRIBE");
                         break;
                     }
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, frame_len, None).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
                     let body = &buf[header.fixed_header_len..frame_len];
@@ -540,7 +554,10 @@ async fn proxy_lan_connection(
                     {
                         break;
                     }
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, frame_len, None).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
                     if upstream_tx.write_all(&buf[..frame_len]).await.is_err() {
@@ -555,7 +572,10 @@ async fn proxy_lan_connection(
                     if header.remaining_len != 2 {
                         break;
                     }
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, frame_len, None).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
                     if upstream_tx.write_all(&buf[..frame_len]).await.is_err() {
@@ -567,7 +587,10 @@ async fn proxy_lan_connection(
                     if header.remaining_len != 0 {
                         break;
                     }
-                    if !matches!(read_into_buf(&mut client_rx, &mut buf, frame_len, None).await, Ok(true)) {
+                    if !matches!(
+                        read_into_buf(&mut client_rx, &mut buf, frame_len, None).await,
+                        Ok(true)
+                    ) {
                         break;
                     }
                     if upstream_tx.write_all(&buf[..frame_len]).await.is_err() {
@@ -615,7 +638,9 @@ fn spawn_lan_guard(
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    return Err(format!("LAN MQTT guard accept failed on {listen_addr}: {error}"));
+                    return Err(format!(
+                        "LAN MQTT guard accept failed on {listen_addr}: {error}"
+                    ));
                 }
             };
             let peer_ip = match peer_addr {
@@ -678,8 +703,10 @@ impl EmbeddedBroker {
         {
             return Err("MQTT requires explicit IPv4 listeners and nonzero ports".into());
         }
-        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            addresses.iter().copied().partition(|a| a.ip().is_loopback());
+        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) = addresses
+            .iter()
+            .copied()
+            .partition(|a| a.ip().is_loopback());
         if broker_addrs.is_empty() {
             return Err("MQTT requires a loopback listener alongside any LAN listener".into());
         }

@@ -94,7 +94,10 @@ fn open_verified_private_dir(path: &Path, enforce_mode: bool) -> io::Result<fs::
     } else if (st.st_mode & 0o0077) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("runtime directory {} has group/world permissions", path.display()),
+            format!(
+                "runtime directory {} has group/world permissions",
+                path.display()
+            ),
         ));
     }
     Ok(dir)
@@ -172,9 +175,9 @@ pub fn send_ipc_command(cmd: &str) -> io::Result<String> {
 }
 
 fn write_status_file_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "status file has no parent")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "status file has no parent"))?;
     let base = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -294,7 +297,11 @@ mod tests {
 
         let listener = create_socket_listener_at(&sock_path).unwrap();
         assert_eq!(
-            fs::symlink_metadata(&sock_dir).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&sock_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
         assert_eq!(

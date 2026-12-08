@@ -11,7 +11,8 @@ use super::{
     fpga::{self, FpgaGeneration},
     RESOURCES,
 };
-use crate::platform::openwrt::command::run_sync;
+use crate::platform::openwrt::command::{run_ip_batch, run_sync};
+use crate::platform::openwrt::network::remove_downstream_receipts;
 use std::{
     fs, io,
     os::unix::fs::MetadataExt,
@@ -484,6 +485,49 @@ pub fn bring_all_ports_down() -> io::Result<()> {
     } else {
         Err(io::Error::other(errors.join("; ")))
     }
+}
+
+pub fn remove_ports() -> io::Result<()> {
+    let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = fpga::active_generation();
+    let mut commands = Vec::new();
+    let mut deleted = Vec::new();
+    for entry in RESOURCES.allocations {
+        let Some(iface) = entry.interface else {
+            continue;
+        };
+        if !Path::new(&format!("/sys/class/net/{iface}")).exists() {
+            continue;
+        }
+        let (parent, vid) = expected_inner_binding(entry.onu_id, generation);
+        if verify_existing_inner(iface, &parent, vid).is_ok() {
+            commands.push(format!("link del dev {iface}"));
+            deleted.push(iface);
+        }
+    }
+    if matches!(
+        generation,
+        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic
+    ) {
+        for entry in RESOURCES.allocations {
+            if entry.interface.is_none() {
+                continue;
+            }
+            let outer = outer_iface_name(entry.onu_id);
+            if !Path::new(&format!("/sys/class/net/{outer}")).exists() {
+                continue;
+            }
+            let svid = outer_vid(entry.onu_id);
+            if read_proc_vlan_or_conflict(&outer, NNI_IFACE, svid)
+                .is_ok_and(|vlan| matching_proc_vlan(&vlan, &outer, NNI_IFACE, svid))
+            {
+                commands.push(format!("link del dev {outer}"));
+            }
+        }
+    }
+    let result = run_ip_batch(&commands, COMMAND_TIMEOUT);
+    remove_downstream_receipts(&deleted);
+    result
 }
 
 #[cfg(test)]

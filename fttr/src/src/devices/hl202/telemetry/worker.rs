@@ -137,10 +137,9 @@ impl Archive {
 }
 
 fn save(dir: &Path, payload: &[u8]) -> io::Result<()> {
-    let name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing telemetry source name"))?;
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing telemetry source name")
+    })?;
     validate_subdev_name(name)?;
     if let Some(parent) = dir.parent() {
         crate::ipc::ensure_private_dir(parent)?;
@@ -199,7 +198,15 @@ fn warm_seed_archive_rejects_traversal_names_and_symlink_directories() {
     ));
     fs::create_dir_all(&root).unwrap();
     let mut archive = Archive::open(&root).unwrap();
-    for bad in ["", ".", "..", "../escape", "02/00", "02:00:00:00:00:01", "a.b"] {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "02/00",
+        "02:00:00:00:00:01",
+        "a.b",
+    ] {
         assert!(archive.save(bad, b"data", 1).is_err(), "accepted {bad}");
     }
     let outside = root.join("outside");

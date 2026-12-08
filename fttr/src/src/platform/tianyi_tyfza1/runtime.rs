@@ -420,7 +420,11 @@ impl Drop for StagedTempFile {
     }
 }
 
-fn create_private_staging_file(dir: &Path, prefix: &str, suffix: &str) -> io::Result<(fs::File, StagedTempFile)> {
+fn create_private_staging_file(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> io::Result<(fs::File, StagedTempFile)> {
     use std::os::unix::fs::OpenOptionsExt;
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1094,6 +1098,7 @@ fn parse_rtl9617c_fe_state(
         routed_enabled: Some(available && enabled && prepared),
         bridge_enabled: Some(l2fe_bridge || bridge_flows > 0),
         engine_attached: Some(available && prepared),
+        engine_path: None,
         forwarding_verified: fttr_hw_flows.map(|count| count > 0),
     }
 }
@@ -1901,6 +1906,11 @@ async fn run_async(platform: PlatformContext) {
     stopping.store(true, Ordering::Release);
     network::wake();
     let _ = cane_thread.join();
+    if exit_code == 0 && !crate::runtime::is_restart_shutdown() {
+        if let Err(error) = vport::remove_ports() {
+            eprintln!("[-] Shutdown VPORT removal: {error}");
+        }
+    }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
     drop(lifetime);
@@ -1935,10 +1945,7 @@ mod tests {
     fn private_staging_file_is_0600_unique_and_cleaned_up_on_drop() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "fttr-cane-stage-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("fttr-cane-stage-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let staged_path = {
             let (mut file, staged) =
