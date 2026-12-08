@@ -2651,14 +2651,10 @@ async fn run_async(platform: PlatformContext) {
             false
         }
     };
-    crate::controller::mqtt_bridge::shutdown();
-    crate::controller::acs_bridge::shutdown();
-    #[cfg(feature = "acs")]
-    crate::acs::shutdown();
-    #[cfg(feature = "npu")]
-    npu.stop();
     // Signal fsl_thread and downstream network worker before joining Tokio
     // shutdown so hardware quiesce does not wait behind async task drain.
+    #[cfg(feature = "npu")]
+    npu.stop();
     stopping.store(true, Ordering::Release);
     network::wake();
     crate::runtime::request_stop();
@@ -2673,8 +2669,16 @@ async fn run_async(platform: PlatformContext) {
         result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
     }
     if let Some(handle) = fsl_thread {
-        let _ = handle.join();
+        let join_handle = crate::runtime::spawn_blocking(move || handle.join());
+        match tokio::time::timeout(Duration::from_secs(4), join_handle).await {
+            Ok(Ok(Ok(()))) => (),
+            result => eprintln!("[-] FSL runtime thread did not join cleanly: {result:?}"),
+        }
     }
+    crate::controller::mqtt_bridge::shutdown();
+    crate::controller::acs_bridge::shutdown();
+    #[cfg(feature = "acs")]
+    crate::acs::shutdown();
     if !restart && !crate::runtime::is_restart_shutdown() {
         if let Err(error) = super::vport::remove_ports() {
             eprintln!("[-] Shutdown VPORT removal: {error}");
