@@ -196,7 +196,8 @@ fn admit_lan_peer_with(
 }
 
 fn extract_exact_mac(segment: &str) -> Option<String> {
-    if segment.is_empty() || segment.contains(['/', '\\', '+', '#', '\0']) || segment.contains("..") {
+    if segment.is_empty() || segment.contains(['/', '\\', '+', '#', '\0']) || segment.contains("..")
+    {
         return None;
     }
     crate::mqtt_identity::normalize_target(segment)
@@ -276,8 +277,10 @@ fn lan_idle_timeout_for_keep_alive(keep_alive_secs: u16) -> Duration {
         return LAN_DEFAULT_IDLE_TIMEOUT;
     }
     // MQTT 3.1.1 §3.1.2.10 specifies 1.5x Keep Alive, clamped to avoid DoS pinning.
-    let secs = (u64::from(keep_alive_secs).saturating_mul(3) / 2)
-        .clamp(LAN_MIN_IDLE_TIMEOUT.as_secs(), LAN_MAX_IDLE_TIMEOUT.as_secs());
+    let secs = (u64::from(keep_alive_secs).saturating_mul(3) / 2).clamp(
+        LAN_MIN_IDLE_TIMEOUT.as_secs(),
+        LAN_MAX_IDLE_TIMEOUT.as_secs(),
+    );
     Duration::from_secs(secs)
 }
 
@@ -450,17 +453,21 @@ async fn proxy_lan_connection_with_timeouts(
             } else {
                 Some(connect_deadline)
             };
-            let header =
-                match read_fixed_header(&mut client_rx, &mut buf, first_byte_deadline, frame_timeout)
-                    .await
-                {
-                    Ok(Some(header)) => header,
-                    Ok(None) => break,
-                    Err(reason) => {
-                        eprintln!("[!] LAN MQTT guard closed {peer_addr}: {reason}");
-                        break;
-                    }
-                };
+            let header = match read_fixed_header(
+                &mut client_rx,
+                &mut buf,
+                first_byte_deadline,
+                frame_timeout,
+            )
+            .await
+            {
+                Ok(Some(header)) => header,
+                Ok(None) => break,
+                Err(reason) => {
+                    eprintln!("[!] LAN MQTT guard closed {peer_addr}: {reason}");
+                    break;
+                }
+            };
             let Ok(packet_type) = header.packet_type() else {
                 eprintln!("[!] LAN MQTT guard closed {peer_addr}: invalid packet type");
                 break;
@@ -493,7 +500,8 @@ async fn proxy_lan_connection_with_timeouts(
                         break;
                     }
                     let body = &buf[header.fixed_header_len..frame_len];
-                    let keep_alive = match validate_connect_packet(body, &admission, &health_topic) {
+                    let keep_alive = match validate_connect_packet(body, &admission, &health_topic)
+                    {
                         Ok(ka) => ka,
                         Err(reason) => {
                             eprintln!("[!] LAN MQTT guard blocked {peer_addr}: {reason}");
@@ -515,14 +523,16 @@ async fn proxy_lan_connection_with_timeouts(
                     }
                     let topic_len_end = header.fixed_header_len + 2;
                     if !matches!(
-                        read_into_buf(&mut client_rx, &mut buf, topic_len_end, frame_deadline).await,
+                        read_into_buf(&mut client_rx, &mut buf, topic_len_end, frame_deadline)
+                            .await,
                         Ok(true)
                     ) {
                         break;
                     }
-                    let topic_len =
-                        u16::from_be_bytes([buf[header.fixed_header_len], buf[header.fixed_header_len + 1]])
-                            as usize;
+                    let topic_len = u16::from_be_bytes([
+                        buf[header.fixed_header_len],
+                        buf[header.fixed_header_len + 1],
+                    ]) as usize;
                     let min_remaining = 2 + topic_len + if qos > 0 { 2 } else { 0 };
                     if header.remaining_len < min_remaining {
                         eprintln!("[!] LAN MQTT guard closed {peer_addr}: truncated PUBLISH topic");
@@ -691,7 +701,9 @@ fn spawn_lan_guard(
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    return Err(format!("LAN MQTT guard accept failed on {listen_addr}: {error}"));
+                    return Err(format!(
+                        "LAN MQTT guard accept failed on {listen_addr}: {error}"
+                    ));
                 }
             };
             let peer_ip = match peer_addr {
@@ -753,8 +765,10 @@ impl EmbeddedBroker {
         {
             return Err("MQTT requires explicit IPv4 listeners and nonzero ports".into());
         }
-        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            addresses.iter().copied().partition(|a| a.ip().is_loopback());
+        let (broker_addrs, lan_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) = addresses
+            .iter()
+            .copied()
+            .partition(|a| a.ip().is_loopback());
         if broker_addrs.is_empty() {
             return Err("MQTT requires a loopback listener alongside any LAN listener".into());
         }
