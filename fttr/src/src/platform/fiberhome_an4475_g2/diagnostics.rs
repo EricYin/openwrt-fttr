@@ -183,6 +183,7 @@ pub(crate) fn read_pon_stats<B: Bus>(
         ("overhead_2p5", 0x21b, 3),
         ("ploam_burst0", 0x429, 6),
         ("ploam_burst1", 0x42f, 6),
+        ("sn_request", 0x606, 2),
     ] {
         phy_cfg.insert(
             name.to_string(),
