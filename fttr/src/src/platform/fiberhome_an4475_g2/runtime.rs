@@ -23,7 +23,10 @@ use crate::{
     },
     pon_engine::{
         omci::{session::OmciTransport, wire::BaselineFrame},
-        ploam::{PloamFrame, PLOAM_UPSTREAM_PASSWORD},
+        ploam::{
+            PloamFrame, PLOAM_EXTENDED_BURST_LENGTH, PLOAM_UPSTREAM_OVERHEAD,
+            PLOAM_UPSTREAM_PASSWORD,
+        },
         PonEngine,
     },
 };
@@ -47,6 +50,25 @@ const NNI_INTERFACE: &str = "fttr0";
 const SERIAL_NUMBER_ONU_MSG_ID: u8 = 1;
 const PLOAM_MSG_DYING_GASP: u8 = 3;
 const PLOAM_POLL_BUDGET: usize = 16;
+const GPON_SYM_BROADCAST_ONU_ID: u8 = 0xFE;
+const GPON_SYM_DISCOVERY_REPEATS: usize = 3;
+
+/// Builds the `Upstream_Overhead` and `Extended_Burst_Length` pair for `GPON_SYM` (`0xFE`) ONUs.
+/// Values match `GPON_OVERHEAD_2P5_CFG@0x21b` and `GPON_EXTEND_BURST_2P5_CFG@0x21e`.
+fn gpon_sym_discovery_frames() -> [PloamFrame; 2] {
+    [
+        PloamFrame::new(
+            GPON_SYM_BROADCAST_ONU_ID,
+            PLOAM_UPSTREAM_OVERHEAD,
+            [0x20, 0x00, 0x00, 0xAA, 0xAB, 0x59, 0x83, 0x20, 0x00, 0x00],
+        ),
+        PloamFrame::new(
+            GPON_SYM_BROADCAST_ONU_ID,
+            PLOAM_EXTENDED_BURST_LENGTH,
+            [80, 80, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+    ]
+}
 
 fn cleanup_retired_onu(session: &mut FslOltSession<Device>, id: u8) -> io::Result<()> {
     let res = super::active_resources().onu(id)?;
@@ -2156,6 +2178,11 @@ async fn run_async(platform: PlatformContext) {
             let mut next_health_check = Instant::now();
             let mut poll_failures = 0u8;
             let mut control_failures = 0u8;
+            // Periodic GPON_SYM (0xFE) Upstream_Overhead + Extended_Burst_Length
+            // broadcast: AN4475 hardware BMP only sends 0xFF overhead, which ZTE
+            // MODE_GPON_SYN (0x4000) ONUs drop in O2/O3.
+            let mut next_sym_discovery_broadcast = Instant::now();
+            let mut sym_discovery_broadcasts = 0usize;
             while permanent_fault.is_none() && !stopping_loop.load(Ordering::Acquire) {
                 let mut fault = match with_session(|session| Ok(session_fault(session))) {
                     Ok(reason) => reason.map(str::to_owned),
@@ -2243,6 +2270,17 @@ async fn run_async(platform: PlatformContext) {
                     continue;
                 }
 
+                if Instant::now() >= next_sym_discovery_broadcast {
+                    next_sym_discovery_broadcast = Instant::now() + Duration::from_secs(2);
+                    for frame in gpon_sym_discovery_frames() {
+                        for _ in 0..GPON_SYM_DISCOVERY_REPEATS {
+                            if send_ploam(&frame, None).is_ok() {
+                                sym_discovery_broadcasts += 1;
+                            }
+                        }
+                    }
+                }
+
                 let run_timeouts = last_timeout_check.elapsed() >= Duration::from_secs(1);
                 let poll_result = with_session(|session| {
                     require_usable(session)?;
@@ -2264,15 +2302,20 @@ async fn run_async(platform: PlatformContext) {
                                 eprintln!("[-] FSL RX snapshot failed: {error}");
                             }
                         }
-                        if observation_first || observation_counts != (0, 0, 0, 0) {
+                        if observation_first
+                            || observation_counts != (0, 0, 0, 0)
+                            || sym_discovery_broadcasts > 0
+                        {
                             println!(
-                                "[*] FSL poll 30s: interrupts={} ploam={} flagged={} omci={}",
+                                "[*] FSL poll 30s: interrupts={} ploam={} flagged={} omci={} sym_discovery={}",
                                 observation_counts.0,
                                 observation_counts.1,
                                 observation_counts.2,
-                                observation_counts.3
+                                observation_counts.3,
+                                sym_discovery_broadcasts
                             );
                         }
+                        sym_discovery_broadcasts = 0;
                         observation_first = false;
                         observation_start = Instant::now();
                         observation_counts = (0, 0, 0, 0);
@@ -2757,5 +2800,22 @@ mod init_recovery_tests {
             .contains("lost the TX bit"),
             true
         );
+    }
+
+    #[test]
+    fn gpon_sym_discovery_frames_use_0xfe_and_stock_2p5_overhead() {
+        let [overhead, ext_burst] = gpon_sym_discovery_frames();
+        assert_eq!(overhead.onu_id, 0xFE);
+        assert_eq!(overhead.message_id, PLOAM_UPSTREAM_OVERHEAD);
+        assert_eq!(
+            overhead.payload,
+            [0x20, 0x00, 0x00, 0xAA, 0xAB, 0x59, 0x83, 0x20, 0x00, 0x00]
+        );
+        // Must keep bit6 (0x40) clear, matching G7715V5 and passing zteGponPonMngOverheadMsg via onuId=0xFE.
+        assert_eq!(overhead.payload[7] & 0x40, 0);
+
+        assert_eq!(ext_burst.onu_id, 0xFE);
+        assert_eq!(ext_burst.message_id, PLOAM_EXTENDED_BURST_LENGTH);
+        assert_eq!(ext_burst.payload, [80, 80, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
