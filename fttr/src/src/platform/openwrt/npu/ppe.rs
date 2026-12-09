@@ -361,8 +361,7 @@ pub fn status_from_direction_only(
 
     if status.direction_mask_valid && status.direction_mask != 0 && status.config_valid {
         let ports = discover_live_bridge_ports(net_path, &status.bridge);
-        let min_ports = if status.direction_mask & 3 != 0 { 1 } else { 2 };
-        if ports.len() >= min_ports {
+        if !ports.is_empty() {
             status.active_ports = ports;
         }
     }
