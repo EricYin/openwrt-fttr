@@ -210,6 +210,14 @@ pub struct SyncGroup {
     pub template: String,
 }
 
+#[derive(Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ConfigCandidateRequest {
+    /// JSON-encoded ordered sections. Option values are scalars or ordered lists.
+    pub candidate: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[serde(untagged, deny_unknown_fields)]

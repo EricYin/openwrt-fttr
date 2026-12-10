@@ -109,6 +109,12 @@ impl Handlers {
         serde_json::from_str(&crate::provisioning::control("{\"op\":\"check\"}"))
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
+    fn config_check_candidate(
+        &self,
+        request: ConfigCandidateRequest,
+    ) -> Result<ConfigCheckReply, i32> {
+        Ok(crate::provisioning::check_candidate(request))
+    }
     fn config_reload(&self, _: EmptyRequest) -> Result<ConfigReloadReply, i32> {
         serde_json::from_str(&crate::provisioning::control("{\"op\":\"reload\"}"))
             .map_err(|_| UBUS_ERROR_INTERNAL)

@@ -32,7 +32,7 @@ use controller::RPC;
 pub(crate) use controller::{
     allows_generic_bridge, configured_omci_adapter, management_desired, management_result,
 };
-pub use controller::{control, snapshot, start};
+pub use controller::{check_candidate, control, snapshot, start};
 pub(crate) use policy::contains_service_token;
 #[cfg(feature = "acs")]
 pub(crate) use policy::{owns_business_wan, protected_wan_parent};

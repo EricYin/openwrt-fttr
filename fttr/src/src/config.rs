@@ -101,6 +101,81 @@ impl Drop for UciSession {
 }
 
 impl View {
+    /// Read a structured UCI candidate without interpreting text as shell/UCI
+    /// syntax or loading anything from the caller's file system or delta path.
+    pub(crate) fn candidate(json: &str) -> Result<Self, String> {
+        use serde::Deserialize;
+        use std::collections::BTreeMap;
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Scalar(String),
+            List(Vec<String>),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Row {
+            kind: String,
+            name: String,
+            options: BTreeMap<String, Value>,
+        }
+
+        fn identifier(s: &str) -> bool {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+
+        fn option(key: &str, value: String, is_list: bool) -> Result<OptionEntry, String> {
+            if value.contains(['\0', '\n', '\r']) {
+                return Err("unsupported multiline or NUL UCI option value".into());
+            }
+            Ok(OptionEntry {
+                key: key.into(),
+                value,
+                is_list,
+            })
+        }
+
+        // Bounded because the compiler runs synchronously on the ubus thread.
+        if json.len() > 64 * 1024 {
+            return Err("FTTR candidate is too large".into());
+        }
+        let rows: Vec<Row> = serde_json::from_str(json).map_err(|_| "invalid FTTR candidate")?;
+        let mut sections = Vec::with_capacity(rows.len());
+        let mut names = std::collections::HashSet::new();
+        for row in rows {
+            if !identifier(&row.kind) || !identifier(&row.name) {
+                return Err("invalid UCI section name or type".into());
+            }
+            if !names.insert(row.name.clone()) {
+                return Err("duplicate UCI section in FTTR candidate".into());
+            }
+            let mut options = Vec::new();
+            for (key, value) in row.options {
+                if !identifier(&key) {
+                    return Err("invalid UCI option name".into());
+                }
+                match value {
+                    Value::Scalar(value) => options.push(option(&key, value, false)?),
+                    Value::List(values) if values.is_empty() => return Err("empty UCI list".into()),
+                    Value::List(values) => {
+                        for value in values {
+                            options.push(option(&key, value, true)?);
+                        }
+                    }
+                }
+            }
+            sections.push(Section {
+                kind: row.kind,
+                name: Some(row.name),
+                options,
+            });
+        }
+        Ok(Self { sections })
+    }
+
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
         let mut sections: Vec<Section> = Vec::new();
         for line in text.lines() {
@@ -195,6 +270,41 @@ pub(crate) fn words(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_preserves_order_lists_and_scalar_shape() {
+        let view = View::candidate(
+            r#"[
+            {"kind":"wifi","name":"z_wifi","options":{"enabled":"","ssid":"Test 'SSID'"}},
+            {"kind":"network","name":"a_net","options":{"ssid":["z_wifi","other"],"vlan":"100"}}
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(view.sections[0].name.as_deref(), Some("z_wifi"));
+        assert_eq!(view.option("z_wifi", "enabled").as_deref(), Some(""));
+        assert_eq!(
+            view.option("z_wifi", "ssid").as_deref(),
+            Some("Test 'SSID'")
+        );
+        assert_eq!(
+            view.sections[1]
+                .options
+                .iter()
+                .filter(|item| item.is_list)
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            ["z_wifi", "other"]
+        );
+        for json in [
+            r#"[{"kind":"wifi","name":"w","options":{"ssid":[]}}]"#,
+            r#"[{"kind":"wifi","name":"w","options":{"ssid":true}}]"#,
+            r#"[{"kind":"wifi","name":"w","options":{"ssid":"line\nbreak"}}]"#,
+            r#"[{"kind":"wifi","name":"w","options":{}},{"kind":"device","name":"w","options":{}}]"#,
+            r#"[{"kind":"wifi","name":"@wifi[0]","options":{}}]"#,
+        ] {
+            assert!(View::candidate(json).is_err());
+        }
+    }
 
     #[test]
     fn export_preserves_order_lists_empty_values_and_quotes() {

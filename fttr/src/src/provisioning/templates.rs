@@ -868,6 +868,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn candidate_and_committed_libuci_share_template_compilation() {
+        let text = "config template 't'\nconfig wifi 'z'\n option template 't'\n option radio '2g'\n option ssid 'Test Wi-Fi'\nconfig network 'n'\n option template 't'\n option vlan '100'\n list service_list 'OTHER'\n list service_list 'INTERNET'\n list ssid 'z'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'TESTabcdef01'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n";
+        let json = r#"[
+          {"kind":"template","name":"t","options":{}},
+          {"kind":"wifi","name":"z","options":{"template":"t","radio":"2g","ssid":"Test Wi-Fi"}},
+          {"kind":"network","name":"n","options":{"template":"t","vlan":"100","service_list":["OTHER","INTERNET"],"ssid":["z"]}},
+          {"kind":"group","name":"g","options":{"template":"t"}},
+          {"kind":"device","name":"d","options":{"optical_sn":"TESTabcdef01","omci_adapter":"generic","bootstrap_adapter":"none","provisioning_adapter":"none","group":"g"}}
+        ]"#;
+        let path =
+            std::env::temp_dir().join(format!("fttr-candidate-parity-{}", std::process::id()));
+        let compile_committed = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let view = crate::config::committed(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            compile_view(&view)
+        };
+        let compile_candidate =
+            |json: &str| compile_view(&crate::config::View::candidate(json).unwrap());
+        let committed = compile_committed(text).unwrap();
+        let candidate = compile_candidate(json).unwrap();
+        assert_eq!(candidate.revision, committed.revision);
+        assert_eq!(candidate.device_revisions, committed.device_revisions);
+
+        let committed = compile_committed(&text.replace("list ssid 'z'", "list ssid 'missing'"));
+        let candidate = compile_candidate(&json.replace(r#"["z"]"#, r#"["missing"]"#));
+        assert_eq!(candidate.err().unwrap(), committed.err().unwrap());
+    }
+
+    #[test]
     fn fiberhome_count_and_pins_are_strict_and_redacted() {
         let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'TESTabcdef01'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n option onu_id '31'\n";
         assert_eq!(super::compile(base).unwrap().fiberhome_onu_count, None);

@@ -811,6 +811,24 @@ impl Controller {
     }
 }
 
+fn checked_config(cfg: Config) -> Result<fttr_api::ConfigCheckReply, String> {
+    if let Some(resources) = controller().lock().unwrap().resources {
+        lifecycle::validate_desired_pins(resources, &cfg)?;
+    }
+    Ok(fttr_api::ConfigCheckReply::Valid {
+        valid: true,
+        revision: cfg.revision,
+        devices: cfg.devices.len(),
+    })
+}
+
+pub fn check_candidate(request: fttr_api::ConfigCandidateRequest) -> fttr_api::ConfigCheckReply {
+    let result = crate::config::View::candidate(&request.candidate)
+        .and_then(|view| super::templates::compile_view(&view))
+        .and_then(checked_config);
+    result.unwrap_or_else(|error| fttr_api::ConfigCheckReply::Invalid { error })
+}
+
 pub fn control(request: &str) -> String {
     let mut changed = false;
     let reply = (|| -> Result<Value, String> {
@@ -833,11 +851,8 @@ pub fn control(request: &str) -> String {
         );
         match v["op"].as_str().unwrap_or("") {
             "check" => {
-                let cfg = config::load()?;
-                if let Some(resources) = controller().lock().unwrap().resources {
-                    lifecycle::validate_desired_pins(resources, &cfg)?;
-                }
-                Ok(json!({"valid":true,"revision":cfg.revision,"devices":cfg.devices.len()}))
+                let reply = checked_config(config::load()?)?;
+                Ok(json!(reply))
             }
             "reload" => {
                 let mut c = controller().lock().unwrap();

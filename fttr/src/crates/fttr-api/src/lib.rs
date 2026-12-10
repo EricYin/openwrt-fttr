@@ -247,6 +247,7 @@ macro_rules! fttr_methods {
             GET_TOPOLOGY_CLIENTS, get_topology_clients, getTopologyClients, TopologyClientsRequest, TopologyClientsReply, Read, Always, [node_id, snapshot_id, cursor, limit];
             GET_SYNC, get_sync, getSync, EmptyRequest, SyncStatusReply, Read, Always, [];
             CONFIG_CHECK, config_check, configCheck, EmptyRequest, ConfigCheckReply, Read, Always, [];
+            CONFIG_CHECK_CANDIDATE, config_check_candidate, configCheckCandidate, ConfigCandidateRequest, ConfigCheckReply, Write, Always, [candidate];
             NPU_STATUS, npu_status, npuStatus, EmptyRequest, NpuStatus, Read, Npu, [];
             CONFIG_RELOAD, config_reload, configReload, EmptyRequest, ConfigReloadReply, Write, Always, [];
             RESTART_SERVICE, restart_service, restartService, EmptyRequest, RestartReply, Write, Always, [];
