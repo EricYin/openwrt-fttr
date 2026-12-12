@@ -149,14 +149,26 @@ pub(super) fn compile(
             )?,
         });
     }
-    if graph
-        .wlans
-        .iter()
-        .any(|w| w.enabled && !bound_wlans.contains(&w.id))
-    {
-        return Err("enabled WLAN must be bound to an L2 service".into());
-    }
     graph.wlans.sort_by_key(|w| w.id);
     graph.networks.sort_by_key(|n| n.id);
     Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enabled_wlan_may_use_default_network() {
+        let mut wifi = config::Section {
+            kind: "wifi".into(),
+            ..Default::default()
+        };
+        wifi.options.insert("template".into(), vec!["home".into()]);
+        wifi.options.insert("radio".into(), vec!["2g".into()]);
+        let rows = vec![("wifi_test".into(), wifi)];
+        let target = compile(&rows, "home").ok().unwrap();
+        assert!(target.wlans[0].enabled);
+        assert!(target.networks.is_empty());
+    }
 }

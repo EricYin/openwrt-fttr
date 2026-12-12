@@ -478,20 +478,31 @@ impl<'a> Planner<'a> {
             .ok_or_else(|| {
                 io::Error::other(format!("V0 radio {band} is unavailable or ambiguous"))
             })?;
+        let default_network = locator_id(
+            Package::Network as u8,
+            "interface",
+            Source::Named as u8,
+            "lan",
+        );
+        if network.is_none()
+            && !self
+                .inventory
+                .objects
+                .iter()
+                .any(|o| o.id == default_network)
+        {
+            return Err(invalid("V0 default LAN interface is unavailable"));
+        }
         let mut fields = BTreeMap::from([
             ("mode", Text("ap")),
             ("device", Reference(radio.id)),
             ("ssid", Text(wlan.ssid.as_str())),
             ("disabled", Boolean(!wlan.enabled)),
             ("hidden", Boolean(!wlan.broadcast)),
-            ("network", network.map_or(Clear, Reference)),
+            ("network", Reference(network.unwrap_or(default_network))),
         ]);
-        if wlan.ssid.is_empty()
-            || wlan.ssid.len() > 32
-            || wlan.ssid.chars().any(char::is_control)
-            || (wlan.enabled && network.is_none())
-        {
-            return Err(invalid("invalid V0 SSID or missing enabled WLAN binding"));
+        if wlan.ssid.is_empty() || wlan.ssid.len() > 32 || wlan.ssid.chars().any(char::is_control) {
+            return Err(invalid("invalid V0 SSID"));
         }
         let name = named(wlan.id, b'w', None);
         let mode = match &wlan.security {
@@ -1033,6 +1044,22 @@ pub(crate) fn verify_full_readback(actual: &Inventory, target: &OpenwrtTarget) -
         {
             return Err(invalid("V0 readback WLAN fields mismatch"));
         }
+        let network_name = target
+            .networks
+            .iter()
+            .find(|net| net.wlans.contains(&wlan.id))
+            .map(|net| named(net.id, b'i', None))
+            .unwrap_or_else(|| "lan".into());
+        let network_id = locator_id(Package::Network as u8, "interface", 0, &network_name);
+        // The agent encodes this list-capable UCI field as a list even for one network.
+        let matches_network = match find_field(obj, "network") {
+            Some(FieldValue::Reference(id)) => *id == network_id,
+            Some(FieldValue::References(ids)) => ids.as_slice() == [network_id],
+            _ => false,
+        };
+        if !matches_network {
+            return Err(invalid("V0 readback WLAN network mismatch"));
+        }
         match &wlan.security {
             WlanSecurity::Keep => {}
             WlanSecurity::Open => {
@@ -1393,5 +1420,96 @@ mod tests {
         let id = BusinessId(std::array::from_fn(|i| i as u8));
         assert_eq!(named(id, b'b', None), "fttr_b_cs63tb33");
         assert_eq!(named(id, b'u', Some(123)), "fttr_u_x4u5nkql");
+    }
+
+    #[test]
+    fn wlan_binding_switches_between_business_and_default_lan() {
+        let (_, mut inventory, mut target) = fixture();
+        let wlan_id = locator_id(2, "wifi-iface", 0, &named(target.wlans[0].id, b'w', None));
+        let business_id = locator_id(1, "interface", 0, &named(target.networks[0].id, b'i', None));
+        let lan_id = locator_id(1, "interface", 0, "lan");
+        let plan = build(&inventory, &target).unwrap();
+        assert!(
+            matches!(plan.entries[&wlan_id].fields["network"], Field::Reference(id) if id == business_id)
+        );
+        target.networks[0].wlans.clear();
+        let plan = build(&inventory, &target).unwrap();
+        assert!(
+            matches!(plan.entries[&wlan_id].fields["network"], Field::Reference(id) if id == lan_id)
+        );
+        inventory.objects.retain(|object| object.id != lan_id);
+        assert!(build(&inventory, &target)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("default LAN"));
+    }
+
+    #[test]
+    fn default_wlan_readback_requires_exactly_the_lan_reference() {
+        use FieldValue::*;
+        let (_, mut inventory, mut target) = fixture();
+        target.networks.clear();
+        inventory.objects.retain(|o| {
+            !(o.package == 1 && o.selector.as_deref() == Some("fttr_old"))
+                && !(o.package == 2 && o.kind == "wifi-iface")
+        });
+        let wlan = &target.wlans[0];
+        let name = named(wlan.id, b'w', None);
+        let lan_id = locator_id(1, "interface", 0, "lan");
+        let wifi = object(
+            2,
+            "wifi-iface",
+            &name,
+            vec![
+                ("mode", Text("ap".into())),
+                ("ssid", Text(wlan.ssid.clone())),
+                ("network", References(vec![lan_id])),
+                ("encryption", Text("psk2".into())),
+                ("key", SecretPresent(true)),
+            ],
+        );
+        let wifi_id = wifi.id;
+        inventory
+            .objects
+            .iter_mut()
+            .find(|o| o.kind == "wlan-set")
+            .unwrap()
+            .fields[0]
+            .1 = References(vec![wifi_id]);
+        inventory.objects.push(wifi);
+        verify_full_readback(&inventory, &target).unwrap();
+
+        let other_id = locator_id(1, "interface", 0, "guest");
+        inventory
+            .objects
+            .push(object(1, "interface", "guest", vec![]));
+        let set_network = |inventory: &mut Inventory, value| {
+            inventory
+                .objects
+                .iter_mut()
+                .find(|o| o.id == wifi_id)
+                .unwrap()
+                .fields
+                .iter_mut()
+                .find(|(name, _)| name == "network")
+                .unwrap()
+                .1 = value;
+        };
+        set_network(&mut inventory, Reference(lan_id));
+        verify_full_readback(&inventory, &target).unwrap();
+
+        for binding in [
+            Reference(other_id),
+            References(vec![other_id]),
+            References(vec![]),
+            References(vec![lan_id, other_id]),
+        ] {
+            set_network(&mut inventory, binding);
+            assert!(verify_full_readback(&inventory, &target)
+                .unwrap_err()
+                .to_string()
+                .contains("WLAN network mismatch"));
+        }
     }
 }

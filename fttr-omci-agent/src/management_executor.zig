@@ -272,8 +272,11 @@ pub const ProductionRuntime = struct {
                 if (field.kind == .delete) {
                     if (try ctx.scalar("wireless", name, "network") != null) return false;
                 } else {
-                    const target = (try findEntryById(document, try field.reference())) orelse return false;
-                    const expected = target.name orelse return false;
+                    const id = try field.reference();
+                    const expected = if (std.mem.eql(u8, &id, &plan.locatorId(.network, "interface", .named, "lan"))) "lan" else blk: {
+                        const target = (try findEntryById(document, id)) orelse return false;
+                        break :blk target.name orelse return false;
+                    };
                     if (!std.mem.eql(u8, (try ctx.scalar("wireless", name, "network")) orelse return false, expected)) return false;
                 }
             } else if (field.kind == .boolean) {
@@ -473,7 +476,12 @@ pub const ProductionRuntime = struct {
                             } else if (std.mem.eql(u8, field.option, "disabled")) {
                                 disabled = try field.boolean();
                             } else if (std.mem.eql(u8, field.option, "network") and field.kind == .reference) {
-                                bridge_name = try findBridgeForNetworkId(document, try field.reference());
+                                const id = try field.reference();
+                                if (std.mem.eql(u8, &id, &plan.locatorId(.network, "interface", .named, "lan"))) {
+                                    bridge_name = (try net_ctx.scalar("network", "lan", "device")) orelse (try net_ctx.scalar("network", "lan", "ifname"));
+                                } else {
+                                    bridge_name = try findBridgeForNetworkId(document, id);
+                                }
                             }
                         }
                         const wlan_outcome: tx.Outcome = blk: {

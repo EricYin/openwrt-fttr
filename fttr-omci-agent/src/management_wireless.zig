@@ -130,8 +130,9 @@ fn findNetwork(ctx: *uci.Context, id: plan.Id) ![]const u8 {
         const info = entry.info;
         if (info.anonymous or !eql(u8, info.section_type, "interface")) continue;
         if (!eql(u8, &id, &plan.locatorId(.network, "interface", .named, info.name))) continue;
-        if (match != null or !std.mem.startsWith(u8, info.name, "fttr_i_") or
-            !eql(u8, (try ctx.scalar("network", info.name, "proto")) orelse return error.InvalidBinding, "none")) return error.InvalidBinding;
+        if (match != null) return error.InvalidBinding;
+        if (!eql(u8, info.name, "lan") and (!std.mem.startsWith(u8, info.name, "fttr_i_") or
+            !eql(u8, (try ctx.scalar("network", info.name, "proto")) orelse return error.InvalidBinding, "none"))) return error.InvalidBinding;
         match = info.name;
     }
     return match orelse error.InvalidBinding;
@@ -284,7 +285,7 @@ test "V0 WLAN candidate creates desired AP, retires observed profiles and skips 
     defer lib.close();
     var network = try uci.Context.init(&lib);
     defer network.deinit();
-    var network_config = "config interface 'fttr_i_aaaaaaaa'\n option proto 'none'\n".*;
+    var network_config = "config interface 'fttr_i_aaaaaaaa'\n option proto 'none'\nconfig interface 'lan'\n option proto 'static'\n".*;
     try network.importMemory("network", &network_config);
     var original = ("config wifi-device 'radio0'\n option channel '1'\n" ++
         "config wifi-iface 'default_radio0'\n option mode 'ap'\n" ++
@@ -306,13 +307,22 @@ test "V0 WLAN candidate creates desired AP, retires observed profiles and skips 
             "\x83\x67network\x03\x50" ++ plan.locatorId(.network, "interface", .named, "fttr_i_aaaaaaaa") ++
             "\x83\x64ssid\x00\x65Lab24";
     };
+    const default_lan = comptime blk: {
+        @setEvalBranchQuota(15000);
+        const old = plan.locatorId(.network, "interface", .named, "fttr_i_aaaaaaaa");
+        const replacement = plan.locatorId(.network, "interface", .named, "lan");
+        var bytes: [create.len]u8 = create.*;
+        const offset = std.mem.indexOf(u8, &bytes, &old).?;
+        @memcpy(bytes[offset..][0..old.len], &replacement);
+        break :blk bytes;
+    };
     const remove_named = comptime blk: {
-        @setEvalBranchQuota(5000);
+        @setEvalBranchQuota(50000);
         break :blk "\x87\x50" ++ plan.locatorId(.wireless, ap, .named, "default_radio0") ++
             "\x02\x6awifi-iface\x00\x6edefault_radio0\x02\x80";
     };
     const remove_observed = comptime blk: {
-        @setEvalBranchQuota(5000);
+        @setEvalBranchQuota(50000);
         break :blk "\x87\x50" ++ locate.observedId(.wireless, base, 2) ++ "\x02\x6awifi-iface\x03\xf6\x02\x80";
     };
     var storage: [1024]u8 = undefined;
@@ -333,5 +343,12 @@ test "V0 WLAN candidate creates desired AP, retires observed profiles and skips 
     items[0] = create;
     const remaining = try Fixture.doc(items[0..1], &storage);
     try t.expect((try render(&lib, &network, base, remaining, updated, &radios, gate, &second)) == null);
+    items[0] = &default_lan;
+    const to_lan = try Fixture.doc(items[0..1], &storage);
+    const switched = (try render(&lib, &network, base, to_lan, updated, &radios, gate, &second)).?;
+    var switched_ctx = try uci.Context.init(&lib);
+    defer switched_ctx.deinit();
+    try switched_ctx.importMemory(package, switched);
+    try t.expectEqualStrings("lan", (try switched_ctx.scalar(package, "fttr_w_aaaaaaaa", "network")).?);
     try t.expectError(error.IncompleteTarget, render(&lib, &network, base, remaining, &original, &radios, gate, &second));
 }
