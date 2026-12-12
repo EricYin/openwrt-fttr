@@ -1249,7 +1249,7 @@ mod tests {
                     ("hidden".into(), FieldValue::Boolean(false)),
                     ("key".into(), FieldValue::SecretPresent(true)),
                     ("mode".into(), FieldValue::Text("ap".into())),
-                    ("network".into(), FieldValue::Reference(i_id)),
+                    ("network".into(), FieldValue::References(vec![i_id])),
                     ("ssid".into(), FieldValue::Text("TestLab".into())),
                 ],
             },
