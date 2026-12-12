@@ -2,7 +2,7 @@
 use crate::cwmp::{contract::Contract, registry};
 use fttr_api::AdapterCapability;
 
-pub const OPENWRT_OMCI: &str = "openwrt-omci";
+pub use fttr_core::adapters::OPENWRT_OMCI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -31,9 +31,9 @@ pub fn available() -> Vec<Adapter> {
     });
     if cfg!(all(feature = "device-hl202", feature = "mqtt")) {
         entries.push(Adapter {
-            id: "hl202-mqtt",
+            id: fttr_core::adapters::HL202_MQTT,
             transport: Transport::Mqtt,
-            contract: registry::lookup("hl202-cu").ok(),
+            contract: registry::lookup(fttr_core::cwmp_ids::HL202).ok(),
         });
     }
     if cfg!(feature = "acs") {

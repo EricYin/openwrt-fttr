@@ -10,10 +10,10 @@ use crate::{
     controller::inventory::WorkerRequest,
     pon_engine::{omci::session::OmciTransport, ploam::PloamFrame},
 };
+pub(crate) use fttr_core::diagnostics::PlatformDiagnostics;
 use std::{
     fmt::Debug,
     io,
-    path::Path,
     sync::{atomic::AtomicBool, mpsc::Receiver, Arc},
 };
 
@@ -69,63 +69,6 @@ pub(crate) trait PlatformBackend: Debug + Sync {
         _wake: Arc<Wake>,
     ) -> io::Result<()> {
         Err(unsupported("evidence monitor"))
-    }
-}
-
-/// Optional hardware diagnostics. A platform need not have an FPGA or UX3326.
-pub(crate) trait PlatformDiagnostics: Sync {
-    /// Pure validation, before opening/configuring the endpoint. Limits belong
-    /// to the platform, not to the generic CLI or Linux SPI transport.
-    fn validate_register_access(
-        &self,
-        _space: super::diagnostics::RegisterSpace,
-        _address: u32,
-        _row: u32,
-        _words: usize,
-    ) -> io::Result<()> {
-        Err(unsupported("register access"))
-    }
-    /// Open one exclusive raw-register session. Keep it alive across RMW and
-    /// readback; opening separately for each transfer would lose serialization.
-    fn open_registers(
-        &self,
-        _endpoint: &Path,
-    ) -> io::Result<Box<dyn super::diagnostics::RegisterSession>> {
-        Err(unsupported("register session"))
-    }
-    fn read_fpga_reg(&self, _address: u32) -> io::Result<u32> {
-        Err(unsupported("FPGA read"))
-    }
-    fn write_fpga_reg(&self, _address: u32, _value: u32) -> io::Result<()> {
-        Err(unsupported("FPGA write"))
-    }
-    fn read_bosa_reg(&self, _address: u32) -> io::Result<u32> {
-        Err(unsupported("BOSA read"))
-    }
-    fn write_bosa_reg(&self, _address: u32, _value: u32) -> io::Result<()> {
-        Err(unsupported("BOSA write"))
-    }
-    fn load_bitstream(&self, _path: &Path) -> io::Result<()> {
-        Err(unsupported("FPGA loading"))
-    }
-    fn firmware_status(&self) -> String {
-        "unsupported".into()
-    }
-    fn fpga_diag(&self, _args: &[String]) -> io::Result<()> {
-        Err(unsupported("FPGA diagnostic"))
-    }
-    fn set_optical_tx_enable(&self, _enabled: bool) -> io::Result<()> {
-        Err(unsupported("optical TX control"))
-    }
-    fn calibrate_bosa(
-        &self,
-        _source: &Path,
-        _offset: u64,
-    ) -> io::Result<super::diagnostics::BosaCalibrationEvidence> {
-        Err(unsupported("BOSA calibration"))
-    }
-    fn get_optical_tx_enable(&self) -> io::Result<bool> {
-        Err(unsupported("optical TX readback"))
     }
 }
 

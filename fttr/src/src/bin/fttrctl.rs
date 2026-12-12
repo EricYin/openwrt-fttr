@@ -2,9 +2,13 @@ use std::env;
 use std::path::Path;
 use std::process::exit;
 
-use openwrt_fttr::ipc;
-use openwrt_fttr::model::FttrSystemStatus;
-use openwrt_fttr::platform::{context::PlatformContext, diagnostics::HardwareDiagnostics};
+use fttr_api::StatusReply as FttrSystemStatus;
+use fttr_core::{legacy_ipc as ipc, optical_owner::claim_owner};
+use openwrt_fttr::platform::diagnostics::HardwareDiagnostics;
+#[path = "fttrctl/acs.rs"]
+mod acs_command;
+#[path = "fttrctl/fec.rs"]
+mod fec_command;
 #[path = "fttrctl/hardware.rs"]
 mod hardware_command;
 #[cfg(feature = "device-hl202")]
@@ -21,6 +25,8 @@ mod omci_mailbox_command;
 mod onu_reboot_command;
 #[path = "fttrctl/pon_stats.rs"]
 mod pon_stats_command;
+#[path = "fttrctl/provisioning.rs"]
+mod provisioning_command;
 #[cfg(feature = "device-hl202")]
 use mqtt_command::handle as handle_mqtt_command;
 
@@ -114,12 +120,40 @@ fn offload_reading(value: impl std::fmt::Display, valid: bool) -> String {
     }
 }
 
+#[cfg(all(
+    feature = "npu",
+    any(
+        feature = "platform-h3c-hm2004-du",
+        feature = "platform-fiberhome-an4475-g2"
+    )
+))]
+fn offload_platform() -> Option<(fttr_api::NpuAdmissionModel, usize)> {
+    fttr_core::npu_admission::offline_platform(fttr_core::platform::detect().ok()?)
+}
+
 fn handle_offload(args: &[String]) {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("status");
     let is_json = args.iter().any(|a| a == "--json" || a == "-j");
     match sub {
         "status" => {
-            let status = openwrt_fttr::npu::status();
+            #[cfg(all(
+                feature = "npu",
+                any(
+                    feature = "platform-h3c-hm2004-du",
+                    feature = "platform-fiberhome-an4475-g2"
+                )
+            ))]
+            let status = offload_platform()
+                .map(|(model, count)| fttr_core::npu_status::status_for_model(model, count))
+                .unwrap_or_default();
+            #[cfg(not(all(
+                feature = "npu",
+                any(
+                    feature = "platform-h3c-hm2004-du",
+                    feature = "platform-fiberhome-an4475-g2"
+                )
+            )))]
+            let status = fttr_api::NpuStatus::default();
             if is_json {
                 println!(
                     "{}",
@@ -268,7 +302,16 @@ fn handle_offload(args: &[String]) {
                     feature = "platform-fiberhome-an4475-g2"
                 )
             ))]
-            let result = openwrt_fttr::npu::settings::set(enabled, bridge, None, None, None);
+            let result = offload_platform()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "selected platform has no NPU implementation",
+                    )
+                })
+                .and_then(|(model, _)| {
+                    fttr_core::npu_settings::set(model, enabled, bridge, None, None, None)
+                });
             #[cfg(not(all(
                 feature = "npu",
                 any(
@@ -670,12 +713,12 @@ fn handle_optical_command(cmd: &str, is_json: bool) {
         let hardware = hardware();
         let start = std::time::Instant::now();
         loop {
-            match openwrt_fttr::optical::claim_owner() {
+            match claim_owner() {
                 Ok(_owner) => {
                     let reset = hardware.set_optical_tx_enable(false);
                     let tx = hardware.get_optical_tx_enable().ok();
                     let reply = serde_json::json!({"schema_version":1,"status":if reset.is_ok() {"success"} else {"error"},"action":"optical_shutdown",
-                        "desired_enabled":openwrt_fttr::optical::load_enabled().ok(),"tx_enabled":tx,"actor_state":if reset.is_ok() {"disabled"} else {"unknown"},
+                        "desired_enabled":fttr_core::optical_config::load_enabled().ok(),"tx_enabled":tx,"actor_state":if reset.is_ok() {"disabled"} else {"unknown"},
                         "hardware_ready":false,"discovery_active":false,"cleanup_pending":true,
                         "error":reset.err().map(|e| serde_json::json!({"code":format!("{:?}",e.kind()),"message":e.to_string()}))});
                     break Ok(reply.to_string());
@@ -750,12 +793,10 @@ fn main() {
         args[1].as_str(),
         "load-fpga" | "fpga-write" | "bosa-write" | "write-reg" | "write-bosa"
     ) {
-        Some(
-            openwrt_fttr::optical::claim_owner().unwrap_or_else(|error| {
-                eprintln!("[-] Direct hardware write refused: {error}");
-                exit(1);
-            }),
-        )
+        Some(claim_owner().unwrap_or_else(|error| {
+            eprintln!("[-] Direct hardware write refused: {error}");
+            exit(1);
+        }))
     } else {
         None
     };
@@ -778,17 +819,17 @@ fn main() {
                     }
                 }
             } else {
-                println!("{}", openwrt_fttr::capabilities::json());
+                println!("{}", fttr_core::capabilities::json());
             }
         }
-        "acs" => match openwrt_fttr::acs_cli::run(&args[2..]) {
+        "acs" => match acs_command::run(&args[2..]) {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("ACS: {e}");
                 std::process::exit(1);
             }
         },
-        "config" | "sync" => match openwrt_fttr::provisioning_cli::run(&args[1], &args[2..]) {
+        "config" | "sync" => match provisioning_command::run(&args[1], &args[2..]) {
             Ok(code) => exit(code),
             Err(e) => {
                 eprintln!("Provisioning: {e}");
@@ -1038,9 +1079,7 @@ fn main() {
                     }
                 }
                 Err(error) => {
-                    let fpga_st = PlatformContext::detect()
-                        .ok()
-                        .map(|platform| HardwareDiagnostics::new(platform).firmware_status())
+                    let fpga_st = fttr_core::diagnostics::runtime_firmware_failure_status()
                         .unwrap_or_default();
                     if fpga_st.eq_ignore_ascii_case("programming") {
                         if is_json {
@@ -1080,7 +1119,7 @@ fn main() {
                 eprintln!("Usage: fttrctl fec ONU_ID [--json] [--create-pm]");
                 exit(1);
             };
-            if let Err(error) = openwrt_fttr::controller::fec::read(id, create_pm) {
+            if let Err(error) = fec_command::read(id, create_pm) {
                 eprintln!("[-] FEC PM diagnostic failed: {error}");
                 exit(1);
             }
@@ -1166,7 +1205,7 @@ fn main() {
                 );
                 exit(1);
             }
-            if let Err(error) = openwrt_fttr::controller::inventory::read_with_progress(
+            if let Err(error) = fttr_core::inventory::read_with_progress(
                 id,
                 summary,
                 args.iter().any(|arg| arg == "--tables"),
@@ -1287,7 +1326,7 @@ fn parse_onu_id(value: &str) -> Option<u8> {
     value
         .parse::<u8>()
         .ok()
-        .filter(|id| openwrt_fttr::pon_engine::onu_id::is_valid(u16::from(*id)))
+        .filter(|id| fttr_core::onu_id::is_valid(u16::from(*id)))
 }
 
 fn parse_fec_args(args: &[String]) -> Option<(u8, bool)> {
@@ -1320,7 +1359,7 @@ mod tests {
 
     #[test]
     fn fec_accepts_protocol_ids_including_sparse_platform_ids_but_not_reserved_addresses() {
-        use openwrt_fttr::pon_engine::onu_id::{MAX_ONU_ID, MIN_ONU_ID};
+        use fttr_core::onu_id::{MAX_ONU_ID, MIN_ONU_ID};
         for id in [MIN_ONU_ID, 15, 16, 72, MAX_ONU_ID] {
             assert_eq!(
                 parse_fec_args(&[id.to_string(), "--create-pm".into(), "--json".into()]),

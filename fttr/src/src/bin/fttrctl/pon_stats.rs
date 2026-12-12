@@ -1,6 +1,6 @@
 //! Read-only AN4475-G2 PON counter sampling through the running fttrd.
 use fttr_api::{delta, PonStatsDelta, PonStatsRequest, PonStatsSnapshot};
-use openwrt_fttr::ipc;
+use fttr_core::legacy_ipc as ipc;
 use std::{io, thread, time::Duration};
 
 const USAGE: &str = "Usage: fttrctl pon-stats ONU_ID [--samples N] [--interval-ms N] [--json]

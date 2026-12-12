@@ -26,16 +26,11 @@ impl PlatformBackend for An4475G2 {
     }
 
     fn operations(&self) -> fttr_api::PlatformOperations {
-        fttr_api::PlatformOperations {
-            optical_control: true,
-            transceiver_telemetry: true,
-            fpga_diagnostics: false,
-            bosa_diagnostics: true,
-            calibration_profile: Some(fttr_api::PlatformCalibrationProfile::Ux3326sFactory),
-            npu_offload: cfg!(feature = "npu"),
-            omci_mib: true,
-            downstream_fec: true,
-        }
+        fttr_core::platform::operations(
+            fttr_core::platform::adapter::PlatformId::FiberhomeAn4475G2,
+            cfg!(feature = "npu"),
+            false,
+        )
     }
 
     fn registration_epoch(&self, id: u8) -> io::Result<Option<u64>> {

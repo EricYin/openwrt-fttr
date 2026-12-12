@@ -25,7 +25,7 @@ fn identity(args: &[String]) -> Result<Value, String> {
         return Err(USAGE.into());
     };
     let onu_id = onu.parse::<u8>().map_err(|_| USAGE)?;
-    if !openwrt_fttr::pon_engine::onu_id::is_valid(u16::from(onu_id)) || serial.is_empty() {
+    if !fttr_core::onu_id::is_valid(u16::from(onu_id)) || serial.is_empty() {
         return Err(USAGE.into());
     }
     let generation = generation.parse::<u64>().map_err(|_| USAGE)?;
@@ -90,11 +90,11 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 serde_json::from_value(reply["management"].take()).map_err(io::Error::other)
             };
             let result = if flag == "--management-caps" {
-                let caps = openwrt_fttr::omci_management::capabilities(&mut exchange)
+                let caps = fttr_core::omci_management::capabilities(&mut exchange)
                     .map_err(|e| e.to_string())?;
                 json!({"capabilities": caps})
             } else {
-                let (caps, inventory) = openwrt_fttr::omci_management::collect(&mut exchange)
+                let (caps, inventory) = fttr_core::omci_management::collect(&mut exchange)
                     .map_err(|e| e.to_string())?;
                 json!({"capabilities": caps, "inventory": inventory})
             };
@@ -110,7 +110,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 
 fn send(payload: &Value) -> Result<Value, String> {
     let mut stream =
-        UnixStream::connect(openwrt_fttr::ipc::SOCKET_PATH).map_err(|e| e.to_string())?;
+        UnixStream::connect(fttr_core::legacy_ipc::SOCKET_PATH).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(40)))
         .map_err(|e| e.to_string())?;

@@ -1,8 +1,9 @@
-use openwrt_fttr::devices::hl202::{
-    command::{self, CommandResult},
-    script,
-};
-use openwrt_fttr::{hl202_ipc, ipc, model::FttrSystemStatus};
+use fttr_api::HlCommandResult as CommandResult;
+use fttr_api::StatusReply as FttrSystemStatus;
+use fttr_core::hl202_identity as command;
+use fttr_core::hl202_ipc;
+use fttr_core::hl202_script as script;
+use fttr_core::legacy_ipc as ipc;
 use std::{path::Path, time::Duration};
 
 fn usage() {

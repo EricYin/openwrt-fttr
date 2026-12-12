@@ -1,5 +1,4 @@
 use super::*;
-use crate::platform::fiberhome_an4475_g2::optical::Transfer;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 enum Response {
@@ -75,7 +74,7 @@ fn mock(responses: Vec<Response>, fail_at: usize) -> (OpticalBus<Mock>, Rc<RefCe
 }
 
 fn fixture(chip: u8) -> Vec<u8> {
-    let mut bytes = vec![0; super::super::calibration::TABLE_BYTES];
+    let mut bytes = vec![0; super::super::calibration_table::TABLE_BYTES];
     bytes[0x30] = chip;
     bytes[0x70..0x74].copy_from_slice(&0x780_u32.to_le_bytes());
     bytes[0x78..0x7c].copy_from_slice(&0x80_u32.to_le_bytes());

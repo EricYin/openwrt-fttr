@@ -397,7 +397,7 @@ fn ambiguous_submit_remains_fatal_even_when_idle_until_full_initialization() {
         "idle does not authorize replay"
     );
 
-    let mut fresh = FslOltSession::new(session.mgmt.fsl.bus, OltSessionConfig::default());
+    let mut fresh = FslOltSession::new(session.mgmt.fsl.into_bus(), OltSessionConfig::default());
     assert!(!fresh.is_initialized());
     assert!(fresh.send_ploam(&[0; 12], &mut no_sleep).is_err());
     fresh.initialize(&mut no_sleep).unwrap();

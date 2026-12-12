@@ -13,10 +13,11 @@ use super::{
     protocol::{Bus, Fsl, MAX_ROW},
 };
 use crate::platform::diagnostics::RegisterSpace;
+pub use fttr_core::fiberhome::gdba_scene::{
+    GdbaScene, GDBA_B_ALL_CFG, GDBA_WORK_CFG, MAX_DS_SLOT_ROWS,
+};
 use std::{io, ops::Range};
 
-/// `GDBA_WORK_CFG` (reg ID `0x7c`, 12-bit, base address `0x500`).
-pub const GDBA_WORK_CFG: u32 = 0x500;
 /// `GDBA_DS_TAB_REQ_CFG` (reg ID `0x7f`, 1-bit pulse, base address `0x505`).
 pub const GDBA_DS_TAB_REQ_CFG: u32 = 0x505;
 /// `GDBA_DS_SOFT_REQ_CFG` (reg ID `0x80`, 1-bit, base address `0x506`).
@@ -27,8 +28,6 @@ pub const GDBA_DS_TAB_STA: u32 = 0x50a;
 pub const GDBA_DS_TAB_CFG: u32 = 0x511;
 /// `GDBA_NA_NUM_CFG` (reg ID `0x8c`, 9-bit, base address `0x51a`).
 pub const GDBA_NA_NUM_CFG: u32 = 0x51a;
-/// `GDBA_B_ALL_CFG` (reg ID `0x8f`, 58-bit / 2 words, base address `0x521`).
-pub const GDBA_B_ALL_CFG: u32 = 0x521;
 /// `GDBA_TAB_REQ_CFG` (reg ID `0x9a`, 1-bit pulse, base address `0x52f`).
 pub const GDBA_TAB_REQ_CFG: u32 = 0x52f;
 
@@ -45,66 +44,9 @@ pub const GDBA_PARA_H_TAB: u32 = 0x53d;
 
 pub const MAX_BW_22BIT: u32 = 0x3f_ffff;
 pub const MAX_NA_NUM: u16 = 0x1ff;
-pub const MAX_DS_SLOT_ROWS: u16 = 64;
 const DS_SLOT_BITS: u32 = 9;
 const DS_SLOT_MASK: u64 = 0x1ff;
 const DS_TAB_NUM_STOCK: u32 = 0x100;
-
-/// GDBA downstream T-CONT slot layout controlled by `g_gdba_config_sence`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GdbaScene {
-    /// Scene `4` (`sence1`): up to 64 ONUs, 4 T-CONT slots in 1 row per ONU.
-    FourPerOnu,
-    /// Scene `2` (`sence2`, stock FTTR default): up to 128 ONUs, 2 slots per ONU
-    /// packed into `onu_index >> 1` (low 2 slots for even, high 2 for odd).
-    TwoPerOnu,
-    /// Scene `8` (`sence3`): up to 32 ONUs, 8 T-CONT slots across 2 rows per ONU.
-    EightPerOnu,
-}
-
-impl GdbaScene {
-    /// Stock numeric scene selector passed to `fsldrv_gpon_gdba_sence_config`.
-    pub const fn stock_code(self) -> u8 {
-        match self {
-            Self::FourPerOnu => 4,
-            Self::TwoPerOnu => 2,
-            Self::EightPerOnu => 8,
-        }
-    }
-
-    /// Parses stock numeric scene selector (`2`, `4`, or `8`).
-    pub fn from_stock_code(code: u8) -> io::Result<Self> {
-        match code {
-            4 => Ok(Self::FourPerOnu),
-            2 => Ok(Self::TwoPerOnu),
-            8 => Ok(Self::EightPerOnu),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported GDBA scene selector",
-            )),
-        }
-    }
-
-    fn row_targets(self, onu_index: u16) -> io::Result<Vec<(u32, Range<usize>)>> {
-        match self {
-            Self::FourPerOnu if onu_index < MAX_DS_SLOT_ROWS => {
-                Ok(vec![(u32::from(onu_index), 0..4)])
-            }
-            Self::TwoPerOnu if onu_index < MAX_DS_SLOT_ROWS * 2 => {
-                let start = usize::from((onu_index & 1) * 2);
-                Ok(vec![(u32::from(onu_index >> 1), start..start + 2)])
-            }
-            Self::EightPerOnu if onu_index < MAX_DS_SLOT_ROWS / 2 => {
-                let base = u32::from(onu_index) * 2;
-                Ok(vec![(base, 0..4), (base + 1, 0..4)])
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ONU index exceeds GDBA Active/Pending table capacity for scene",
-            )),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdbaAllocConfig {

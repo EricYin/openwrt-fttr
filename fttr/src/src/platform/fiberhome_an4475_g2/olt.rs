@@ -296,11 +296,11 @@ impl<B: Bus> FslOltSession<B> {
     }
 
     pub fn bus(&self) -> &B {
-        &self.mgmt.fsl.bus
+        self.mgmt.fsl.bus()
     }
 
     pub fn bus_mut(&mut self) -> &mut B {
-        &mut self.mgmt.fsl.bus
+        self.mgmt.fsl.bus_mut()
     }
 
     pub(crate) fn fsl_mut(&mut self) -> &mut Fsl<B> {

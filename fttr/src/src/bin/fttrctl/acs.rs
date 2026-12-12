@@ -6,7 +6,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 fn send(request: Value) -> io::Result<Value> {
-    let reply = crate::ipc::send_ipc_command(&format!("ACS {request}"))?;
+    let reply = fttr_core::legacy_ipc::send_ipc_command(&format!("ACS {request}"))?;
     serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 pub fn run(args: &[String]) -> io::Result<i32> {

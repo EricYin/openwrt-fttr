@@ -3,7 +3,7 @@ use super::super::contract::*;
 // This shape comes from the observed HL202 tree, not a universal CU standard.
 pub const BASE: Contract = Contract {
     supported_services: &["INTERNET", "OTHER", "IPTV", "VOIP"],
-    id: "vendor-cu-parent-vlan",
+    id: fttr_core::cwmp_ids::VENDOR_CU,
     vendor: "cu",
     writes_verified: false,
     capability_groups: UNVERIFIED,

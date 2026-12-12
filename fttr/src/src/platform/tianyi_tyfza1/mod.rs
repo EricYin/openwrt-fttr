@@ -1,9 +1,7 @@
 // Copyright 2026 Lazuli Kao / openwrt-fttr contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::adapter::{
-    IdentificationStatus, PlatformAdapter, PlatformDescriptor, PlatformId, PlatformImplementation,
-};
+use super::adapter::{PlatformAdapter, PlatformDescriptor, PlatformId};
 
 #[cfg(feature = "platform-tianyi-tyfza1")]
 mod backend;
@@ -115,25 +113,7 @@ pub fn active_resources() -> &'static super::resources::Resources {
 pub struct Tyfza1;
 
 impl PlatformAdapter for Tyfza1 {
-    const DESCRIPTOR: PlatformDescriptor = PlatformDescriptor {
-        id: PlatformId::TianyiTyfza1,
-        vendor: "Tianyi",
-        model: "TYFZA1",
-        device_tree_compatibles: &[
-            "tianyi,tyfza1-2p5g",
-            "tianyi,tyfza1-4ge",
-            "tianyi,tyfza1-2p5g-asic",
-            "tianyi,tyfza1-4ge-asic",
-        ],
-        board_names: &[
-            "tianyi,tyfza1-2p5g",
-            "tianyi,tyfza1-4ge",
-            "tianyi,tyfza1-2p5g-asic",
-            "tianyi,tyfza1-4ge-asic",
-        ],
-        identification: IdentificationStatus::Verified,
-        implementation: PlatformImplementation::Runtime,
-    };
+    const DESCRIPTOR: PlatformDescriptor = PlatformId::TianyiTyfza1.descriptor();
 }
 
 #[cfg(all(test, feature = "platform-tianyi-tyfza1"))]

@@ -1,7 +1,7 @@
 //! HM2004-DU FMCS access and UX3326 hardware operations.
 use super::calibration;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::thread;
 use std::time::Duration;
@@ -11,20 +11,9 @@ use crate::model::MeasurementEvidence;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
-const FMCS_MCI_DEV: &str = "/dev/fmcs_mci";
-
-// IOCTL Definitions for Linux AArch64 (Magic: 0xA5)
-// _IOW(0xA5, 0, struct RegOp)  -> 0x4008A500
-const IOC_WRITE_FPGA_REG: u64 = 0x4008A500;
-// _IOWR(0xA5, 1, struct RegOp) -> 0xC008A501
-const IOC_READ_FPGA_REG: u64 = 0xC008A501;
-// _IOW(0xA5, 2, struct RegOp)  -> 0x4008A502
-const IOC_WRITE_BOSA_REG: u64 = 0x4008A502;
-// _IOWR(0xA5, 3, struct RegOp) -> 0xC008A503
-const IOC_READ_BOSA_REG: u64 = 0xC008A503;
-
-// BOSA controller (Semtech UX3326) sub-address base in FPGA register space
-const BOSA_REG_BASE: u32 = 0x06006300;
+#[cfg(unix)]
+use fttr_core::h3c_fmcs::mci_file;
+pub use fttr_core::h3c_fmcs::{read_bosa_reg, read_fpga_reg, write_bosa_reg};
 
 // The discovery interval uses the configured default parameter 20.
 // A microsecond contains 19440/125 upstream byte periods, rounded up.
@@ -87,20 +76,6 @@ extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
-#[cfg(unix)]
-fn mci_file() -> io::Result<&'static std::fs::File> {
-    static MCI_DEV: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-    if let Some(f) = MCI_DEV.get() {
-        return Ok(f);
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(FMCS_MCI_DEV)?;
-    let _ = MCI_DEV.set(f);
-    Ok(MCI_DEV.get().unwrap())
-}
-
 pub fn write_fpga_reg(addr: u32, val: u32) -> io::Result<()> {
     let _guard = if addr == FPGA_GPON_CONTROL {
         Some(
@@ -116,23 +91,7 @@ pub fn write_fpga_reg(addr: u32, val: u32) -> io::Result<()> {
 
 fn write_fpga_reg_unlocked(addr: u32, val: u32) -> io::Result<()> {
     let _diagnostic_epoch = super::diagnostics::hardware_write(addr);
-    #[cfg(unix)]
-    {
-        let file = mci_file()?;
-
-        let mut op = RegOp { addr, val };
-        let ret = unsafe { ioctl(file.as_raw_fd(), IOC_WRITE_FPGA_REG, &mut op as *mut _) };
-
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (addr, val);
-        Ok(())
-    }
+    fttr_core::h3c_fmcs::write_fpga_reg(addr, val)
 }
 
 pub const FPGA_GPON_CONTROL: u32 = 0x01000004;
@@ -226,76 +185,6 @@ pub fn exchange_omci_channel(id: u8, channel: u16) -> io::Result<u16> {
             io::ErrorKind::Unsupported,
             "Linux FMCS required",
         ))
-    }
-}
-
-pub fn read_fpga_reg(addr: u32) -> io::Result<u32> {
-    #[cfg(unix)]
-    {
-        let file = mci_file()?;
-
-        let mut op = RegOp { addr, val: 0 };
-        let ret = unsafe { ioctl(file.as_raw_fd(), IOC_READ_FPGA_REG, &mut op as *mut _) };
-
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(op.val)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = addr;
-        Ok(0)
-    }
-}
-
-pub fn write_bosa_reg(reg: u32, val: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let file = mci_file()?;
-
-        let addr = if reg < 0x10000 {
-            BOSA_REG_BASE | reg
-        } else {
-            reg
-        };
-        let mut op = RegOp { addr, val };
-        let ret = unsafe { ioctl(file.as_raw_fd(), IOC_WRITE_BOSA_REG, &mut op as *mut _) };
-
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (reg, val);
-        Ok(())
-    }
-}
-
-pub fn read_bosa_reg(reg: u32) -> io::Result<u32> {
-    #[cfg(unix)]
-    {
-        let file = mci_file()?;
-
-        let addr = if reg < 0x10000 {
-            BOSA_REG_BASE | reg
-        } else {
-            reg
-        };
-        let mut op = RegOp { addr, val: 0 };
-        let ret = unsafe { ioctl(file.as_raw_fd(), IOC_READ_BOSA_REG, &mut op as *mut _) };
-
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(op.val)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = reg;
-        Ok(0)
     }
 }
 
@@ -552,18 +441,8 @@ pub fn invalidate_optical_cache() {
     }
 }
 
-pub const FPGA_REG_OPTICAL_RESET: u32 = 0x84;
-
-pub(crate) fn parse_optical_reset_state(val: u32) -> io::Result<bool> {
-    match val {
-        1 => Ok(true),
-        0 => Ok(false),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Unexpected FPGA reset line state 0x{other:08X} (expected 0 or 1)"),
-        )),
-    }
-}
+pub(crate) use fttr_core::h3c_fmcs::parse_optical_reset_state;
+pub use fttr_core::h3c_fmcs::FPGA_REG_OPTICAL_RESET;
 
 /// Controls downstream PON optical transmission via hardware reset line (FPGA register 0x84).
 ///
@@ -602,17 +481,11 @@ pub fn set_optical_tx_enable(enable: bool) -> io::Result<()> {
                 ));
             }
         } else {
-            write_fpga_reg(FPGA_REG_OPTICAL_RESET, 0)?;
-            thread::sleep(Duration::from_millis(10));
-            let verify = read_fpga_reg(FPGA_REG_OPTICAL_RESET)?;
-            if verify != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "Optical TX disable verification failed: expected 0x00000000, got 0x{verify:08X}"
-                    ),
-                ));
-            }
+            fttr_core::h3c_fmcs::disable_optical_tx_with(
+                write_fpga_reg,
+                thread::sleep,
+                read_fpga_reg,
+            )?;
         }
         Ok(())
     })

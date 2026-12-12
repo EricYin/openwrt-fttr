@@ -1,5 +1,7 @@
-use openwrt_fttr::devices::hl202::api::{Query, SourceSelection};
-use openwrt_fttr::{hl202_ipc, mqtt_identity::Selection};
+use fttr_api::{
+    HlOpticalSelection as Selection, HlQuery as Query, HlSourceSelection as SourceSelection,
+};
+use fttr_core::hl202_ipc;
 use std::path::Path;
 use std::time::Duration;
 
@@ -64,14 +66,14 @@ fn parse(args: &[String]) -> Result<Query, String> {
                 onu_id: onu.ok_or(usage)?.parse::<u16>().map_err(|_| usage)?,
                 binding_generation: generation.filter(|value| !value.is_empty()).ok_or(usage)?,
             };
-            if !openwrt_fttr::pon_engine::onu_id::is_valid(target.onu_id) {
+            if !fttr_core::onu_id::is_valid(target.onu_id) {
                 return Err(usage.into());
             }
             Ok(Query::Report { target })
         }
         "run" if serial.is_none() && onu.is_none() && generation.is_none() && source.is_none() => {
             let path = path.ok_or(usage)?;
-            let request = openwrt_fttr::devices::hl202::request::read_file(Path::new(&path))
+            let request = fttr_core::hl202_request::read_file(Path::new(&path))
                 .map_err(|error| error.to_string())?;
             Ok(Query::Run { request })
         }
@@ -83,7 +85,7 @@ pub fn handle(args: &[String]) -> Result<i32, String> {
     let query = parse(args)?;
     let timeout = match &query {
         Query::Run { request } => match &request.action {
-            openwrt_fttr::devices::hl202::request::Action::Exec {
+            fttr_core::hl202_request::Action::Exec {
                 timeout_seconds, ..
             } => u64::from(*timeout_seconds) + 15,
             _ => 45,

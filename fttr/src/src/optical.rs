@@ -5,28 +5,11 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
-pub const OWNER_LOCK: &str = "/var/run/fttr-optical.lock";
-
-/// Held for the daemon lifetime; an offline shutdown must never race a live owner.
-pub fn claim_owner() -> io::Result<File> {
-    claim_owner_at(std::path::Path::new(OWNER_LOCK))
-}
-
-fn claim_owner_at(path: &std::path::Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "optical hardware is owned by fttrd; shutdown outcome unknown",
-        ));
-    }
-    Ok(file)
-}
+pub use fttr_core::optical_config::load_settings_from;
+#[cfg(test)]
+use fttr_core::optical_config::parse_settings;
+pub(crate) use fttr_core::optical_config::settings_from_view;
+pub use fttr_core::optical_owner::{claim_owner, OWNER_LOCK};
 
 const CONFIG: &str = "/etc/config/fttr";
 
@@ -81,30 +64,31 @@ pub fn refresh() -> io::Result<fttr_api::OpticalSettings> {
     settings
 }
 
-impl UciSession {
-    fn load(&mut self) -> io::Result<fttr_api::OpticalSettings> {
-        let view = crate::config::export(&mut self.uci, &self.package).map_err(io::Error::other)?;
-        settings_from_view(&view)
-    }
-
-    fn set_optical(&mut self, settings: fttr_api::OpticalSettings) -> io::Result<()> {
-        self.uci
-            .ensure_section(&self.package, "optical", "optical")
+fn set_optical(session: &mut UciSession, settings: fttr_api::OpticalSettings) -> io::Result<()> {
+    session
+        .uci
+        .ensure_section(&session.package, "optical", "optical")
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    for (key, value) in [
+        ("enabled", settings.enabled),
+        ("downstream_tx_enabled", settings.downstream_tx_enabled),
+        ("fec_enabled", settings.fec_enabled),
+    ] {
+        session
+            .uci
+            .set(
+                &session.package,
+                "optical",
+                key,
+                if value { "1" } else { "0" },
+            )
             .map_err(|e| io::Error::other(e.to_string()))?;
-        for (key, value) in [
-            ("enabled", settings.enabled),
-            ("downstream_tx_enabled", settings.downstream_tx_enabled),
-            ("fec_enabled", settings.fec_enabled),
-        ] {
-            self.uci
-                .set(&self.package, "optical", key, if value { "1" } else { "0" })
-                .map_err(|e| io::Error::other(e.to_string()))?;
-        }
-        self.uci
-            .commit(&self.package)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(())
     }
+    session
+        .uci
+        .commit(&session.package)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(())
 }
 pub fn load_enabled() -> io::Result<bool> {
     refresh().map(|settings| settings.enabled)
@@ -112,13 +96,6 @@ pub fn load_enabled() -> io::Result<bool> {
 
 pub fn load_enabled_from(config_path: &std::path::Path) -> io::Result<bool> {
     load_settings_from(config_path).map(|settings| settings.enabled)
-}
-
-pub fn load_settings_from(config_path: &std::path::Path) -> io::Result<fttr_api::OpticalSettings> {
-    if !config_path.exists() {
-        return parse_settings("");
-    }
-    UciSession::new(config_path)?.load()
 }
 
 pub fn save_enabled(enabled: bool) -> io::Result<()> {
@@ -227,7 +204,7 @@ fn save_settings_at(
         ));
     }
     let mut session = UciSession::new(config)?;
-    let current = session.load()?;
+    let current = fttr_core::optical_config::load_session(&mut session)?;
     let mut settings = settings.unwrap_or(current);
     if let Some(enabled) = enabled {
         settings.enabled = enabled;
@@ -235,8 +212,8 @@ fn save_settings_at(
     if current == settings {
         return Ok(());
     }
-    session.set_optical(settings)?;
-    if session.load()? != settings {
+    set_optical(&mut session, settings)?;
+    if fttr_core::optical_config::load_session(&mut session)? != settings {
         return Err(io::Error::other("optical configuration readback mismatch"));
     }
     let bytes = fs::read(session.conf_dir.join(&session.package))?;
@@ -286,77 +263,6 @@ fn replace_config(
 #[cfg(test)]
 pub(crate) fn parse_export(text: &str) -> io::Result<bool> {
     parse_settings(text).map(|settings| settings.enabled)
-}
-
-pub(crate) fn parse_settings(text: &str) -> io::Result<fttr_api::OpticalSettings> {
-    settings_from_view(&crate::config::View::parse(text).map_err(io::Error::other)?)
-}
-pub(crate) fn settings_from_view(
-    view: &crate::config::View,
-) -> io::Result<fttr_api::OpticalSettings> {
-    let mut seen = false;
-    use fttr_api::uci_defaults::optical;
-    let mut settings = fttr_api::OpticalSettings {
-        enabled: optical::ENABLED,
-        downstream_tx_enabled: optical::DOWNSTREAM_TX_ENABLED,
-        fec_enabled: optical::FEC_ENABLED,
-    };
-    for section in &view.sections {
-        let name = section.name.as_deref();
-        if section.kind == "optical" {
-            if seen || name != Some("optical") {
-                return Err(io::Error::other(
-                    "expected one named config optical 'optical' section",
-                ));
-            }
-            seen = true;
-        } else if name == Some("optical") {
-            return Err(io::Error::other("fttr.optical has the wrong section type"));
-        }
-        for option in &section.options {
-            if section.kind == "provisioning"
-                && matches!(
-                    option.key.as_str(),
-                    "fec_enabled" | "downstream_tx_enabled" | "downstream_fec_enabled"
-                )
-            {
-                return Err(io::Error::other(
-                    "optical controls must be configured in fttr.optical, not provisioning",
-                ));
-            }
-            if section.kind == "optical" {
-                let key = option.key.as_str();
-                if key == "fpga_ciphertext" {
-                    if option.is_list {
-                        return Err(io::Error::other(
-                            "fttr.optical.fpga_ciphertext must be a single string option",
-                        ));
-                    }
-                    continue;
-                }
-                let value = match (option.is_list, option.value.as_str()) {
-                    (false, "1") => true,
-                    (false, "0") => false,
-                    _ => {
-                        return Err(io::Error::other(format!(
-                            "fttr.optical.{key} must be 0 or 1"
-                        )))
-                    }
-                };
-                match key {
-                    "enabled" => settings.enabled = value,
-                    "downstream_tx_enabled" => settings.downstream_tx_enabled = value,
-                    "fec_enabled" => settings.fec_enabled = value,
-                    _ => {
-                        return Err(io::Error::other(format!(
-                            "unsupported optical option {key}"
-                        )))
-                    }
-                }
-            }
-        }
-    }
-    Ok(settings)
 }
 
 #[cfg(test)]
@@ -465,19 +371,5 @@ mod tests {
         assert_eq!(fs::read(&config).unwrap(), next);
         assert!(!dir.join(".optical-test.tmp").exists());
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn offline_shutdown_cannot_claim_live_owner_and_drop_releases_lock() {
-        let path =
-            std::env::temp_dir().join(format!("fttr-optical-lock-test-{}", std::process::id()));
-        let owner = claim_owner_at(&path).unwrap();
-        assert_eq!(
-            claim_owner_at(&path).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        drop(owner);
-        drop(claim_owner_at(&path).unwrap());
-        fs::remove_file(path).unwrap();
     }
 }

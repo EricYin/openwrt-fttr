@@ -1,6 +1,9 @@
 //! Compile the complete template and inventory into a deterministic V0 plan.
 use super::*;
 use crate::{domain::WifiSecurity, provisioning::model::*};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,

@@ -135,6 +135,6 @@ pub fn run(command: &str, args: &[String]) -> io::Result<i32> {
     })
 }
 fn send(v: Value) -> io::Result<Value> {
-    let reply = crate::ipc::send_ipc_command(&format!("PROVISIONING {v}"))?;
+    let reply = fttr_core::legacy_ipc::send_ipc_command(&format!("PROVISIONING {v}"))?;
     serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }

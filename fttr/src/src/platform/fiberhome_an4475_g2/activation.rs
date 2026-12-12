@@ -16,10 +16,12 @@ use super::{
     protocol::{Bus, Fsl, MAX_ROW},
 };
 use crate::platform::diagnostics::RegisterSpace;
+pub use fttr_core::fiberhome::gem::{
+    configure_gem_port, set_gem_wmci_aes, ACTIVE_REG_WORDS, BMP_CFG_ONU_ACTIVE, MAX_ONU_INDEX,
+    PORTID_CFG_TAB, UP_WMCI_AES_EN_CFG_TAB,
+};
 use std::{io, time::Duration};
 
-/// `BMP_CFG_ONU_ACTIVE` (reg ID `0x1`, 128-bit / 4 words, base address `0x602`).
-pub const BMP_CFG_ONU_ACTIVE: u32 = 0x602;
 /// `BMP_CFG_RG_REQ` (reg ID `0x6`, 42-bit / 2 words, base address `0x60f`).
 pub const BMP_CFG_RG_REQ: u32 = 0x60f;
 /// `BWMAP_CFG_BASIC` (reg ID `0x9`, 57-bit / 2 words, base address `0x619`).
@@ -44,10 +46,6 @@ pub const PLOAM_US_FILTER_CFG: u32 = 0x458;
 pub const RSM_CFG_TCONT_CLR: u32 = 0x800;
 /// `RSM_ALM` (reg ID `0x165`, 23-bit / 1 word, base address `0x810`).
 pub const RSM_ALM: u32 = 0x810;
-/// `PORTID_CFG_TAB` (mem ID `0xf`, 1024 x 32-bit rows, base address `0x48a`).
-pub const PORTID_CFG_TAB: u32 = 0x48a;
-/// `GPON_UP_WMCI_AES_EN_CFG_TAB` (mem ID `0x14`, 512 x 16-bit rows, base address `0x4a7`).
-pub const UP_WMCI_AES_EN_CFG_TAB: u32 = 0x4a7;
 /// `STATIS_US_GEM_EN_TAB` (mem ID `0x17`, 4096 x 9-bit rows, base address `0x81a`).
 pub const STATIS_US_GEM_EN_TAB: u32 = 0x81a;
 /// `STATIS_DS_GEM_EN_TAB` (mem ID `0x1f`, 4096 x 9-bit rows, base address `0x767`).
@@ -65,8 +63,6 @@ pub const PLOAM_MSG_BER_INTERVAL: u8 = 0x12;
 pub const DEFAULT_BER_INTERVAL: u32 = 28_800_000;
 pub const PLOAM_DEFAULT_REPEAT: u8 = 3;
 pub const MAX_PLOAM_FILTER_SLOTS: u8 = 4;
-pub const MAX_ONU_INDEX: u16 = 127;
-pub const ACTIVE_REG_WORDS: usize = 4;
 const BMP_STA_RANGE_ACK: u32 = 1 << 3;
 const BMP_PLS_RG_REQ: u32 = 1 << 0;
 const RSM_ALM_TCONT_CLR_FAIL: u32 = 1 << 22;
@@ -430,34 +426,6 @@ pub fn remove_onu<B: Bus>(
     Ok(())
 }
 
-/// Updates one 8-bit slot in `PORTID_CFG_TAB` (`0x48a`), preserving the
-/// other three GEM slots packed into the same 32-bit row.
-pub fn configure_gem_port<B: Bus>(
-    fsl: &mut Fsl<B>,
-    onu_index: u16,
-    flag: u8,
-    gem_port_id: u16,
-    enable: bool,
-) -> io::Result<()> {
-    if u32::from(gem_port_id) > MAX_ROW || onu_index > MAX_ONU_INDEX || flag > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid GEM Port-ID, ONU index, or flag",
-        ));
-    }
-    let row = u32::from(gem_port_id >> 2);
-    let shift = u32::from(gem_port_id & 0x3) * 8;
-    let slot_mask = 0xffu32 << shift;
-    let entry = if enable {
-        u32::from((onu_index as u8 & 0x7f) | (flag << 7)) << shift
-    } else {
-        0
-    };
-    let mut words = fsl.read(RegisterSpace::Memory, PORTID_CFG_TAB, row, 1)?;
-    words[0] = (words[0] & !slot_mask) | entry;
-    fsl.write(RegisterSpace::Memory, PORTID_CFG_TAB, row, &words)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GemStatisDirection {
     Upstream,
@@ -493,37 +461,6 @@ pub fn range_request<B: Bus>(
     )?;
     checkpoint(Duration::ZERO)?;
     fsl.write(RegisterSpace::Register, BMP_PLS_REQ, 0, &[BMP_PLS_RG_REQ])
-}
-
-/// Updates one GEM Port-ID's upstream WMCI (`[15:8]`) and AES (`[7:0]`) bits
-/// in `GPON_UP_WMCI_AES_EN_CFG_TAB` (`0x4a7`), preserving the other 7 GEMs in
-/// the same 16-bit row (`fsldrv_gpon_common_us_wmci_cfg`).
-pub fn set_gem_wmci_aes<B: Bus>(
-    fsl: &mut Fsl<B>,
-    gem_port_id: u16,
-    wmci_enable: bool,
-    aes_enable: bool,
-) -> io::Result<()> {
-    if u32::from(gem_port_id) > MAX_ROW {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "GEM Port-ID exceeds 12-bit GPON range",
-        ));
-    }
-    let row = u32::from(gem_port_id >> 3);
-    let bit = u32::from(gem_port_id & 0x7);
-    let aes_mask = 1u32 << bit;
-    let wmci_mask = 1u32 << (bit + 8);
-    let mut words = fsl.read(RegisterSpace::Memory, UP_WMCI_AES_EN_CFG_TAB, row, 1)?;
-    let mut val = words[0] & !(aes_mask | wmci_mask);
-    if aes_enable {
-        val |= aes_mask;
-    }
-    if wmci_enable {
-        val |= wmci_mask;
-    }
-    words[0] = val;
-    fsl.write(RegisterSpace::Memory, UP_WMCI_AES_EN_CFG_TAB, row, &words)
 }
 
 /// Configures 9-bit per-GEM statistics enable (`bit 8`) and 8-bit counter

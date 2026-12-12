@@ -5,7 +5,7 @@ use crate::cwmp::{
 
 // ZTE ZXHN G1612 China Telecom FTTR sub-gateway contract.
 pub const CONTRACT: Contract = Contract {
-    id: "zte-g1612-ct",
+    id: fttr_core::cwmp_ids::ZTE_G1612,
     vendor: "ct",
     writes_verified: true,
     wlan: WlanContract {

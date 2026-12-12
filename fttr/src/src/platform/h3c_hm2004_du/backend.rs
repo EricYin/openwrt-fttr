@@ -26,16 +26,11 @@ impl PlatformBackend for Hm2004Du {
         &RESOURCES
     }
     fn operations(&self) -> fttr_api::PlatformOperations {
-        fttr_api::PlatformOperations {
-            optical_control: true,
-            transceiver_telemetry: true,
-            fpga_diagnostics: true,
-            bosa_diagnostics: true,
-            calibration_profile: Some(fttr_api::PlatformCalibrationProfile::Ux3326),
-            npu_offload: cfg!(feature = "npu"),
-            omci_mib: true,
-            downstream_fec: true,
-        }
+        fttr_core::platform::operations(
+            fttr_core::platform::adapter::PlatformId::H3cHm2004Du,
+            cfg!(feature = "npu"),
+            false,
+        )
     }
     fn transport(&self, id: u8, _epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>> {
         Ok(Box::new(omci::fmcs::FmcsTransport::open(id)?))

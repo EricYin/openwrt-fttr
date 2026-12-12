@@ -3,13 +3,12 @@ use super::command;
 use fttr_api::NpuAdmissionModel;
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-pub const MASK: &str = "/sys/module/h3c_fmcs/parameters/bridge_offload_mask";
-pub const DIRECTIONS: &str = "/sys/module/airoha_eth/parameters/fttr_offload_directions";
+pub use fttr_core::npu_admission::{Admission, DIRECTIONS, MASK};
 pub const NET: &str = "/sys/class/net";
 pub const POLL_FAST: Duration = Duration::from_secs(2);
 pub const POLL_STEADY: Duration = Duration::from_secs(10);
@@ -254,206 +253,7 @@ impl Reconciler {
     }
 }
 
-pub fn text_offload_flag(table: &str) -> bool {
-    named_offload_flag(table, "bridge", "fb")
-}
-
-fn named_offload_flag(table: &str, family: &str, name: &str) -> bool {
-    let lines: Vec<_> = table
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    lines.first().copied() == Some(format!("table {family} fw4 {{").as_str())
-        && lines.get(1).copied() == Some(format!("flowtable {name} {{").as_str())
-        && lines
-            .iter()
-            .any(|line| line.trim_end_matches(';') == "flags offload")
-}
-
-pub fn hooks_ready(table: &serde_json::Value, ports: &[(String, Vec<String>)], text: &str) -> bool {
-    table["nftables"].as_array().is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            let flow = &entry["flowtable"];
-            flow["family"] == "bridge"
-                && flow["table"] == "fw4"
-                && flow["name"] == "fb"
-                && flow["hook"] == "ingress"
-                && match flow.get("flags") {
-                    Some(flags) => flags
-                        .as_array()
-                        .is_some_and(|flags| flags.iter().any(|flag| flag == "offload")),
-                    None => text_offload_flag(text),
-                }
-                && flow["dev"].as_array().is_some_and(|devices| {
-                    ports.iter().all(|(port, _)| {
-                        devices
-                            .iter()
-                            .any(|device| device.as_str() == Some(port.as_str()))
-                    })
-                })
-        })
-    })
-}
-
-pub fn routed_hooks_ready(table: &serde_json::Value, text: &str) -> bool {
-    table["nftables"].as_array().is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            let flow = &entry["flowtable"];
-            flow["family"] == "inet"
-                && flow["table"] == "fw4"
-                && flow["name"] == "ft"
-                && flow["hook"] == "ingress"
-                && match flow.get("flags") {
-                    Some(flags) => flags
-                        .as_array()
-                        .is_some_and(|flags| flags.iter().any(|flag| flag == "offload")),
-                    None => named_offload_flag(text, "inet", "ft"),
-                }
-                && flow["dev"]
-                    .as_array()
-                    .is_some_and(|devices| devices.iter().any(|device| device == "fttr0"))
-        })
-    })
-}
-
-pub struct Admission {
-    pub model: NpuAdmissionModel,
-    pub path: PathBuf,
-    pub directions_path: PathBuf,
-    pub stopped: bool,
-}
-
-impl Admission {
-    pub fn for_model(model: NpuAdmissionModel) -> Self {
-        match model {
-            NpuAdmissionModel::PortMask => Self::new(MASK),
-            NpuAdmissionModel::DirectionOnly => Self::new_direction_only(DIRECTIONS),
-        }
-    }
-
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self::new_with_directions(path, DIRECTIONS)
-    }
-
-    pub fn new_with_directions(
-        path: impl Into<PathBuf>,
-        directions_path: impl Into<PathBuf>,
-    ) -> Self {
-        Self {
-            model: NpuAdmissionModel::PortMask,
-            path: path.into(),
-            directions_path: directions_path.into(),
-            stopped: false,
-        }
-    }
-
-    pub fn new_direction_only(directions_path: impl Into<PathBuf>) -> Self {
-        Self {
-            model: NpuAdmissionModel::DirectionOnly,
-            path: PathBuf::new(),
-            directions_path: directions_path.into(),
-            stopped: false,
-        }
-    }
-
-    pub fn current_directions(&self) -> io::Result<u8> {
-        match text(&self.directions_path) {
-            Ok(value) => value.parse().map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn set_directions(&self, mask: u8) -> io::Result<()> {
-        let mask = if self.stopped { 0 } else { mask };
-        let path = self.directions_path.as_path();
-        if !path.try_exists()? {
-            if self.model == NpuAdmissionModel::PortMask {
-                let routed = self.path.with_file_name("routed_offload_mask");
-                if routed.try_exists()? && text(&routed)? != "0" {
-                    fs::write(routed, "0\n")?;
-                }
-                if mask & 3 != 0 {
-                    return Err(io::Error::other(
-                        "WAN direction policy requires Airoha patch 933",
-                    ));
-                }
-                return Ok(());
-            }
-            if mask != 0 {
-                return Err(io::Error::other(
-                    "fttr_offload_directions sysfs parameter unavailable",
-                ));
-            }
-            return Ok(());
-        }
-        if text(path)? != mask.to_string() {
-            fs::write(path, format!("{mask}\n"))?;
-            if text(path)? != mask.to_string() {
-                return Err(io::Error::other(
-                    "NPU direction admission readback mismatch",
-                ));
-            }
-            eprintln!("[*] NPU direction admission mask={mask}");
-        }
-        Ok(())
-    }
-
-    pub fn withdraw(&mut self) -> io::Result<()> {
-        match self.model {
-            NpuAdmissionModel::DirectionOnly => self.set_directions(0),
-            NpuAdmissionModel::PortMask => {
-                let directions = self.set_directions(0);
-                let bridge = self.set(0);
-                let routed = self.set_routed(0);
-                directions.and(bridge).and(routed)
-            }
-        }
-    }
-
-    pub fn current(&self) -> io::Result<u16> {
-        self.current_mode(false)
-    }
-
-    pub fn current_mode(&self, routed: bool) -> io::Result<u16> {
-        let path = if routed {
-            self.path.with_file_name("routed_offload_mask")
-        } else {
-            self.path.clone()
-        };
-        match text(path) {
-            Ok(value) => value.parse().map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn set(&mut self, mask: u16) -> io::Result<()> {
-        self.set_mode(false, mask)
-    }
-
-    pub fn set_routed(&mut self, mask: u16) -> io::Result<()> {
-        self.set_mode(true, mask)
-    }
-
-    pub fn set_mode(&mut self, routed: bool, mask: u16) -> io::Result<()> {
-        let mask = if self.stopped { 0 } else { mask };
-        if self.current_mode(routed)? != mask {
-            let path = if routed {
-                self.path.with_file_name("routed_offload_mask")
-            } else {
-                self.path.clone()
-            };
-            fs::write(path, format!("{mask}\n"))?;
-            eprintln!(
-                "[*] NPU {} admission mask={mask}",
-                if routed { "routed" } else { "bridge" }
-            );
-        }
-        Ok(())
-    }
-}
+pub use fttr_core::npu_hooks::{hooks_ready, routed_hooks_ready, text_offload_flag};
 
 fn current_token(adm: &Admission, routed: bool, onu_bridge: bool) -> io::Result<u16> {
     match adm.model {
@@ -985,7 +785,7 @@ mod tests {
             fs::write(root.join("fttr128/brport/state"), "2").unwrap();
         }
 
-        // With only 1 port forwarding, onu_bridge bit (4) is now admissible (single-port bridge).
+        // A single forwarding port still permits both routed and bridge directions.
         fs::write(root.join("fttr2/brport/state"), "2").unwrap();
         let d1 = topology_for_model(
             NpuAdmissionModel::DirectionOnly,
@@ -994,7 +794,7 @@ mod tests {
             &directions,
         )
         .unwrap();
-        assert_eq!(d1.direction_mask, 3);
+        assert_eq!(d1.direction_mask, 7);
         let bridge_only = topology_for_model(
             NpuAdmissionModel::DirectionOnly,
             &policy,
