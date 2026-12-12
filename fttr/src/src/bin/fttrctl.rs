@@ -16,6 +16,9 @@ mod mqtt_command;
 #[cfg(feature = "platform-fiberhome-an4475-g2")]
 #[path = "fttrctl/omci_mailbox.rs"]
 mod omci_mailbox_command;
+#[cfg(feature = "platform-fiberhome-an4475-g2")]
+#[path = "fttrctl/onu_reboot.rs"]
+mod onu_reboot_command;
 #[path = "fttrctl/pon_stats.rs"]
 mod pon_stats_command;
 #[cfg(feature = "device-hl202")]
@@ -39,6 +42,7 @@ Commands:\n  \
   hardware DEVICE COMMAND  Exclusive offline register/memory diagnostics (JSON; hardware help)\n  \
   pon-stats ONU_ID [--samples N] [--interval-ms N] [--json]  Read-only AN4475-G2 PON counters / PHY\n  \
   omci-mailbox ONU_ID SERIAL GENERATION [--management-caps | --management-inventory | --echo TEXT | --uci-get PACKAGE SECTION OPTION INDEX | --uci-section PACKAGE INDEX | --uci-option PACKAGE SECTION INDEX | --uci-preview-set PACKAGE SECTION OPTION < VALUE_FILE | --uci-stage-raw < REQUEST_FILE]  OMCI private mailbox (0xff98) / UCI diagnostics\n  \
+  omci-reboot ONU_ID SERIAL GENERATION [--json]  Single-shot standard OMCI ONU-G reboot; unknown outcomes are not retried\n  \
   fpga-read <addr>     Directly read 32-bit FPGA hardware register\n  \
   fpga-diag [ONU_ID|all] [--samples N] [--interval-ms N] [--json] [--offline]\n  \
   fpga-write <a> <v>   Directly write 32-bit FPGA hardware register\n  \
@@ -69,7 +73,7 @@ Commands:\n  \
             continue;
         }
         if !cfg!(feature = "platform-fiberhome-an4475-g2")
-            && matches!(command, "pon-stats" | "omci-mailbox")
+            && matches!(command, "pon-stats" | "omci-mailbox" | "omci-reboot")
         {
             continue;
         }
@@ -857,6 +861,14 @@ fn main() {
             Err(error) => {
                 eprintln!("OMCI mailbox: {error}");
                 exit(1);
+            }
+        },
+        #[cfg(feature = "platform-fiberhome-an4475-g2")]
+        "omci-reboot" => match onu_reboot_command::run(&args[2..]) {
+            Ok(code) => exit(code),
+            Err(error) => {
+                eprintln!("OMCI reboot: {error}");
+                exit(2);
             }
         },
         "fpga-read" => {

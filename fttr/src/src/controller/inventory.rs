@@ -171,6 +171,8 @@ pub(crate) enum WorkerRequest {
     Attribute(super::attribute_probe::Request),
     Fec(super::fec::Request),
     OmciMailbox(super::omci_mailbox::Request),
+    #[cfg(feature = "platform-fiberhome-an4475-g2")]
+    Reboot(super::onu_reboot::Request),
 }
 
 /// Default output is one JSON document; human-readable summary is a client view.

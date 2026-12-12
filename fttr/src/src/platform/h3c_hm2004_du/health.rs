@@ -357,6 +357,10 @@ fn run(
         }
         if let Some(request) = requests.and_then(|requests| requests.try_recv().ok()) {
             match request {
+                #[cfg(feature = "platform-fiberhome-an4475-g2")]
+                super::inventory::WorkerRequest::Reboot(request) => {
+                    let _ = request.reply.send(serde_json::json!({"status":"not_sent", "error":"unsupported platform"}));
+                }
                 super::inventory::WorkerRequest::OmciMailbox(request) => {
                     let _ = request.reply.send(Err(io::Error::other(
                         "OMCI mailbox is unavailable on this platform",

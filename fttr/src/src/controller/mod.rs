@@ -15,6 +15,8 @@ pub mod management;
 pub mod mqtt;
 pub mod mqtt_bridge;
 pub(crate) mod omci_mailbox;
+#[cfg(feature = "platform-fiberhome-an4475-g2")]
+pub(crate) mod onu_reboot;
 pub(crate) mod optical_owner;
 pub(crate) mod pon_mac;
 pub mod profile;

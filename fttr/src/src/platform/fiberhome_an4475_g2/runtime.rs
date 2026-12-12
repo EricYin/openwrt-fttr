@@ -1776,6 +1776,13 @@ fn ipc_handler(
             };
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
+        } else if let Some(request) = line.strip_prefix("OMCI_REBOOT ") {
+            let response = match serde_json::from_str::<crate::controller::onu_reboot::Command>(request) {
+                Ok(command) => crate::controller::onu_reboot::dispatch(command, &services, &stream),
+                Err(error) => serde_json::json!({"status":"not_sent", "error":error.to_string()}),
+            };
+            let _ = serde_json::to_writer(&mut stream, &response);
+            let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("OMCI_MAILBOX ") {
             let result = serde_json::from_str::<crate::controller::omci_mailbox::Command>(request)
                 .map_err(std::io::Error::other)

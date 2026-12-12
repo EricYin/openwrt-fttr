@@ -62,6 +62,7 @@ fn render() -> BTreeMap<&'static str, String> {
     // Async envelopes contain serialized JSON; register their final payloads too.
     add::<CalibrationApplied>(&mut types);
     add::<MibSnapshot>(&mut types);
+    add::<OnuRebootReply>(&mut types);
     add::<HlReportReply>(&mut types);
     add::<HlAccountReply>(&mut types);
     add::<HlExecReply>(&mut types);

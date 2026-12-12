@@ -461,6 +461,17 @@ impl OmciSession {
             .map_err(SingleShotError::NotSent)?;
         self.set_once(class_id, entity_id, mask, &data)
     }
+    /// G.988 (11/2022), §A.3.35: condition 0 requests an unconditional reboot.
+    /// A missing response is uncertain because the ONU may already be rebooting,
+    /// so this baseline Reboot operation is never retried.
+    /// <https://www.itu.int/rec/T-REC-G.988-202211-I/en>
+    pub fn reboot_once(&mut self) -> Result<(), SingleShotError> {
+        let mut payload = [0; 32];
+        payload[0] = 0;
+        let frame = self
+            .transact_once(0x59, 256, 0, payload)?;
+        check_result(&frame).map_err(SingleShotError::Rejected)
+    }
     pub fn create(&mut self, class_id: u16, entity_id: u16, data: &[u8]) -> io::Result<()> {
         let frame = self.request(
             Action::Create,

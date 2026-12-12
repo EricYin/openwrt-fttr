@@ -70,6 +70,10 @@ pub(super) fn watch(
             collector.interrupt_upload();
             gate.close()?;
             match request {
+                #[cfg(feature = "platform-fiberhome-an4475-g2")]
+                inventory::WorkerRequest::Reboot(request) => {
+                    let _ = request.reply.send(serde_json::json!({"status":"not_sent", "error":"unsupported platform"}));
+                }
                 inventory::WorkerRequest::Fec(request) => {
                     let result = fec::run(platform, &request, Some(cancellation.clone()));
                     let _ = request.reply.send(result);
