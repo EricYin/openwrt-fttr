@@ -178,7 +178,9 @@ const RadioProbe = struct {
             error.TooLarge => return .unavailable,
             else => return err,
         };
-        if (disabled) |field| if (field.is_list or !std.mem.eql(u8, field.data, "0")) return .unavailable;
+        // A disabled radio can still be managed: the wireless transaction
+        // enables it when an enabled AP targets it.
+        if (disabled) |field| if (field.is_list) return .unavailable;
         const band = runtime.Band.parse((try ctx.scalar("wireless", name, "band")) orelse return .unavailable) orelse return .unavailable;
         return if (self.supportsAp(name, band, self.deadline) catch false) self.hostapd else .unavailable;
     }

@@ -229,6 +229,7 @@ pub fn render(lib: *abi.Library, network: *uci.Context, baseline_id: plan.Id, do
                     try ctx.mutate(.set, package, name, null, ap);
                     changed = true;
                 }
+                if (!settings.disabled.?) changed = (try set(&ctx, r.name, "disabled", "0")) or changed;
                 changed = (try set(&ctx, name, "mode", "ap")) or changed;
                 changed = (try set(&ctx, name, "device", r.name)) or changed;
                 changed = (try set(&ctx, name, "network", binding)) or changed;
@@ -287,7 +288,7 @@ test "V0 WLAN candidate creates desired AP, retires observed profiles and skips 
     defer network.deinit();
     var network_config = "config interface 'fttr_i_aaaaaaaa'\n option proto 'none'\nconfig interface 'lan'\n option proto 'static'\n".*;
     try network.importMemory("network", &network_config);
-    var original = ("config wifi-device 'radio0'\n option channel '1'\n" ++
+    var original = ("config wifi-device 'radio0'\n option channel '1'\n option disabled '1'\n" ++
         "config wifi-iface 'default_radio0'\n option mode 'ap'\n" ++
         "config wifi-iface\n option mode 'sta'\n").*;
     const radios = [_]Radio{.{ .name = "radio0", .modes = .initMany(&.{ .none, .psk2 }) }};
@@ -337,6 +338,7 @@ test "V0 WLAN candidate creates desired AP, retires observed profiles and skips 
     defer result.deinit();
     try result.importMemory(package, updated);
     try t.expectEqualStrings("1", (try result.scalar(package, "radio0", "channel")).?);
+    try t.expectEqualStrings("0", (try result.scalar(package, "radio0", "disabled")).?);
     try t.expectEqualStrings("Lab24", (try result.scalar(package, "fttr_w_aaaaaaaa", "ssid")).?);
     try t.expectEqualStrings("fttr_i_aaaaaaaa", (try result.scalar(package, "fttr_w_aaaaaaaa", "network")).?);
     try t.expectError(error.NotFound, result.sectionAt(package, 2));

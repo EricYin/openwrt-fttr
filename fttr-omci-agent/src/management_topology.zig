@@ -189,7 +189,7 @@ pub const RadioRegistry = struct {
                 error.TooLarge => continue,
                 else => return err,
             };
-            if (disabled) |field| if (field.is_list or !eql(u8, field.data, "0")) continue;
+            if (disabled) |field| if (field.is_list) continue;
             const band = runtime.Band.parse((try ctx.scalar("wireless", section.name, "band")) orelse continue) orelse continue;
             if (!(supports_ap(section.name, band, deadline) catch false)) continue;
             if (self.len == max_radios) return error.TooLarge;
