@@ -315,6 +315,12 @@ impl Handlers {
         serde_json::from_str(&crate::provisioning::control("{\"op\":\"check\"}"))
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
+    fn config_check_candidate(
+        &self,
+        request: ConfigCandidateRequest,
+    ) -> Result<ConfigCheckReply, i32> {
+        Ok(crate::provisioning::check_candidate(request))
+    }
     fn config_reload(&self, _: EmptyRequest) -> Result<ConfigReloadReply, i32> {
         serde_json::from_str(&crate::provisioning::control("{\"op\":\"reload\"}"))
             .map_err(|_| UBUS_ERROR_INTERNAL)
@@ -322,6 +328,10 @@ impl Handlers {
     fn sync(&self, request: SyncRequest) -> Result<SyncReply, i32> {
         let payload = request.provisioning_request().map_err(|_| 2)?;
         serde_json::from_str(&crate::provisioning::control(&payload.to_string()))
+            .map_err(|_| UBUS_ERROR_INTERNAL)
+    }
+    fn onu_reboot(&self, _: OnuRebootRequest) -> Result<JobStartReply, i32> {
+        serde_json::from_value(fttr_jobs::error("OMCI reboot is unsupported on this platform"))
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {

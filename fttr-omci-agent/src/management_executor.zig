@@ -272,8 +272,11 @@ pub const ProductionRuntime = struct {
                 if (field.kind == .delete) {
                     if (try ctx.scalar("wireless", name, "network") != null) return false;
                 } else {
-                    const target = (try findEntryById(document, try field.reference())) orelse return false;
-                    const expected = target.name orelse return false;
+                    const id = try field.reference();
+                    const expected = if (std.mem.eql(u8, &id, &plan.locatorId(.network, "interface", .named, "lan"))) "lan" else blk: {
+                        const target = (try findEntryById(document, id)) orelse return false;
+                        break :blk target.name orelse return false;
+                    };
                     if (!std.mem.eql(u8, (try ctx.scalar("wireless", name, "network")) orelse return false, expected)) return false;
                 }
             } else if (field.kind == .boolean) {
@@ -473,7 +476,12 @@ pub const ProductionRuntime = struct {
                             } else if (std.mem.eql(u8, field.option, "disabled")) {
                                 disabled = try field.boolean();
                             } else if (std.mem.eql(u8, field.option, "network") and field.kind == .reference) {
-                                bridge_name = try findBridgeForNetworkId(document, try field.reference());
+                                const id = try field.reference();
+                                if (std.mem.eql(u8, &id, &plan.locatorId(.network, "interface", .named, "lan"))) {
+                                    bridge_name = (try net_ctx.scalar("network", "lan", "device")) orelse (try net_ctx.scalar("network", "lan", "ifname"));
+                                } else {
+                                    bridge_name = try findBridgeForNetworkId(document, id);
+                                }
                             }
                         }
                         const wlan_outcome: tx.Outcome = blk: {
@@ -818,6 +826,7 @@ test "V0 production runtime executes full two-stage plan and verifies stage obse
     try Env.writeConfig(fd, "wireless",
         \\config wifi-device 'radio0'
         \\ option band '2g'
+        \\ option disabled '1'
         \\config wifi-iface
         \\ option mode 'ap'
         \\ option ssid 'AnonLeftover'
@@ -1174,6 +1183,12 @@ test "V0 production runtime executes full two-stage plan and verifies stage obse
     try t.expect(std.mem.indexOf(u8, final_wlan, "default_radio0") == null);
     try t.expect(std.mem.indexOf(u8, final_wlan, "AnonLeftover") == null);
     try t.expect(std.mem.indexOf(u8, final_wlan, "fttr_w_cs63tb33") != null);
+    var final_lib = try Env.lib();
+    defer final_lib.close();
+    var final_ctx = try @import("uci.zig").Context.init(&final_lib);
+    defer final_ctx.deinit();
+    try final_ctx.importMemory("wireless", final_wlan);
+    try t.expectEqualStrings("0", (try final_ctx.scalar("wireless", "radio0", "disabled")).?);
 }
 
 pub const Executor = struct {

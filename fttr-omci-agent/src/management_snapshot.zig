@@ -178,7 +178,9 @@ const RadioProbe = struct {
             error.TooLarge => return .unavailable,
             else => return err,
         };
-        if (disabled) |field| if (field.is_list or !std.mem.eql(u8, field.data, "0")) return .unavailable;
+        // A disabled radio can still be managed: the wireless transaction
+        // enables it when an enabled AP targets it.
+        if (disabled) |field| if (field.is_list) return .unavailable;
         const band = runtime.Band.parse((try ctx.scalar("wireless", name, "band")) orelse return .unavailable) orelse return .unavailable;
         return if (self.supportsAp(name, band, self.deadline) catch false) self.hostapd else .unavailable;
     }
@@ -255,6 +257,12 @@ fn encodeFields(ctx: *uci.Context, pkg: usize, section: uci.SectionInfo, index: 
             }
             continue;
         };
+        if (pkg == 1 and !opt.is_list and in(opt.name, "disabled hidden")) {
+            const raw = (try ctx.get(package, section.name, opt.name, 0, scratch)).data;
+            try w.int(10);
+            try w.put(&.{if (std.mem.eql(u8, raw, "1")) 0xf5 else 0xf4});
+            continue;
+        }
         switch (classify(pkg, opt.name)) {
             .unknown => {
                 try w.int(8);
@@ -1075,6 +1083,7 @@ test "inventory freezes pages, masks secrets and marks unreadable packages" {
     const anonymous = plan.locatorId(.wireless, "wifi-iface", .anonymous, "unique");
     try expectWlanLocator(document, named, "\x00\x6edefault_radio0");
     try expectWlanLocator(document, anonymous, "\x01\x66unique");
+    try std.testing.expect(std.mem.indexOf(u8, document, "\x83\x68disabled\x0a\xf5") != null);
     var digest: [32]u8 = undefined;
     Sha.hash(document, &digest, .{});
     try std.testing.expectEqualSlices(u8, &digest, out[6..38]);

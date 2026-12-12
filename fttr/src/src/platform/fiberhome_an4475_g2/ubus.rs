@@ -109,6 +109,12 @@ impl Handlers {
         serde_json::from_str(&crate::provisioning::control("{\"op\":\"check\"}"))
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
+    fn config_check_candidate(
+        &self,
+        request: ConfigCandidateRequest,
+    ) -> Result<ConfigCheckReply, i32> {
+        Ok(crate::provisioning::check_candidate(request))
+    }
     fn config_reload(&self, _: EmptyRequest) -> Result<ConfigReloadReply, i32> {
         serde_json::from_str(&crate::provisioning::control("{\"op\":\"reload\"}"))
             .map_err(|_| UBUS_ERROR_INTERNAL)
@@ -117,6 +123,14 @@ impl Handlers {
         let payload = request.provisioning_request().map_err(|_| 2)?;
         serde_json::from_str(&crate::provisioning::control(&payload.to_string()))
             .map_err(|_| UBUS_ERROR_INTERNAL)
+    }
+    fn onu_reboot(&self, request: OnuRebootRequest) -> Result<JobStartReply, i32> {
+        let command = crate::controller::onu_reboot::Command {
+            onu_id: request.onu_id,
+            serial: request.serial,
+            generation: request.generation,
+        };
+        crate::controller::onu_reboot::start_ubus(command, &self.services, &self.jobs)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {
         std::thread::Builder::new()

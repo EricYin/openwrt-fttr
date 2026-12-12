@@ -634,3 +634,89 @@ fn single_shot_transact_once_sends_only_once_on_timeout() {
     assert!(matches!(err, SingleShotError::UncertainAfterSend(_)));
     assert_eq!(count.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn onu_g_reboot_uses_immediate_condition_and_is_single_shot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct RebootTransport {
+        sent: Arc<AtomicUsize>,
+        request: Arc<Mutex<Option<BaselineFrame>>>,
+        result: Option<u8>,
+    }
+    impl OmciTransport for RebootTransport {
+        fn send(&mut self, request: &BaselineFrame) -> io::Result<()> {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            *self
+                .request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(*request);
+            Ok(())
+        }
+        fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
+            let Some(request) = *self
+                .request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            else {
+                return Ok(None);
+            };
+            let mut response = request;
+            response.message_type = 0x39;
+            response.payload = [0; 32];
+            response.payload[0] = self.result.unwrap_or(0);
+            Ok(Some(response))
+        }
+    }
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let captured = Arc::new(Mutex::new(None));
+    let mut session = OmciSession::new(RebootTransport {
+        sent: sent.clone(),
+        request: captured.clone(),
+        result: None,
+    });
+    session.reboot_once().unwrap();
+    let request = captured
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap();
+    assert_eq!(request.message_type, 0x59);
+    assert_eq!((request.class_id, request.instance_id), (256, 0));
+    assert_eq!(request.payload[0], 0);
+    assert!(request.payload[1..].iter().all(|&byte| byte == 0));
+    assert_eq!(sent.load(Ordering::Relaxed), 1);
+    let rejected_sent = Arc::new(AtomicUsize::new(0));
+    let mut rejected = OmciSession::new(RebootTransport {
+        sent: rejected_sent.clone(),
+        request: Arc::new(Mutex::new(None)),
+        result: Some(3),
+    });
+    assert!(matches!(
+        rejected.reboot_once(),
+        Err(SingleShotError::Rejected(_))
+    ));
+    assert_eq!(rejected_sent.load(Ordering::Relaxed), 1);
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    // A dropped reboot reply cannot be interpreted as failure or retried.
+    struct NoReply {
+        sent: Arc<AtomicUsize>,
+    }
+    impl OmciTransport for NoReply {
+        fn send(&mut self, _request: &BaselineFrame) -> io::Result<()> {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
+            Ok(None)
+        }
+    }
+    let mut timed_out = OmciSession::new(NoReply { sent: sent.clone() });
+    assert!(matches!(
+        timed_out.reboot_once(),
+        Err(SingleShotError::UncertainAfterSend(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert_eq!(sent.load(Ordering::Relaxed), 1);
+}
