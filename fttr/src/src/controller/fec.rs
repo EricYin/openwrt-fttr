@@ -6,57 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Command {
-    onu_id: u8,
-    serial: String,
-    generation: u64,
-    ani: u16,
-    #[serde(default)]
-    create_pm: bool,
-}
+pub(crate) use fttr_core::fec::Command;
 pub(crate) struct Request {
     fec_generation: u64,
     command: Command,
     deadline: Instant,
     pub reply: std::sync::mpsc::Sender<io::Result<serde_json::Value>>,
-}
-
-/// Read live PM, optionally creating only a missing standard class 312 instance.
-pub fn read(id: u8, create_pm: bool) -> io::Result<()> {
-    // The daemon owns policy; report disabled support before ANI discovery errors.
-    let status: fttr_api::StatusReply =
-        serde_json::from_str(&crate::ipc::send_ipc_command("STATUS")?).map_err(io::Error::other)?;
-    let onu = status
-        .sub_gateways
-        .iter()
-        .find(|onu| onu.onu_id == id)
-        .ok_or_else(|| io::Error::other("ONU not found"))?;
-    let ani = onu
-        .fec
-        .as_ref()
-        .and_then(|fec| fec.ani_entity_id)
-        .ok_or_else(|| {
-            io::Error::other("FEC disabled or awaiting current ANI-G discovery; check optical.fec_enabled and retry after telemetry poll")
-        })?;
-    let command = Command {
-        onu_id: id,
-        serial: onu.serial_number.clone(),
-        generation: onu.business_status.generation,
-        ani,
-        create_pm,
-    };
-    let response = crate::ipc::send_ipc_command(&format!(
-        "FEC_PM {}",
-        serde_json::to_string(&command).map_err(io::Error::other)?
-    ))?;
-    let value: serde_json::Value = serde_json::from_str(&response).map_err(io::Error::other)?;
-    if let Some(error) = value.get("error") {
-        return Err(io::Error::other(error.to_string()));
-    }
-    println!("{response}");
-    Ok(())
 }
 
 pub(crate) fn control(

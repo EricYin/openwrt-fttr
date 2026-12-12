@@ -7,7 +7,7 @@ pub const OPTICAL_TX: &str = "InternetGatewayDevice.WANDevice.1.X_CMCC_GponInter
 
 /// UNP720Z on a China Mobile iHGU data model: WAN names carry the `Mark` suffix.
 pub const CONTRACT: Contract = Contract {
-    id: "unp720z-cm",
+    id: fttr_core::cwmp_ids::UNP720Z,
     // Enabled by operator approval for the template sync. The WLAN names and
     // value spellings come from read-only evidence; if a write is not read
     // back, set this back to false and stop.

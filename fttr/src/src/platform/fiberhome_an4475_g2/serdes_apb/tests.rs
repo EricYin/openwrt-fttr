@@ -1,8 +1,18 @@
 use super::*;
+use crate::platform::fiberhome_an4475_g2::protocol::Fsl;
 use crate::platform::fiberhome_an4475_g2::test_support::{
     message, read, write, Mock, Script, Step,
 };
 use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
+
+// Expected wire-level register addresses and bit assignments.
+const BUS_SELECT: u32 = 0x1100;
+const APB_WDATA: u32 = 0x1101;
+const APB_RDATA: u32 = 0x1102;
+const APB_CTRL: u32 = 0x1103;
+const APB_WRITE: u32 = 1 << 16;
+const APB_ACK: u32 = 1 << 17;
+const APB_ERROR: u32 = 1 << 18;
 
 fn session(steps: Vec<Step>, fail_at: usize) -> (SerdesApb<Mock>, Mock) {
     let bus = Mock(Rc::new(RefCell::new(Script {

@@ -32,6 +32,21 @@ pub fn lookup(id: &str) -> Result<&'static Contract, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_identifiers_match_runtime_registry_in_order() {
+        assert_eq!(
+            available()
+                .iter()
+                .map(|contract| contract.id)
+                .collect::<Vec<_>>(),
+            fttr_core::cwmp_ids::available()
+        );
+        assert_eq!(
+            serde_json::to_value(crate::adapters::provisioning::capabilities()).unwrap(),
+            serde_json::to_value(fttr_core::adapters::provisioning()).unwrap()
+        );
+    }
+
     /// UNP720Z is the only contract whose Wi-Fi switch names differ; every
     /// pre-existing contract keeps the names it was verified with.
     #[test]

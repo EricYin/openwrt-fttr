@@ -1,7 +1,7 @@
 use crate::cwmp::{contract::*, vendor::cu};
 
 pub const CONTRACT: Contract = Contract {
-    id: "hl202-cu",
+    id: fttr_core::cwmp_ids::HL202,
     writes_verified: true,
     capability_groups: Capabilities {
         wan: Support::Supported,

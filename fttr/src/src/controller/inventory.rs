@@ -150,14 +150,8 @@ pub(super) fn collect(
     Ok(identity)
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MibCommand {
-    pub onu_id: u8,
-    pub tables: bool,
-    #[serde(default)]
-    pub progress_id: Option<String>,
-}
+pub(crate) use fttr_core::inventory::MibCommand;
+pub use fttr_core::inventory::{read, read_with_progress};
 pub(crate) struct MibRequest {
     pub tables: bool,
     pub deadline: Instant,
@@ -173,100 +167,6 @@ pub(crate) enum WorkerRequest {
     OmciMailbox(super::omci_mailbox::Request),
     #[cfg(feature = "platform-fiberhome-an4475-g2")]
     Reboot(super::onu_reboot::Request),
-}
-
-/// Default output is one JSON document; human-readable summary is a client view.
-pub fn read(id: u8, summary: bool, tables: bool) -> io::Result<()> {
-    read_with_progress(id, summary, tables, None)
-}
-
-pub fn read_with_progress(
-    id: u8,
-    summary: bool,
-    tables: bool,
-    progress_id: Option<String>,
-) -> io::Result<()> {
-    if !crate::pon_engine::onu_id::is_valid(u16::from(id)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "ONU_ID must be {}..{}; availability depends on the selected platform",
-                crate::pon_engine::onu_id::MIN_ONU_ID,
-                crate::pon_engine::onu_id::MAX_ONU_ID
-            ),
-        ));
-    }
-    let command = serde_json::to_string(&MibCommand {
-        onu_id: id,
-        tables,
-        progress_id,
-    })
-    .map_err(io::Error::other)?;
-    let response = crate::ipc::send_ipc_command(&format!("MIB {command}"))?;
-    let value: serde_json::Value = serde_json::from_str(&response).map_err(io::Error::other)?;
-    if let Some(error) = value.get("error") {
-        return Err(io::Error::other(
-            error["message"]
-                .as_str()
-                .unwrap_or("MIB operation failed")
-                .to_string(),
-        ));
-    }
-    if value["schema_version"] != 1 {
-        return Err(io::Error::other("invalid MIB report schema"));
-    }
-    if !summary {
-        println!("{response}");
-        return Ok(());
-    }
-    println!(
-        "MIB ONU={} upload_complete={} records={} decoded={} partial={} basic={}",
-        id,
-        value["uploaded_complete"],
-        value["received_records"],
-        value["decoded_records"],
-        value["partial_records"],
-        value["basic_records"]
-    );
-    if let Some(classes) = value["classes"].as_array() {
-        for class in classes {
-            println!(
-                "CLASS {} {} entities={} records={} support={}",
-                class["class_id"],
-                class["name"].as_str().unwrap_or("vendor/unknown"),
-                class["entities"],
-                class["records"],
-                class["support"]
-            );
-        }
-    }
-    if let Some(entities) = value["entities"].as_array() {
-        for entity in entities.iter().filter(|e| {
-            [7, 11, 171, 256, 257, 262, 266, 268, 329]
-                .contains(&(e["class_id"].as_u64().unwrap_or(0) as u16))
-        }) {
-            println!(
-                "ENTITY {}:{:04x} {}",
-                entity["class_id"],
-                entity["entity_id"].as_u64().unwrap_or(0),
-                entity["name"].as_str().unwrap_or("unknown")
-            );
-            if let Some(attrs) = entity["attributes"].as_array() {
-                for attr in attrs {
-                    println!(
-                        "  {} = {}",
-                        attr["definition"]["name"].as_str().unwrap_or("unknown"),
-                        attr["value"]
-                    );
-                }
-            }
-        }
-    }
-    println!(
-        "TABLES requested={} collected={}; read-only",
-        value["tables_requested"], value["tables_collected"]
-    );
-    Ok(())
 }
 
 /// Caller owns the ONU lock and OMCC/channel leases; session owns only transactions.

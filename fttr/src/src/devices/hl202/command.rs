@@ -11,23 +11,7 @@ use std::time::Duration;
 #[cfg(any(feature = "mqtt", test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn normalize_mac(value: &str) -> io::Result<String> {
-    let mac = if value.len() == 17
-        && value.split(':').count() == 6
-        && value.split(':').all(|part| part.len() == 2)
-    {
-        value.replace(':', "")
-    } else {
-        value.to_string()
-    };
-    if mac.len() != 12 || !mac.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "target must be the 12-digit br0 MAC (e.g. 1A2B3C4DA111), not the optical SN",
-        ));
-    }
-    Ok(mac.to_ascii_uppercase())
-}
+pub use fttr_core::hl202_identity::normalize_mac;
 
 #[cfg(any(feature = "mqtt", test))]
 pub(super) fn request_id() -> String {

@@ -156,7 +156,7 @@ fn idle_interrupt_poll_issues_regular_reads_without_heap_allocations() {
             Ok(())
         }
     }
-    let mut fsl = super::Fsl { bus: IdleBus(0) };
+    let mut fsl = super::Fsl::new(IdleBus(0));
     let allocations = crate::memory::allocation_test::allocations(|| {
         for _ in 0..256 {
             assert!(
@@ -166,6 +166,6 @@ fn idle_interrupt_poll_issues_regular_reads_without_heap_allocations() {
             );
         }
     });
-    assert_eq!(fsl.bus.0, 256 * 10);
+    assert_eq!(fsl.bus().0, 256 * 10);
     assert_eq!(allocations, 0);
 }

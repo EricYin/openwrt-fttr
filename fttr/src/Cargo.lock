@@ -530,6 +530,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fttr-core"
+version = "0.1.0"
+dependencies = [
+ "fttr-api",
+ "libc",
+ "openwrt-uci",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "fttr-jobs"
 version = "0.1.0"
 dependencies = [
@@ -1071,6 +1083,7 @@ dependencies = [
  "digest_auth",
  "flate2",
  "fttr-api",
+ "fttr-core",
  "fttr-jobs",
  "http-body-util",
  "hyper 1.12.0",

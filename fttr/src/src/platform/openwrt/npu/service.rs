@@ -1,19 +1,9 @@
 use super::reconciler::{self, Admission, Reconciler};
-use crate::platform::adapter::PlatformId;
-use fttr_api::NpuAdmissionModel;
+pub use fttr_core::npu_admission::admission_model_for;
 use std::sync::{Arc, Mutex};
 
-/// Map a hardware platform ID to its supported NPU admission model, if any.
-pub fn admission_model_for(id: PlatformId) -> Option<NpuAdmissionModel> {
-    match id {
-        PlatformId::H3cHm2004Du => Some(NpuAdmissionModel::PortMask),
-        PlatformId::FiberhomeAn4475G2 => Some(NpuAdmissionModel::DirectionOnly),
-        PlatformId::TianyiTyfza1 => None,
-    }
-}
-
 /// Active hardware platform's NPU admission model, if supported.
-pub fn active_admission_model() -> Option<NpuAdmissionModel> {
+pub fn active_admission_model() -> Option<fttr_api::NpuAdmissionModel> {
     crate::platform::context::PlatformContext::detect()
         .ok()
         .and_then(|platform| admission_model_for(platform.id()))
@@ -113,6 +103,8 @@ impl Drop for Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::adapter::PlatformId;
+    use fttr_api::NpuAdmissionModel;
     use std::fs;
 
     #[test]

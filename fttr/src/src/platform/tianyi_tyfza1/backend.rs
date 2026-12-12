@@ -27,22 +27,11 @@ impl PlatformBackend for Tyfza1 {
     }
 
     fn operations(&self) -> fttr_api::PlatformOperations {
-        let calibration_profile = if super::fpga::detected_generation().is_some_and(|g| g.is_asic())
-        {
-            fttr_api::PlatformCalibrationProfile::Gn25l99Factory
-        } else {
-            fttr_api::PlatformCalibrationProfile::Ux3326sFactory
-        };
-        fttr_api::PlatformOperations {
-            optical_control: true,
-            transceiver_telemetry: true,
-            fpga_diagnostics: true,
-            bosa_diagnostics: true,
-            calibration_profile: Some(calibration_profile),
-            npu_offload: false,
-            omci_mib: true,
-            downstream_fec: false,
-        }
+        fttr_core::platform::operations(
+            fttr_core::platform::adapter::PlatformId::TianyiTyfza1,
+            cfg!(feature = "npu"),
+            super::fpga::detected_generation().is_some_and(|g| g.is_asic()),
+        )
     }
 
     fn hardware_identity(&self) -> PlatformHardwareIdentity {

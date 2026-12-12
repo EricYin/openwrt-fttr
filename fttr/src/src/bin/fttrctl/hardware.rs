@@ -1,5 +1,5 @@
 //! Offline diagnostics use the same platform identity and optical owner lock.
-use openwrt_fttr::platform::diagnostics::{HardwareDiagnostics, RegisterSpace};
+use fttr_core::diagnostics::RegisterSpace;
 use std::{io, path::Path};
 
 const DEFAULT_BOSA_CAL_SOURCE: &str = "/dev/ubi0_3";
@@ -140,7 +140,8 @@ pub(super) fn handle(args: &[String]) -> io::Result<()> {
         return Err(invalid(USAGE));
     }
     let command = parse(&args[1..])?;
-    let hardware = HardwareDiagnostics::detect().map_err(io::Error::other)?;
+    let hardware =
+        fttr_core::diagnostics::detect_register_diagnostics().map_err(io::Error::other)?;
     match &command {
         Command::Read(space, address, row, count) => {
             hardware.validate_register_access(*space, *address, *row, *count)?;
@@ -150,7 +151,7 @@ pub(super) fn handle(args: &[String]) -> io::Result<()> {
         }
         _ => {}
     }
-    let _owner = openwrt_fttr::optical::claim_owner()?;
+    let _owner = fttr_core::optical_owner::claim_owner()?;
     let mut session = hardware.open_registers(Path::new(&args[0]))?;
     let evidence = match command {
         Command::Status => {

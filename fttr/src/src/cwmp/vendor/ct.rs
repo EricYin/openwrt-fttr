@@ -15,7 +15,7 @@ pub fn matches_identity(optical_sn: &str, product_class: &str, serial: &str) -> 
 // Candidate only: presence is not evidence that this firmware supports writes.
 pub const BASE: Contract = Contract {
     supported_services: &["INTERNET", "OTHER", "IPTV", "VOIP"],
-    id: "vendor-ct-candidate",
+    id: fttr_core::cwmp_ids::VENDOR_CT,
     vendor: "ct",
     writes_verified: false,
     capability_groups: UNVERIFIED,

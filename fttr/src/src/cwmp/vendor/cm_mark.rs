@@ -7,7 +7,7 @@ use super::super::contract::*;
 // last two without the "Mark" suffix, which is why this is a separate candidate.
 pub const BASE: Contract = Contract {
     supported_services: &["INTERNET", "OTHER"],
-    id: "vendor-cm-mark-candidate",
+    id: fttr_core::cwmp_ids::VENDOR_CM_MARK,
     vendor: "cm",
     writes_verified: false,
     capability_groups: UNVERIFIED,

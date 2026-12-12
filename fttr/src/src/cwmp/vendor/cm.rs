@@ -3,7 +3,7 @@ use super::super::contract::*;
 // Candidate only: no onsite CMCC write evidence. Names and layout require discovery.
 pub const BASE: Contract = Contract {
     supported_services: &["INTERNET", "OTHER", "IPTV", "VOIP"],
-    id: "vendor-cm-candidate",
+    id: fttr_core::cwmp_ids::VENDOR_CM,
     vendor: "cm",
     writes_verified: false,
     capability_groups: UNVERIFIED,

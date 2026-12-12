@@ -2,7 +2,7 @@ use crate::cwmp::{contract::*, vendor::hw};
 
 // Preserve existing HWTC WAN/WLAN behavior. Binding remains unavailable.
 pub const CONTRACT: Contract = Contract {
-    id: "hwtc-hw",
+    id: fttr_core::cwmp_ids::HWTC,
     writes_verified: true,
     wlan: WlanContract {
         radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),
@@ -18,7 +18,7 @@ pub const CONTRACT: Contract = Contract {
 
 // V152 exposes individual unsignedInt 0/1 switches, not a reference string.
 pub const V152_CONTRACT: Contract = Contract {
-    id: "hwtc-v152-hw",
+    id: fttr_core::cwmp_ids::HWTC_V152,
     references: Some(ReferenceEncoding::EndpointFlags {
         lan: &[
             unsigned(connection("X_HW_LANBIND.Lan1Enable")),
@@ -50,7 +50,7 @@ pub const V152_CONTRACT: Contract = Contract {
 
 // K155-11 is a pure bridge FTTR sub-gateway with hardware-bridged SSIDs; no LAN/SSID binding switches.
 pub const K155_CONTRACT: Contract = Contract {
-    id: "hwtc-k155-hw",
+    id: fttr_core::cwmp_ids::HWTC_K155,
     writes_verified: true,
     wlan: WlanContract {
         radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),

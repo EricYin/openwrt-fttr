@@ -12,7 +12,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         return Err(USAGE.into());
     };
     let onu_id = onu.parse::<u8>().map_err(|_| USAGE)?;
-    if !openwrt_fttr::pon_engine::onu_id::is_valid(u16::from(onu_id))
+    if !fttr_core::onu_id::is_valid(u16::from(onu_id))
         || serial.is_empty()
         || tail.iter().any(|flag| flag != "--json")
     {
@@ -50,7 +50,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn send(request: &Value) -> io::Result<Value> {
-    let mut stream = UnixStream::connect(openwrt_fttr::ipc::SOCKET_PATH)?;
+    let mut stream = UnixStream::connect(fttr_core::legacy_ipc::SOCKET_PATH)?;
     stream.set_read_timeout(Some(Duration::from_secs(45)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     writeln!(stream, "OMCI_REBOOT {request}")?;

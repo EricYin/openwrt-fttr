@@ -1,18 +1,19 @@
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub use fttr_core::legacy_ipc::{send_ipc_command, SOCKET_PATH};
+
 pub const RUNTIME_DIR: &str = "/var/run/fttr";
-pub const SOCKET_PATH: &str = "/var/run/fttr/fttrd.sock";
 pub const STATUS_FILE: &str = "/tmp/fttr_status.json";
 pub const SUBDEV_DIR: &str = "/var/run/fttr/subdev";
 
@@ -159,19 +160,6 @@ fn create_socket_listener_at(path: &Path) -> io::Result<UnixListener> {
 
 pub fn create_socket_listener() -> io::Result<UnixListener> {
     create_socket_listener_at(Path::new(SOCKET_PATH))
-}
-
-pub fn send_ipc_command(cmd: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(SOCKET_PATH)?;
-    if cmd.starts_with("OPTICAL ") || cmd.starts_with("FPGA_DIAG ") {
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(8)))?;
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
-    }
-    stream.write_all(format!("{cmd}\n").as_bytes())?;
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
-    Ok(response)
 }
 
 fn write_status_file_atomic(path: &Path, data: &[u8]) -> io::Result<()> {

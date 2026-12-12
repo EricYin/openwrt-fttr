@@ -1,6 +1,8 @@
 use super::defaults::*;
 use super::serdes_profiles::{efuse_0x30_transform, ETH_EFUSE_ADDRESS};
 use super::*;
+const SPI_MISO_DEFAULT: u32 = (47 << 8) | 7;
+const EFUSE_APB_BUS: u8 = 2;
 use crate::platform::fiberhome_an4475_g2::{
     activation::{PORTID_CFG_TAB, UP_WMCI_AES_EN_CFG_TAB},
     gdba::GdbaScene,

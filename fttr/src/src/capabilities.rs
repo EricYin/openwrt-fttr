@@ -1,75 +1,7 @@
 //! Compile-time support, deliberately independent of UCI, hardware and liveness.
 pub use fttr_api::{AdapterCapability, Capabilities};
-use fttr_api::{CapabilityFeatures, CapabilityFunctions, CapabilityPages};
+pub use fttr_core::capabilities::{compiled, json};
 use std::{fs, io, path::Path};
-
-pub fn compiled() -> Capabilities {
-    let acs = cfg!(feature = "acs");
-    let acs_bridge = cfg!(feature = "acs-bridge");
-    let mqtt = cfg!(feature = "mqtt");
-    let mqtt_bridge = cfg!(feature = "mqtt-bridge");
-    let hl202 = cfg!(feature = "device-hl202");
-    let hwtc = cfg!(feature = "device-hwtc");
-    let star = cfg!(feature = "device-star");
-    let zte = cfg!(feature = "device-zte");
-    let scty = cfg!(feature = "device-scty");
-    let operations: Vec<_> = crate::platform::backend::compiled_operations().collect();
-    let hardware = operations
-        .iter()
-        .any(|ops| ops.fpga_diagnostics || ops.bosa_diagnostics);
-    let optical = operations.iter().any(|ops| ops.optical_control);
-    let omci_mib = operations.iter().any(|ops| ops.omci_mib);
-    let offload = operations.iter().any(|ops| ops.npu_offload);
-    let calibration = operations
-        .iter()
-        .any(|ops| ops.calibration_profile.is_some());
-    let adapters = fttr_api::AdapterCapabilities {
-        omci: crate::adapters::omci::available(),
-        bootstrap: crate::adapters::bootstrap::available(),
-        provisioning: crate::adapters::provisioning::capabilities(),
-    };
-    Capabilities {
-        schema_version: 1,
-        version: env!("CARGO_PKG_VERSION"),
-        features: CapabilityFeatures {
-            acs,
-            acs_bridge,
-            mqtt,
-            mqtt_bridge,
-            npu: cfg!(feature = "npu"),
-            device_hl202: hl202,
-            device_hwtc: hwtc,
-            device_star: star,
-            device_zte: zte,
-            device_scty: scty,
-        },
-        functions: CapabilityFunctions {
-            optical,
-            bridge_offload: offload,
-            omci_mib,
-            mqtt_telemetry: mqtt,
-            hl202_management: hl202 && mqtt,
-            cwmp: acs,
-            command_provisioning: hl202 && mqtt,
-        },
-        // Configuration and synchronization are the ACS/CWMP workflow in LuCI.
-        pages: CapabilityPages {
-            status: true,
-            hardware,
-            npu: offload,
-            calibration,
-            about: true,
-            config: acs || (hl202 && mqtt),
-            sync: acs || (hl202 && mqtt),
-            hl202: hl202 && mqtt,
-        },
-        adapters,
-    }
-}
-
-pub fn json() -> String {
-    serde_json::to_string_pretty(&compiled()).expect("static capabilities serialize")
-}
 
 // LuCI's server-side menu only supports filesystem/UCI dependencies. Publish
 // page markers from the same capability model, including when MQTT cannot start.
@@ -145,6 +77,22 @@ fn publish_menu_at(directory: &Path, cache_directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_capabilities_match_runtime_registry() {
+        let runtime = fttr_core::capabilities::compiled_with_operations(
+            crate::platform::backend::compiled_operations(),
+        );
+        assert_eq!(
+            serde_json::to_value(compiled()).unwrap(),
+            serde_json::to_value(runtime).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(crate::adapters::provisioning::capabilities()).unwrap(),
+            serde_json::to_value(fttr_core::adapters::provisioning()).unwrap()
+        );
+        assert_eq!(env!("CARGO_PKG_VERSION"), compiled().version);
+    }
 
     #[test]
     fn menu_refresh_removes_stale_support_and_invalidates_luci_cache() {

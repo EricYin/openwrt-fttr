@@ -2,7 +2,7 @@ use super::super::contract::*;
 
 pub const BASE: Contract = Contract {
     supported_services: &["INTERNET", "OTHER", "VOIP"],
-    id: "vendor-hw-connection-vlan",
+    id: fttr_core::cwmp_ids::VENDOR_HW,
     vendor: "hw",
     writes_verified: false,
     capability_groups: UNVERIFIED,
