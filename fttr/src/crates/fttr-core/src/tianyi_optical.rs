@@ -705,6 +705,36 @@ pub fn apply_factory<B: CaneBus>(
     }
 }
 
+pub const fn calibration_profile_for_chip_type(
+    chip_type: u8,
+    is_asic: bool,
+) -> PlatformCalibrationProfile {
+    if chip_type == CHIP_TYPE_GN25L99 || is_asic {
+        PlatformCalibrationProfile::Gn25l99Factory
+    } else {
+        PlatformCalibrationProfile::Ux3326sFactory
+    }
+}
+
+/// Resolves the TYFZA1 calibration profile for both UMM1001M ASIC boards and
+/// FPGA boards carrying a factory `GN25L99` (`0x0a`) BOSA calibration table.
+pub fn detected_calibration_profile() -> PlatformCalibrationProfile {
+    if crate::tianyi_fpga::detected_generation().is_some_and(|g| g.is_asic()) {
+        return PlatformCalibrationProfile::Gn25l99Factory;
+    }
+    let chip_type = if ACTIVE_BOSA_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+        active_bosa_state()
+            .lock()
+            .map(|s| s.chip_type)
+            .unwrap_or(CHIP_TYPE_UX3326)
+    } else {
+        load_factory_calibration()
+            .map(|blob| blob.chip_type)
+            .unwrap_or(CHIP_TYPE_UX3326)
+    };
+    calibration_profile_for_chip_type(chip_type, false)
+}
+
 pub fn info() -> NativeCalibrationInfo {
     let factory = load_factory_calibration();
     let factory_table = match &factory {
@@ -738,13 +768,10 @@ pub fn info() -> NativeCalibrationInfo {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     applied.applied &= factory_table.valid && applied.sha256 == factory_table.sha256;
-    let profile = if factory_table.chip_id == Some(CHIP_TYPE_GN25L99)
-        || crate::tianyi_fpga::detected_generation().is_some_and(|g| g.is_asic())
-    {
-        PlatformCalibrationProfile::Gn25l99Factory
-    } else {
-        PlatformCalibrationProfile::Ux3326sFactory
-    };
+    let profile = calibration_profile_for_chip_type(
+        factory_table.chip_id.unwrap_or(CHIP_TYPE_UX3326),
+        crate::tianyi_fpga::detected_generation().is_some_and(|g| g.is_asic()),
+    );
     NativeCalibrationInfo {
         profile,
         can_apply: factory_table.valid,
@@ -1422,5 +1449,52 @@ mod tests {
         fault.bus_mut().i2c_regs[GN25L99_REG_TX_STATUS as usize] = 0x07;
         sync_laser_tx_state_for(&mut fault, CHIP_TYPE_GN25L99, 0xd0, true).unwrap();
         assert!(fault.bus().writes.is_empty());
+    }
+
+    #[test]
+    fn calibration_profile_reflects_gn25l99_on_fpga_and_asic() {
+        let _guard = lock_global_bosa_test();
+        assert_eq!(
+            calibration_profile_for_chip_type(CHIP_TYPE_UX3326, false),
+            PlatformCalibrationProfile::Ux3326sFactory
+        );
+        assert_eq!(
+            calibration_profile_for_chip_type(CHIP_TYPE_GN25L99, false),
+            PlatformCalibrationProfile::Gn25l99Factory
+        );
+        assert_eq!(
+            calibration_profile_for_chip_type(CHIP_TYPE_UX3326, true),
+            PlatformCalibrationProfile::Gn25l99Factory
+        );
+
+        let gn_blob = CalibrationBlob {
+            source: "nvmem:bosa_olt_calibration".into(),
+            raw: make_signed_blob(CHIP_TYPE_GN25L99, 0xd0, DdmCalibration::default()),
+            chip_type: CHIP_TYPE_GN25L99,
+            i2c_addr: 0xd0,
+            registers: vec![0u8; GN25L99_REG_COUNT],
+            ddm_cal: None,
+            is_fallback: false,
+        };
+        let _ = record_calibration_applied(&gn_blob);
+        assert_eq!(
+            detected_calibration_profile(),
+            PlatformCalibrationProfile::Gn25l99Factory
+        );
+
+        let ux_blob = CalibrationBlob {
+            source: "nvmem:bosa_olt_calibration".into(),
+            raw: make_signed_blob(CHIP_TYPE_UX3326, 0xc6, DdmCalibration::default()),
+            chip_type: CHIP_TYPE_UX3326,
+            i2c_addr: 0xc6,
+            registers: vec![0u8; CAL_REG_COUNT],
+            ddm_cal: None,
+            is_fallback: false,
+        };
+        let _ = record_calibration_applied(&ux_blob);
+        assert_eq!(
+            detected_calibration_profile(),
+            PlatformCalibrationProfile::Ux3326sFactory
+        );
     }
 }
