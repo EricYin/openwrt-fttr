@@ -25,9 +25,10 @@ pub fn is_compiled(id: PlatformId) -> bool {
     }
 }
 
-/// Shared platform capability declaration. Tianyi's calibration profile still
-/// depends on the detected hardware generation when called by the runtime.
-pub fn operations(id: PlatformId, npu: bool, tianyi_asic: bool) -> fttr_api::PlatformOperations {
+/// Shared platform capability declaration. Tianyi's calibration profile depends
+/// on the detected OLT BOSA chip (`GN25L99` on ASIC or newer FPGA boards) or
+/// ASIC hardware generation when called by the runtime.
+pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::PlatformOperations {
     use fttr_api::PlatformCalibrationProfile as Profile;
     match id {
         PlatformId::H3cHm2004Du => fttr_api::PlatformOperations {
@@ -55,7 +56,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_asic: bool) -> fttr_api::Pla
             transceiver_telemetry: true,
             fpga_diagnostics: true,
             bosa_diagnostics: true,
-            calibration_profile: Some(if tianyi_asic {
+            calibration_profile: Some(if tianyi_gn25l99 {
                 Profile::Gn25l99Factory
             } else {
                 Profile::Ux3326sFactory
