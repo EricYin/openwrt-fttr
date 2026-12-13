@@ -489,19 +489,38 @@ fn load_bitstream_from_factory_squashfs(
                 .spawn()
         })?;
 
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("sqfscat stdout pipe unavailable"))?;
-    let load_res = dev.load_bitstream_from_reader(&mut stdout, false);
+    let mut bitstream = Vec::with_capacity(4 * 1024 * 1024);
+    let read_res = stdout
+        .take(FACTORY_FPGA_MAX_BYTES + 1)
+        .read_to_end(&mut bitstream);
     let status = child.wait()?;
-    let end = load_res?;
+    read_res?;
     if !status.success() {
         return Err(io::Error::other(format!(
             "sqfscat failed extracting top.bin (status {status})"
         )));
     }
-    Ok(end)
+    if bitstream.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "sqfscat extracted empty top.bin from factory SquashFS",
+        ));
+    }
+    if bitstream.len() as u64 > FACTORY_FPGA_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "extracted top.bin exceeds maximum allowed size ({} bytes)",
+                FACTORY_FPGA_MAX_BYTES
+            ),
+        ));
+    }
+    let mut cursor = io::Cursor::new(&bitstream);
+    dev.load_bitstream_from_reader(&mut cursor, false)
 }
 
 fn find_ubi_volume_by_name(target: &str) -> Option<std::path::PathBuf> {

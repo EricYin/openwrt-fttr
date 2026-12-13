@@ -16,6 +16,7 @@
 #include <linux/ktime.h>
 #include <linux/mdio.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
@@ -74,18 +75,34 @@ static inline bool cane_version_valid(u32 version)
 #define DW_SPI_DR			0x60
 
 #define DW_SPI_CTRLR0_TX_8BIT		0x0107U	/* TMOD=TX_ONLY, DFS=8-bit */
-#define DW_SPI_BAUDR_31M25		4U	/* 125 MHz APB / 4 = 31.25 MHz */
+#define DW_SPI_BAUDR_MIN		4U
+#define DW_SPI_BAUDR_MAX		65534U
 #define DW_SPI_SR_BUSY			BIT(0)
 #define DW_SPI_SR_TFNF			BIT(1)
 #define DW_SPI_SR_TFE			BIT(2)
 
+/*
+ * Default to 31.25 MHz (BAUDR=4 at 125 MHz APB, ~1 s bitstream load) while
+ * matching stock Tianyi TYFZA1 sloader.ko (fw_load) handshake timeouts.
+ * Configurable at runtime via /sys/module/tyfza1_cane_fpga/parameters/spi_max_hz
+ * (e.g. 4000000 to match stock dtb1 spi-max-frequency for margin testing).
+ */
+#define CANE_SPI_DEFAULT_MAX_HZ		31250000U
+#define CANE_SPI_MIN_HZ			100000U
+#define CANE_SPI_MAX_HZ			31250000U
 #define CANE_SPI_TRAILING_BYTES		64U
-#define CANE_SPI_CHUNK_SIZE		4096U
+#define CANE_SPI_CHUNK_SIZE		16384U
 #define CANE_SPI_MAX_BITSTREAM		(16U * 1024U * 1024U)
 #define CANE_SPI_BYTE_TIMEOUT_US	10000U
 #define CANE_SPI_DRAIN_TIMEOUT_US	50000U
-#define CANE_INIT_B_TIMEOUT_MS		100U
-#define CANE_DONE_TIMEOUT_MS		200U
+#define CANE_INIT_B_LOW_TIMEOUT_MS	2000U
+#define CANE_INIT_B_HIGH_TIMEOUT_MS	10000U
+#define CANE_DONE_TIMEOUT_MS		10000U
+
+static unsigned int spi_max_hz = CANE_SPI_DEFAULT_MAX_HZ;
+module_param(spi_max_hz, uint, 0644);
+MODULE_PARM_DESC(spi_max_hz,
+		 "DW-SPI0 max FPGA bitstream clock in Hz (default 31250000, range 100000..31250000)");
 
 struct cane_fpga {
 	struct miscdevice misc;
@@ -102,8 +119,12 @@ struct cane_fpga {
 	struct gpio_desc *init_b_gpio;
 	struct gpio_desc *done_gpio;
 	struct gpio_desc *prog_b_gpio;
+	struct gpio_desc *cs_input_gpio;
+	struct gpio_desc *rxd_input_gpio;
 	struct file *load_owner;
 	u32 load_bytes;
+	u32 load_spi_hz;
+	u32 load_baudr;
 	u32 fpga_version;
 	bool is_asic;
 	bool present;
@@ -344,14 +365,60 @@ static int cane_reg_write_locked(struct cane_fpga *fpga, u32 addr, u32 val)
 
 static int cane_spi_wait_tfnf(struct cane_fpga *fpga)
 {
-	ktime_t deadline = ktime_add_us(ktime_get(), CANE_SPI_BYTE_TIMEOUT_US);
+	ktime_t deadline;
 
+	if (likely(readl(fpga->spi_base + DW_SPI_SR) & DW_SPI_SR_TFNF))
+		return 0;
+
+	deadline = ktime_add_us(ktime_get(), CANE_SPI_BYTE_TIMEOUT_US);
 	while (!(readl(fpga->spi_base + DW_SPI_SR) & DW_SPI_SR_TFNF)) {
 		if (!ktime_before(ktime_get(), deadline))
 			return -ETIMEDOUT;
 		cpu_relax();
 	}
 	return 0;
+}
+
+static bool cane_wait_gpio_level(struct gpio_desc *gpio, int target,
+				 unsigned int timeout_ms, u32 *elapsed_ms)
+{
+	ktime_t start = ktime_get();
+	ktime_t deadline = ktime_add_ms(start, timeout_ms);
+	int val;
+
+	for (;;) {
+		val = gpiod_get_value_cansleep(gpio);
+		if (val >= 0 && ((val > 0) == (target != 0))) {
+			if (elapsed_ms)
+				*elapsed_ms = (u32)ktime_ms_delta(ktime_get(), start);
+			return true;
+		}
+		if (!ktime_before(ktime_get(), deadline)) {
+			if (elapsed_ms)
+				*elapsed_ms = (u32)ktime_ms_delta(ktime_get(), start);
+			return false;
+		}
+		usleep_range(1000, 2000);
+	}
+}
+
+static u32 cane_spi_compute_baudr(unsigned long apb_rate, u32 *actual_hz)
+{
+	unsigned long target_hz = clamp_t(unsigned long, spi_max_hz,
+					  CANE_SPI_MIN_HZ, CANE_SPI_MAX_HZ);
+	unsigned long rate = apb_rate ? apb_rate : 125000000UL;
+	unsigned long div;
+
+	div = DIV_ROUND_UP(rate, target_hz);
+	if (div < DW_SPI_BAUDR_MIN)
+		div = DW_SPI_BAUDR_MIN;
+	if (div & 1UL)
+		div++;
+	if (div > DW_SPI_BAUDR_MAX)
+		div = DW_SPI_BAUDR_MAX;
+	if (actual_hz)
+		*actual_hz = (u32)(rate / div);
+	return (u32)div;
 }
 
 static int cane_spi_wait_drain(struct cane_fpga *fpga)
@@ -439,9 +506,10 @@ static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
 					struct cane_fpga_load_begin *req)
 {
 	u32 version = 0;
-	u32 baudr = DW_SPI_BAUDR_31M25;
+	u32 baudr, spi_hz = 0;
+	u32 init_low_ms = 0, init_high_ms = 0;
 	unsigned long apb_rate;
-	unsigned int i;
+	int init_before, done_before;
 	int ret;
 
 	if (req->reserved || (req->flags & ~CANE_FPGA_LOAD_FORCE))
@@ -485,38 +553,55 @@ static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
 		}
 	}
 
+	/*
+	 * Match stock sloader.ko: keep SPI0_CS (GPIO_013) and SPI0_RXD
+	 * (GPIO_014) in high-Z GPIO input mode so DW-SPI0 TX FIFO boundaries
+	 * never toggle CS mid-bitstream on 2-wire Pango Slave Serial.
+	 */
+	if (fpga->cs_input_gpio)
+		gpiod_direction_input(fpga->cs_input_gpio);
+	if (fpga->rxd_input_gpio)
+		gpiod_direction_input(fpga->rxd_input_gpio);
+
 	gpiod_direction_output(fpga->enable_gpio, 1);
 	msleep(50);
 
+	init_before = gpiod_get_value_cansleep(fpga->init_b_gpio);
 	gpiod_direction_output(fpga->prog_b_gpio, 1);
-	msleep(2);
+	usleep_range(2000, 3000);
 	gpiod_direction_output(fpga->prog_b_gpio, 0);
-	msleep(25);
-	gpiod_direction_output(fpga->prog_b_gpio, 1);
-	msleep(10);
 
-	for (i = 0; i < CANE_INIT_B_TIMEOUT_MS; i++) {
-		if (gpiod_get_value_cansleep(fpga->init_b_gpio) > 0)
-			break;
-		msleep(1);
-	}
-	if (i == CANE_INIT_B_TIMEOUT_MS) {
-		dev_err(fpga->dev, "FPGA INIT_B did not assert within %u ms\n",
-			CANE_INIT_B_TIMEOUT_MS);
+	if (!cane_wait_gpio_level(fpga->init_b_gpio, 0,
+				  CANE_INIT_B_LOW_TIMEOUT_MS, &init_low_ms)) {
+		gpiod_direction_output(fpga->prog_b_gpio, 1);
+		dev_err(fpga->dev,
+			"FPGA INIT_B did not go low after PROG_B=0 within %u ms (before=%d, now=%d, done=%d)\n",
+			CANE_INIT_B_LOW_TIMEOUT_MS, init_before,
+			gpiod_get_value_cansleep(fpga->init_b_gpio),
+			gpiod_get_value_cansleep(fpga->done_gpio));
 		return -ETIMEDOUT;
 	}
 
-	if (fpga->apb_clk) {
-		apb_rate = clk_get_rate(fpga->apb_clk);
-		if (apb_rate >= 62500000UL) {
-			/* Keep SCK <= 31.25 MHz, even divider >= 4. */
-			baudr = DIV_ROUND_UP(apb_rate, 31250000UL);
-			if (baudr < 4)
-				baudr = 4;
-			if (baudr & 1U)
-				baudr++;
-		}
+	usleep_range(2000, 3000);
+	gpiod_direction_output(fpga->prog_b_gpio, 1);
+
+	if (!cane_wait_gpio_level(fpga->init_b_gpio, 1,
+				  CANE_INIT_B_HIGH_TIMEOUT_MS, &init_high_ms)) {
+		dev_err(fpga->dev,
+			"FPGA INIT_B did not assert within %u ms (before=%d, low=%u ms, now=%d, done=%d)\n",
+			CANE_INIT_B_HIGH_TIMEOUT_MS, init_before, init_low_ms,
+			gpiod_get_value_cansleep(fpga->init_b_gpio),
+			gpiod_get_value_cansleep(fpga->done_gpio));
+		return -ETIMEDOUT;
 	}
+
+	done_before = gpiod_get_value_cansleep(fpga->done_gpio);
+	apb_rate = fpga->apb_clk ? clk_get_rate(fpga->apb_clk) : 0;
+	baudr = cane_spi_compute_baudr(apb_rate, &spi_hz);
+
+	dev_info(fpga->dev,
+		 "starting FPGA bitstream load (spi=%u Hz, baudr=%u, init_b low=%u ms high=%u ms, done_before=%d)\n",
+		 spi_hz, baudr, init_low_ms, init_high_ms, done_before);
 
 	writel(0, fpga->spi_base + DW_SPI_SSIENR);
 	writel(DW_SPI_CTRLR0_TX_8BIT, fpga->spi_base + DW_SPI_CTRLR0);
@@ -526,6 +611,8 @@ static int cane_ioctl_load_begin_locked(struct cane_fpga *fpga,
 
 	fpga->load_owner = file;
 	fpga->load_bytes = 0;
+	fpga->load_spi_hz = spi_hz;
+	fpga->load_baudr = baudr;
 	fpga->fpga_version = 0;
 	return 0;
 }
@@ -534,7 +621,7 @@ static int cane_ioctl_load_end_locked(struct cane_fpga *fpga,
 				      struct file *file,
 				      struct cane_fpga_load_end *rsp)
 {
-	u32 version = 0, mode = 0;
+	u32 version = 0, mode = 0, done_ms = 0;
 	unsigned int i;
 	int ret;
 
@@ -558,18 +645,24 @@ static int cane_ioctl_load_end_locked(struct cane_fpga *fpga,
 	if (ret)
 		return ret;
 
-	for (i = 0; i < CANE_DONE_TIMEOUT_MS; i++) {
-		if (gpiod_get_value_cansleep(fpga->done_gpio) > 0)
-			break;
-		msleep(1);
+	if (!cane_wait_gpio_level(fpga->done_gpio, 1,
+				  CANE_DONE_TIMEOUT_MS, &done_ms)) {
+		rsp->flags = cane_status_flags_locked(fpga);
+		dev_err(fpga->dev,
+			"FPGA DONE did not assert after %u bytes within %u ms (init_b=%d, done=%d, spi=%u Hz, baudr=%u)\n",
+			rsp->bytes_loaded, CANE_DONE_TIMEOUT_MS,
+			gpiod_get_value_cansleep(fpga->init_b_gpio),
+			gpiod_get_value_cansleep(fpga->done_gpio),
+			fpga->load_spi_hz, fpga->load_baudr);
+		return -EIO;
 	}
 
 	rsp->flags = cane_status_flags_locked(fpga);
-	if (!(rsp->flags & CANE_FPGA_STATUS_DONE)) {
-		dev_err(fpga->dev, "FPGA DONE did not assert after %u bytes\n",
-			rsp->bytes_loaded);
-		return -EIO;
-	}
+	dev_info(fpga->dev,
+		 "FPGA bitstream loaded %u bytes (done=%u ms, init_b=%d, spi=%u Hz)\n",
+		 rsp->bytes_loaded, done_ms,
+		 gpiod_get_value_cansleep(fpga->init_b_gpio),
+		 fpga->load_spi_hz);
 
 	msleep(20);
 	ret = cane_reg_read_locked(fpga, CANE_REG_VERSION, &version);
@@ -654,7 +747,7 @@ static ssize_t cane_fpga_write(struct file *file, const char __user *ubuf,
 	if (count == 0)
 		return 0;
 
-	chunk = kmalloc(min_t(size_t, count, CANE_SPI_CHUNK_SIZE), GFP_KERNEL);
+	chunk = kvmalloc(min_t(size_t, count, CANE_SPI_CHUNK_SIZE), GFP_KERNEL);
 	if (!chunk)
 		return -ENOMEM;
 
@@ -697,7 +790,7 @@ static ssize_t cane_fpga_write(struct file *file, const char __user *ubuf,
 
 out_unlock:
 	mutex_unlock(&fpga->lock);
-	kfree(chunk);
+	kvfree(chunk);
 	return ret ? ret : (ssize_t)written;
 }
 
@@ -913,6 +1006,16 @@ static int cane_fpga_probe(struct platform_device *pdev)
 	fpga->prog_b_gpio = devm_gpiod_get_optional(dev, "prog-b", GPIOD_ASIS);
 	if (IS_ERR(fpga->prog_b_gpio)) {
 		ret = PTR_ERR(fpga->prog_b_gpio);
+		goto err_put_bus;
+	}
+	fpga->cs_input_gpio = devm_gpiod_get_optional(dev, "cs-as-input", GPIOD_IN);
+	if (IS_ERR(fpga->cs_input_gpio)) {
+		ret = PTR_ERR(fpga->cs_input_gpio);
+		goto err_put_bus;
+	}
+	fpga->rxd_input_gpio = devm_gpiod_get_optional(dev, "rxd-as-input", GPIOD_IN);
+	if (IS_ERR(fpga->rxd_input_gpio)) {
+		ret = PTR_ERR(fpga->rxd_input_gpio);
 		goto err_put_bus;
 	}
 
