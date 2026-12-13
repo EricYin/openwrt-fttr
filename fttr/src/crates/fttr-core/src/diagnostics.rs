@@ -120,9 +120,6 @@ pub trait PlatformDiagnostics: Sync {
     fn firmware_status(&self) -> String {
         "unsupported".into()
     }
-    fn fpga_diag(&self, _args: &[String]) -> io::Result<()> {
-        Err(unsupported("FPGA diagnostic"))
-    }
     fn set_optical_tx_enable(&self, _enabled: bool) -> io::Result<()> {
         Err(unsupported("optical TX control"))
     }
@@ -139,6 +136,11 @@ pub trait PlatformDiagnostics: Sync {
 /// session/validation errors, as in their runtime diagnostics implementations.
 pub fn detect_register_diagnostics(
 ) -> Result<&'static dyn PlatformDiagnostics, crate::platform::SelectionError> {
+    #[cfg(any(
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-h3c-hm2004-du",
+        feature = "platform-tianyi-tyfza1"
+    ))]
     use crate::platform::adapter::PlatformId;
     let id = crate::platform::detect_diagnostics()?;
     match id {

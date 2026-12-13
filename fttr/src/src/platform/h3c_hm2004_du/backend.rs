@@ -1,5 +1,5 @@
 //! H3C implementation of the shared platform operation boundary.
-use super::{diagnostic_cli, firmware, fmcs, health, omci, runtime, Hm2004Du, RESOURCES};
+use super::{firmware, fmcs, health, omci, runtime, Hm2004Du, RESOURCES};
 use crate::{
     controller::inventory::WorkerRequest,
     platform::{
@@ -95,9 +95,6 @@ impl PlatformDiagnostics for Hm2004Du {
     }
     fn firmware_status(&self) -> String {
         firmware::get_fpga_status().to_string()
-    }
-    fn fpga_diag(&self, args: &[String]) -> io::Result<()> {
-        diagnostic_cli::run(args)
     }
     fn set_optical_tx_enable(&self, enabled: bool) -> io::Result<()> {
         fmcs::set_optical_tx_enable(enabled)

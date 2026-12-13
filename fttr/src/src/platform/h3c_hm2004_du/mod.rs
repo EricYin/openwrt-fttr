@@ -34,8 +34,6 @@ pub use fttr_core::h3c_resources::{ONU_COUNT, RESOURCES};
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod calibration;
 #[cfg(feature = "platform-h3c-hm2004-du")]
-pub mod diagnostic_cli;
-#[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod diagnostics;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod firmware;

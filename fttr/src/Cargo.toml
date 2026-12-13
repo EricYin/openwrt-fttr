@@ -66,10 +66,6 @@ openwrt-ubus = { path = "crates/openwrt-ubus" }
 bytes = "1.12.1"
 
 [[bin]]
-name = "fttrctl"
-path = "src/bin/fttrctl.rs"
-
-[[bin]]
 name = "fttrd"
 path = "src/bin/fttrd.rs"
 

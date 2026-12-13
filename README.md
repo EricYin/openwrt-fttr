@@ -103,7 +103,7 @@ make package/luci-app-fttr/compile V=s
 
 ### Workspace 测试与诊断工具
 
-`fttr/src/Cargo.toml` 为 workspace 根，默认构建 `fttrd` 和 `fttrctl`。在 `fttr/src` 目录执行主机测试：
+`fttr/src/Cargo.toml` 为 workspace 根，`fttrd` 和 `fttrctl` 分别属于根包和 `fttrctl` 包。在 `fttr/src` 目录执行主机测试：
 
 ```sh
 cargo test --locked --workspace --features fttr-api/codegen
@@ -120,7 +120,8 @@ cargo check --locked --all-targets --no-default-features --features all-platform
 $previous = $env:RUSTFLAGS
 try {
     $env:RUSTFLAGS = '-C target-feature=-crt-static -C link-arg=-dynamic'
-    cargo zigbuild --release --locked --target aarch64-unknown-linux-musl --no-default-features --features platform-h3c-hm2004-du,all-devices,acs,mqtt,npu,allocator-mimalloc --bin fttrd --bin fttrctl
+    cargo zigbuild --release --locked --target aarch64-unknown-linux-musl --no-default-features --features platform-h3c-hm2004-du,all-devices,acs,mqtt,npu,allocator-mimalloc --bin fttrd
+    cargo zigbuild --release --locked -p fttrctl --target aarch64-unknown-linux-musl --no-default-features --features platform-h3c-hm2004-du,all-devices,acs,mqtt,npu --bin fttrctl
 } finally {
     $env:RUSTFLAGS = $previous
 }

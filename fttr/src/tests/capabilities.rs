@@ -15,7 +15,70 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let daemon = query(env!("CARGO_BIN_EXE_fttrd"), &["--capabilities"]);
-    let cli = query(env!("CARGO_BIN_EXE_fttrctl"), &["capabilities", "--json"]);
+    let compiled = serde_json::to_value(openwrt_fttr::capabilities::compiled()).unwrap();
+    assert_eq!(compiled, daemon);
+    assert_eq!(daemon["version"], env!("CARGO_PKG_VERSION"));
+
+    let mut active_features = Vec::new();
+    for (enabled, name) in [
+        (
+            cfg!(feature = "platform-h3c-hm2004-du"),
+            "platform-h3c-hm2004-du",
+        ),
+        (
+            cfg!(feature = "platform-fiberhome-an4475-g2"),
+            "platform-fiberhome-an4475-g2",
+        ),
+        (
+            cfg!(feature = "platform-tianyi-tyfza1"),
+            "platform-tianyi-tyfza1",
+        ),
+        (cfg!(feature = "device-hl202"), "device-hl202"),
+        (cfg!(feature = "device-hwtc"), "device-hwtc"),
+        (cfg!(feature = "device-star"), "device-star"),
+        (cfg!(feature = "device-zte"), "device-zte"),
+        (cfg!(feature = "device-scty"), "device-scty"),
+        (cfg!(feature = "device-fiberhome"), "device-fiberhome"),
+        (cfg!(feature = "device-realtek"), "device-realtek"),
+        (cfg!(feature = "device-umzq"), "device-umzq"),
+        (cfg!(feature = "acs"), "acs"),
+        (cfg!(feature = "acs-bridge"), "acs-bridge"),
+        (cfg!(feature = "mqtt"), "mqtt"),
+        (cfg!(feature = "mqtt-bridge"), "mqtt-bridge"),
+        (cfg!(feature = "npu"), "npu"),
+    ] {
+        if enabled {
+            active_features.push(name);
+        }
+    }
+    let mut build_args = vec![
+        "build".to_string(),
+        "--offline".to_string(),
+        "--locked".to_string(),
+        "--message-format=json".to_string(),
+        "-p".to_string(),
+        "fttrctl".to_string(),
+        "--bin".to_string(),
+        "fttrctl".to_string(),
+        "--no-default-features".to_string(),
+    ];
+    if !active_features.is_empty() {
+        build_args.push("--features".to_string());
+        build_args.push(active_features.join(","));
+    }
+    let build_output = Command::new(env!("CARGO"))
+        .args(&build_args)
+        .output()
+        .unwrap();
+    assert!(build_output.status.success(), "{:?}", build_output);
+    let executable = String::from_utf8_lossy(&build_output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|msg| msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "fttrctl")
+        .and_then(|msg| msg["executable"].as_str().map(str::to_owned))
+        .expect("fttrctl executable path from cargo build");
+
+    let cli = query(&executable, &["capabilities", "--json"]);
     assert_eq!(cli, daemon);
     assert_eq!(cli["schema_version"], 1);
     assert_eq!(cli["features"]["mqtt"], cfg!(feature = "mqtt"));

@@ -4,6 +4,10 @@ use fttr_api::{
 };
 
 pub fn compiled() -> Capabilities {
+    compiled_for_version(env!("CARGO_PKG_VERSION"))
+}
+
+pub fn compiled_for_version(version: &'static str) -> Capabilities {
     use crate::platform::adapter::PlatformId;
     let operations = [
         PlatformId::H3cHm2004Du,
@@ -13,12 +17,20 @@ pub fn compiled() -> Capabilities {
     .into_iter()
     .filter(|id| crate::platform::is_compiled(*id))
     .map(|id| crate::platform::operations(id, cfg!(feature = "npu"), false));
-    compiled_with_operations(operations)
+    compiled_with_operations_for_version(operations, version)
 }
 
 /// Used to verify the offline summary against the live backend registry.
 pub fn compiled_with_operations(
     operations: impl IntoIterator<Item = PlatformOperations>,
+) -> Capabilities {
+    compiled_with_operations_for_version(operations, env!("CARGO_PKG_VERSION"))
+}
+
+/// Used by callers that supply their own crate version.
+pub fn compiled_with_operations_for_version(
+    operations: impl IntoIterator<Item = PlatformOperations>,
+    version: &'static str,
 ) -> Capabilities {
     let acs = cfg!(feature = "acs");
     let mqtt = cfg!(feature = "mqtt");
@@ -35,7 +47,7 @@ pub fn compiled_with_operations(
         .any(|ops| ops.calibration_profile.is_some());
     Capabilities {
         schema_version: 1,
-        version: env!("CARGO_PKG_VERSION"),
+        version,
         features: CapabilityFeatures {
             acs,
             acs_bridge: cfg!(feature = "acs-bridge"),

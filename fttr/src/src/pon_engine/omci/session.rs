@@ -468,8 +468,7 @@ impl OmciSession {
     pub fn reboot_once(&mut self) -> Result<(), SingleShotError> {
         let mut payload = [0; 32];
         payload[0] = 0;
-        let frame = self
-            .transact_once(0x59, 256, 0, payload)?;
+        let frame = self.transact_once(0x59, 256, 0, payload)?;
         check_result(&frame).map_err(SingleShotError::Rejected)
     }
     pub fn create(&mut self, class_id: u16, entity_id: u16, data: &[u8]) -> io::Result<()> {

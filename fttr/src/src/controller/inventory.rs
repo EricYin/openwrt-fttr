@@ -151,7 +151,16 @@ pub(super) fn collect(
 }
 
 pub(crate) use fttr_core::inventory::MibCommand;
-pub use fttr_core::inventory::{read, read_with_progress};
+
+pub fn read(id: u8, summary: bool, tables: bool) -> io::Result<()> {
+    let (raw, value) = fttr_core::inventory::fetch_report(id, tables, None)?;
+    if summary {
+        print!("{}", fttr_core::inventory::format_summary(id, &value));
+    } else {
+        println!("{raw}");
+    }
+    Ok(())
+}
 pub(crate) struct MibRequest {
     pub tables: bool,
     pub deadline: Instant,

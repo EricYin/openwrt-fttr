@@ -8,13 +8,13 @@ pub mod fec;
 #[cfg(feature = "platform-fiberhome-an4475-g2")]
 pub mod fiberhome;
 #[cfg(feature = "platform-h3c-hm2004-du")]
-pub mod h3c_diagnostic_cli;
-#[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_diagnostics;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_firmware;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_fmcs;
+#[cfg(feature = "platform-h3c-hm2004-du")]
+pub mod h3c_offline;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_resources;
 pub mod hl202_identity;
@@ -43,5 +43,7 @@ pub mod ppe_config;
 pub mod resources;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 pub mod tianyi_fpga;
+#[cfg(feature = "platform-tianyi-tyfza1")]
+pub mod tianyi_offline;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 pub mod tianyi_optical;
