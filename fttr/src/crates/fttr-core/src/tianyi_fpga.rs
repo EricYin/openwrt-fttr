@@ -532,7 +532,7 @@ impl CaneDevice {
             });
         }
 
-        let mut buf = [0u8; 4096];
+        let mut buf = vec![0u8; 65536];
         let stream_result: io::Result<()> = (|| {
             loop {
                 let n = reader.read(&mut buf)?;
