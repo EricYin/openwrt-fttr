@@ -1,6 +1,13 @@
 //! Compile-time support, deliberately independent of UCI, hardware and liveness.
 pub use fttr_api::{AdapterCapability, Capabilities};
-pub use fttr_core::capabilities::{compiled, json};
+
+pub fn compiled() -> Capabilities {
+    fttr_core::capabilities::compiled_for_version(env!("CARGO_PKG_VERSION"))
+}
+
+pub fn json() -> String {
+    serde_json::to_string_pretty(&compiled()).expect("static capabilities serialize")
+}
 use std::{fs, io, path::Path};
 
 // LuCI's server-side menu only supports filesystem/UCI dependencies. Publish
@@ -80,8 +87,9 @@ mod tests {
 
     #[test]
     fn offline_capabilities_match_runtime_registry() {
-        let runtime = fttr_core::capabilities::compiled_with_operations(
+        let runtime = fttr_core::capabilities::compiled_with_operations_for_version(
             crate::platform::backend::compiled_operations(),
+            env!("CARGO_PKG_VERSION"),
         );
         assert_eq!(
             serde_json::to_value(compiled()).unwrap(),

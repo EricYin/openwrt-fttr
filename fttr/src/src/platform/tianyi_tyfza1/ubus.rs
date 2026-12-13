@@ -140,8 +140,10 @@ impl Handlers {
     }
 
     fn onu_reboot(&self, _: OnuRebootRequest) -> Result<JobStartReply, i32> {
-        serde_json::from_value(fttr_jobs::error("OMCI reboot is unsupported on this platform"))
-            .map_err(|_| UBUS_ERROR_INTERNAL)
+        serde_json::from_value(fttr_jobs::error(
+            "OMCI reboot is unsupported on this platform",
+        ))
+        .map_err(|_| UBUS_ERROR_INTERNAL)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {
         std::thread::Builder::new()

@@ -648,18 +648,11 @@ fn onu_g_reboot_uses_immediate_condition_and_is_single_shot() {
     impl OmciTransport for RebootTransport {
         fn send(&mut self, request: &BaselineFrame) -> io::Result<()> {
             self.sent.fetch_add(1, Ordering::Relaxed);
-            *self
-                .request
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(*request);
+            *self.request.lock().unwrap_or_else(|e| e.into_inner()) = Some(*request);
             Ok(())
         }
         fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
-            let Some(request) = *self
-                .request
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-            else {
+            let Some(request) = *self.request.lock().unwrap_or_else(|e| e.into_inner()) else {
                 return Ok(None);
             };
             let mut response = request;
@@ -678,10 +671,7 @@ fn onu_g_reboot_uses_immediate_condition_and_is_single_shot() {
         result: None,
     });
     session.reboot_once().unwrap();
-    let request = captured
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap();
+    let request = captured.lock().unwrap_or_else(|e| e.into_inner()).unwrap();
     assert_eq!(request.message_type, 0x59);
     assert_eq!((request.class_id, request.instance_id), (256, 0));
     assert_eq!(request.payload[0], 0);

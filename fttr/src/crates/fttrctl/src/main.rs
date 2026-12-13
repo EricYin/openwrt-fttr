@@ -3,12 +3,14 @@ use std::path::Path;
 use std::process::exit;
 
 use fttr_api::StatusReply as FttrSystemStatus;
+use fttr_core::diagnostics::PlatformDiagnostics;
 use fttr_core::{legacy_ipc as ipc, optical_owner::claim_owner};
-use openwrt_fttr::platform::diagnostics::HardwareDiagnostics;
 #[path = "fttrctl/acs.rs"]
 mod acs_command;
 #[path = "fttrctl/fec.rs"]
 mod fec_command;
+#[path = "fttrctl/fpga_diag.rs"]
+mod fpga_diag_command;
 #[path = "fttrctl/hardware.rs"]
 mod hardware_command;
 #[cfg(feature = "device-hl202")]
@@ -57,8 +59,8 @@ Commands:\n  \
   bosa-write <a> <v>   Directly write 8-bit BOSA UX3326 optical register\n  \
   hl202 <subcommand>   HL202 device reports, commands and accounts (hl202 help)\n  \
   exec [options] <mac> <command>  Execute, wait for combined output and exit status\n  \
-  cmd [options] <mac> <command>   Dispatch without waiting for device execution\n  \
-  broadcast [options] <command>  Broadcast dispatch, or --wait for per-device replies\n  \
+  cmd --wait [options] <mac> <command>  Execute with --wait (unconfirmed dispatch disabled)\n  \
+  broadcast --wait [options] <command>  Sequential per-device execution (--wait required)\n  \
   help                 Show this help message";
     for line in usage.lines() {
         let command = line.split_whitespace().next().unwrap_or("");
@@ -105,8 +107,31 @@ fn handle_mqtt_command(_: &[String]) -> Result<i32, String> {
     Err("HL202 adapter not compiled; enable device-hl202".into())
 }
 
-fn hardware() -> HardwareDiagnostics {
-    HardwareDiagnostics::detect().unwrap_or_else(|error| {
+fn hardware() -> &'static dyn PlatformDiagnostics {
+    #[cfg(any(
+        feature = "platform-h3c-hm2004-du",
+        feature = "platform-fiberhome-an4475-g2",
+        feature = "platform-tianyi-tyfza1"
+    ))]
+    use fttr_core::platform::adapter::PlatformId;
+    use fttr_core::platform::SelectionError;
+    let selected = fttr_core::platform::detect_diagnostics().and_then(|id| match id {
+        #[cfg(feature = "platform-h3c-hm2004-du")]
+        PlatformId::H3cHm2004Du => {
+            Ok(&fttr_core::h3c_offline::H3cOffline as &dyn PlatformDiagnostics)
+        }
+        #[cfg(feature = "platform-fiberhome-an4475-g2")]
+        PlatformId::FiberhomeAn4475G2 => {
+            Ok(&fttr_core::fiberhome::diagnostics::FslDiagnostics as &dyn PlatformDiagnostics)
+        }
+        #[cfg(feature = "platform-tianyi-tyfza1")]
+        PlatformId::TianyiTyfza1 => {
+            Ok(&fttr_core::tianyi_offline::TianyiOffline as &dyn PlatformDiagnostics)
+        }
+        #[allow(unreachable_patterns)]
+        _ => Err(SelectionError::BackendNotImplemented(id)),
+    });
+    selected.unwrap_or_else(|error| {
         eprintln!("Platform selection: {error}");
         exit(1)
     })
@@ -819,7 +844,12 @@ fn main() {
                     }
                 }
             } else {
-                println!("{}", fttr_core::capabilities::json());
+                let compiled =
+                    fttr_core::capabilities::compiled_for_version(env!("CARGO_PKG_VERSION"));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&compiled).expect("static capabilities serialize")
+                );
             }
         }
         "acs" => match acs_command::run(&args[2..]) {
@@ -875,7 +905,7 @@ fn main() {
             }
         },
         "fpga-diag" => {
-            if let Err(error) = hardware().fpga_diag(&args[2..]) {
+            if let Err(error) = fpga_diag_command::run(&args[2..]) {
                 eprintln!("FPGA diagnostics: {error}");
                 exit(1);
             }
@@ -1205,12 +1235,19 @@ fn main() {
                 );
                 exit(1);
             }
-            if let Err(error) = fttr_core::inventory::read_with_progress(
+            let result = fttr_core::inventory::fetch_report(
                 id,
-                summary,
                 args.iter().any(|arg| arg == "--tables"),
                 progress_id,
-            ) {
+            )
+            .map(|(raw, value)| {
+                if summary {
+                    print!("{}", fttr_core::inventory::format_summary(id, &value));
+                } else {
+                    println!("{raw}");
+                }
+            });
+            if let Err(error) = result {
                 eprintln!("[-] MIB read failed: {error}");
                 exit(1);
             }

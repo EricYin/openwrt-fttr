@@ -14,11 +14,23 @@ fn mqtt_commands_without_daemon_authority_never_use_the_broker_directly() {
         vec!["cmd", "020000000071", "fixture-only"],
         vec!["broadcast", "--targets", "020000000071", "fixture-only"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_fttrctl"))
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "run",
+                "--offline",
+                "--locked",
+                "--quiet",
+                "-p",
+                "fttrctl",
+                "--no-default-features",
+                "--features",
+                "device-hl202,mqtt",
+                "--",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
     }
     let error =
         command::execute("020000000071", "fixture-only", Duration::from_secs(1)).unwrap_err();

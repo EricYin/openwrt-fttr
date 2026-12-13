@@ -56,13 +56,14 @@ pub(crate) fn dispatch(
     dispatch_authorized(command, states, peer)
 }
 
-
 fn dispatch_authorized(
     command: Command,
     states: &super::service::States,
     peer: Option<UnixStream>,
 ) -> serde_json::Value {
-    if !peer.as_ref().is_none_or(super::attribute_probe::peer_connected)
+    if !peer
+        .as_ref()
+        .is_none_or(super::attribute_probe::peer_connected)
         || !super::attribute_probe::identity_current(
             states,
             command.onu_id,
@@ -117,8 +118,10 @@ pub(crate) fn start_ubus(
         &command.serial,
         command.generation,
     ) {
-        return serde_json::from_value(fttr_jobs::error("ONU identity/registration generation mismatch"))
-            .map_err(|_| crate::controller::ubus_mib::UBUS_ERROR_INTERNAL);
+        return serde_json::from_value(fttr_jobs::error(
+            "ONU identity/registration generation mismatch",
+        ))
+        .map_err(|_| crate::controller::ubus_mib::UBUS_ERROR_INTERNAL);
     }
     let (sender, wake) = match states.lock() {
         Ok(states) => match states
@@ -139,12 +142,14 @@ pub(crate) fn start_ubus(
     let (reply, receive) = std::sync::mpsc::channel();
     let deadline = Instant::now() + Duration::from_secs(20);
     let start = jobs.start("onu_reboot", move || {
-        receive.recv_timeout(Duration::from_secs(22)).unwrap_or_else(|error| {
-            serde_json::json!({
-                "status":"unknown",
-                "error":format!("{error}; outcome unknown, do not retry blindly")
+        receive
+            .recv_timeout(Duration::from_secs(22))
+            .unwrap_or_else(|error| {
+                serde_json::json!({
+                    "status":"unknown",
+                    "error":format!("{error}; outcome unknown, do not retry blindly")
+                })
             })
-        })
     });
     let start: fttr_api::JobStartReply = serde_json::from_value(start)
         .map_err(|_| crate::controller::ubus_mib::UBUS_ERROR_INTERNAL)?;
@@ -165,7 +170,9 @@ pub(crate) fn start_ubus(
                 | std::sync::mpsc::TrySendError::Disconnected(request) => request,
             };
             if let super::inventory::WorkerRequest::Reboot(request) = request {
-                let _ = request.reply.send(not_sent("ONU monitor queue is unavailable"));
+                let _ = request
+                    .reply
+                    .send(not_sent("ONU monitor queue is unavailable"));
             }
         } else {
             wake.notify();

@@ -359,7 +359,9 @@ fn run(
             match request {
                 #[cfg(feature = "platform-fiberhome-an4475-g2")]
                 super::inventory::WorkerRequest::Reboot(request) => {
-                    let _ = request.reply.send(serde_json::json!({"status":"not_sent", "error":"unsupported platform"}));
+                    let _ = request.reply.send(
+                        serde_json::json!({"status":"not_sent", "error":"unsupported platform"}),
+                    );
                 }
                 super::inventory::WorkerRequest::OmciMailbox(request) => {
                     let _ = request.reply.send(Err(io::Error::other(

@@ -1,5 +1,5 @@
-//! Legacy MIB client protocol and report presentation.
-use std::io;
+//! Legacy MIB client protocol and report formatting helpers.
+use std::{fmt::Write, io};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,16 +10,11 @@ pub struct MibCommand {
     pub progress_id: Option<String>,
 }
 
-pub fn read(id: u8, summary: bool, tables: bool) -> io::Result<()> {
-    read_with_progress(id, summary, tables, None)
-}
-
-pub fn read_with_progress(
+pub fn fetch_report(
     id: u8,
-    summary: bool,
     tables: bool,
     progress_id: Option<String>,
-) -> io::Result<()> {
+) -> io::Result<(String, serde_json::Value)> {
     if !crate::onu_id::is_valid(u16::from(id)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -49,11 +44,13 @@ pub fn read_with_progress(
     if value["schema_version"] != 1 {
         return Err(io::Error::other("invalid MIB report schema"));
     }
-    if !summary {
-        println!("{response}");
-        return Ok(());
-    }
-    println!(
+    Ok((response, value))
+}
+
+pub fn format_summary(id: u8, value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "MIB ONU={} upload_complete={} records={} decoded={} partial={} basic={}",
         id,
         value["uploaded_complete"],
@@ -64,7 +61,8 @@ pub fn read_with_progress(
     );
     if let Some(classes) = value["classes"].as_array() {
         for class in classes {
-            println!(
+            let _ = writeln!(
+                out,
                 "CLASS {} {} entities={} records={} support={}",
                 class["class_id"],
                 class["name"].as_str().unwrap_or("vendor/unknown"),
@@ -79,7 +77,8 @@ pub fn read_with_progress(
             [7, 11, 171, 256, 257, 262, 266, 268, 329]
                 .contains(&(e["class_id"].as_u64().unwrap_or(0) as u16))
         }) {
-            println!(
+            let _ = writeln!(
+                out,
                 "ENTITY {}:{:04x} {}",
                 entity["class_id"],
                 entity["entity_id"].as_u64().unwrap_or(0),
@@ -87,7 +86,8 @@ pub fn read_with_progress(
             );
             if let Some(attrs) = entity["attributes"].as_array() {
                 for attr in attrs {
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "  {} = {}",
                         attr["definition"]["name"].as_str().unwrap_or("unknown"),
                         attr["value"]
@@ -96,11 +96,12 @@ pub fn read_with_progress(
             }
         }
     }
-    println!(
+    let _ = writeln!(
+        out,
         "TABLES requested={} collected={}; read-only",
         value["tables_requested"], value["tables_collected"]
     );
-    Ok(())
+    out
 }
 
 #[cfg(test)]

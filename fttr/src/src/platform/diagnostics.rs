@@ -55,9 +55,6 @@ impl HardwareDiagnostics {
             .map(|ops| ops.firmware_status())
             .unwrap_or_else(|_| "unsupported".into())
     }
-    pub fn fpga_diag(self, args: &[String]) -> io::Result<()> {
-        self.operations()?.fpga_diag(args)
-    }
     pub fn set_optical_tx_enable(self, enabled: bool) -> io::Result<()> {
         self.operations()?.set_optical_tx_enable(enabled)
     }
