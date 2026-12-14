@@ -409,12 +409,24 @@ impl OmciSession {
                 .iter()
                 .any(|a| a.definition.index == index && a.raw_hex == expected)
             {
-                // Vendor firmware locks the factory ONU-data VendorId and
-                // ignores writes. Keep the device value instead of failing the
-                // whole profile; the rest of the provisioning is unaffected.
-                if class_id == 256 && attr.name == "VendorId" {
+                // Some vendor firmwares lock specific factory attributes and
+                // silently ignore writes. Keep the device value instead of
+                // failing the whole profile; the rest of the provisioning is
+                // unaffected.
+                //   - ME 256 VendorId: all HL202/HL202-DU ship a locked factory
+                //     value that even CREATE+SET cannot change.
+                //   - ME 45 PortBridgingInd: CIOT P2Ng-CINp (V1.0.00.853) locks
+                //     instance 0001 of the factory MAC Bridge Service Profile
+                //     with its own bridging mode; delete+recreate still
+                //     readbacks to the factory value while the rest of the
+                //     profile (SpanningTreeInd, LearningInd, Priority …)
+                //     accepts our writes.
+                if (class_id == 256 && attr.name == "VendorId")
+                    || (class_id == 45 && attr.name == "PortBridgingInd")
+                {
                     eprintln!(
-                        "VENDOR_ID_READBACK_DIFFERS class={class_id} instance={entity_id:04x}"
+                        "VENDOR_LOCKED_READBACK class={class_id} instance={entity_id:04x} attribute={}",
+                        attr.name
                     );
                     continue;
                 }
