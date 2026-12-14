@@ -1,5 +1,5 @@
 use crate::cwmp::{
-    contract::{Capabilities, Contract, OperationRequirements, Support, WlanContract},
+    contract::{Capabilities, Contract, OperationRequirements, Support, TR098_WLAN},
     vendor::ct,
 };
 
@@ -8,15 +8,7 @@ pub const CONTRACT: Contract = Contract {
     id: fttr_core::cwmp_ids::ZTE_G1612,
     vendor: "ct",
     writes_verified: true,
-    wlan: WlanContract {
-        radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),
-        wpa2_beacon: "11i",
-        wpa_wpa2_beacon: "WPAand11i",
-        nat_writable_exception: false,
-        passphrase_fallback: false,
-        radio_enabled: "RadioEnabled",
-        advertisement: "BeaconAdvertisementEnabled",
-    },
+    wlan: TR098_WLAN,
     capability_groups: Capabilities {
         wan: Support::Supported,
         wlan: Support::Supported,

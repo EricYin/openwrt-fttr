@@ -122,8 +122,8 @@ pub enum ManagementState {
     WaitingTransport,
 }
 wire_enum!(AcsWakeState {
-    DefaultCredentialsUnavailable => "default_credentials_unavailable",
     MissingCredentials => "missing_credentials",
+    AddressUnresolved => "address_unresolved",
     InvalidUrl => "invalid_url",
     AuthenticationRejected => "authentication_rejected",
     DigestChallengeUnavailable => "digest_challenge_unavailable",
@@ -285,6 +285,9 @@ pub struct CwmpCapabilities {
     pub wan: String,
     pub wlan: String,
     pub binding: String,
+    /// Encryption modes the resolved contract has verified, in offer order.
+    #[serde(default)]
+    pub wlan_modes: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
@@ -579,6 +582,16 @@ pub struct NetworkConfig {
     pub port: u16,
     pub path: String,
     pub dhcp_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub dns_redirect: Option<ManagementDnsRedirect>,
+}
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ManagementDnsRedirect {
+    pub enabled: bool,
+    pub advertise_dns: bool,
+    pub rule_count: u32,
 }
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
@@ -868,4 +881,8 @@ pub struct DeviceSync {
     pub services: Vec<SyncItem>,
     pub ssids: Vec<SyncItem>,
     pub wifi_sync: WifiSync,
+    /// Encryption modes the device's resolved contract supports, even when the
+    /// backend is a command transport and no CWMP session exists.
+    #[serde(default)]
+    pub wlan_modes: Vec<String>,
 }

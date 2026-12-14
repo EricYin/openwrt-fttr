@@ -117,6 +117,16 @@ defaults! {
         DHCP_LIMIT: u32 = 100; install,
         DHCP_LEASETIME: &str = "12h"; install,
     }
+    dns_redirect("management_dns") {
+        ENABLED: &str = "auto"; install,
+        SCOPE: &str = "management"; install,
+        ADVERTISE_DNS: bool = true; install,
+        UNMATCHED: &str = "refuse"; install,
+    }
+    dns_redirect_rule {
+        ENABLED: bool = true,
+        ANSWER: &str = "management",
+    }
     template("home") { NAME: &str = "Home"; install, }
     group("home_group") {
         NAME: &str = super::template::NAME; install,
@@ -150,10 +160,14 @@ defaults! {
         PROVISIONING_ADAPTER: &str = "none",
         OPENWRT_OMCI_MANAGED: bool = false,
         CONNECTION_REQUEST: bool = true,
-        CONNECTION_REQUEST_DEFAULTS: bool = true,
         CONNECTION_REQUEST_PORT: u16 = super::acs::PORT,
+        CONNECTION_REQUEST_PATH: Option<&str> = None,
+        CONNECTION_REQUEST_MAC: Option<&str> = None,
         MANAGE_PERIODIC_INFORM: bool = true,
         WIFI_CLEANUP: &str = "disable",
+        // 0 keeps WLAN instances the contract reserves for vendor features out
+        // of the cleanup policy; 1 lets delete/disable reach them as well.
+        WIFI_CLEANUP_RESERVED: bool = false,
     }
     wifi { RADIO: Option<&str> = None; form(wifi_2g::RADIO), }
     network { VLAN: Option<u32> = None; form(0u32), PRIORITY: u32 = 0, }

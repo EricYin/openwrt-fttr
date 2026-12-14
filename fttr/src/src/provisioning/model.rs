@@ -163,6 +163,8 @@ pub struct Device {
     pub connection_request: ConnectionRequest,
     pub items: Vec<Item>,
     pub wifi_cleanup: String,
+    /// Include the contract's vendor-reserved WLAN instances in cleanup.
+    pub wifi_cleanup_reserved: bool,
     pub wifi_preserve: BTreeSet<u32>,
 }
 
@@ -240,9 +242,14 @@ pub struct OpenwrtNetwork {
 pub struct ConnectionRequest {
     pub enabled: bool,
     pub manage_periodic_inform: bool,
-    pub defaults: bool,
     pub username: String,
     pub password: String,
+    /// Manual connection-request path suffix; empty means infer from the
+    /// device's reported ConnectionRequestURL.
+    pub path: String,
+    /// Optional management-interface MAC address used to resolve the CPE's IP
+    /// from DHCP leases or ARP before any Inform is received.
+    pub mac: Option<String>,
     pub port: std::num::NonZeroU16,
     pub(crate) authorization: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -253,9 +260,10 @@ impl Default for ConnectionRequest {
         Self {
             enabled: device::CONNECTION_REQUEST,
             manage_periodic_inform: device::MANAGE_PERIODIC_INFORM,
-            defaults: device::CONNECTION_REQUEST_DEFAULTS,
             username: String::new(),
             password: String::new(),
+            path: String::new(),
+            mac: None,
             port: const {
                 match std::num::NonZeroU16::new(device::CONNECTION_REQUEST_PORT) {
                     Some(port) => port,
@@ -269,8 +277,7 @@ impl Default for ConnectionRequest {
 
 impl ConnectionRequest {
     pub fn credentials_available(&self) -> bool {
-        !self.defaults
-            && !self.username.is_empty()
+        !self.username.is_empty()
             && !self.password.is_empty()
             && !self.username.contains(':')
             && [&self.username, &self.password]
@@ -290,9 +297,10 @@ impl ConnectionRequest {
     pub(crate) fn same_policy(&self, other: &Self) -> bool {
         self.enabled == other.enabled
             && self.manage_periodic_inform == other.manage_periodic_inform
-            && self.defaults == other.defaults
             && self.username == other.username
             && self.password == other.password
+            && self.path == other.path
+            && self.mac == other.mac
             && self.port == other.port
             && std::sync::Arc::ptr_eq(&self.authorization, &other.authorization)
     }
@@ -488,6 +496,7 @@ mod backend_tests {
             connection_request: ConnectionRequest::default(),
             items: vec![],
             wifi_cleanup: "preserve".into(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: BTreeSet::new(),
         };
         assert_eq!(device.backend(), "command");

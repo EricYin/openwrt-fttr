@@ -232,6 +232,7 @@ struct Controller {
     automatic_ready: BTreeMap<String, scheduler::Reasons>,
     read_recovery: BTreeMap<String, snapshots::ReadRecovery>,
     snapshots: Option<snapshots::Store>,
+    pre_inform_cr_demands: BTreeSet<String>,
     command_cursor: Option<String>,
 }
 static CONTROLLER: OnceLock<Mutex<Controller>> = OnceLock::new();
@@ -694,7 +695,19 @@ impl Controller {
                 }
             }
             let assignment = self.config.assignments.get(&d.id);
-            json!({"device":d.id,"name":self.config.labels.get(&d.id),"group":assignment.map(|a|&a.0),"group_name":assignment.and_then(|a|self.config.labels.get(&a.0)),"template":assignment.map(|a|&a.1),"template_name":assignment.and_then(|a|self.config.labels.get(&a.1)),"optical_sn":d.optical_sn,"omci_adapter":d.omci_adapter,"bootstrap_adapter":d.bootstrap_adapter,"provisioning_adapter":d.provisioning_adapter,"omci_auth":crate::omci_auth::view(&d.optical_sn),"omci_management":self.omci_management_view(d),"management":self.management.get(&d.id),"mqtt":self.mqtt.get(&d.id),"mqtt_bridge":crate::controller::mqtt_bridge::device_view(&d.optical_sn),"acs_bootstrap":super::bootstrap::view(d,self.config.management.as_ref(),&self.acs_status),"provisioning":operation,"services":services,"ssids":ssids,"wifi_sync":wifi_sync})
+            // Command backends have no CWMP session, so publish the contract's
+            // modes here instead of relying on the CWMP status block.
+            let contract_id = d.resolved_contract.as_deref().unwrap_or(
+                if d.provisioning_adapter == "hl202-mqtt" {
+                    "hl202-cu"
+                } else {
+                    d.provisioning_adapter.as_str()
+                },
+            );
+            let wlan_modes = crate::cwmp::registry::lookup(contract_id)
+                .map(|c| c.wlan_modes())
+                .unwrap_or_default();
+            json!({"device":d.id,"name":self.config.labels.get(&d.id),"group":assignment.map(|a|&a.0),"group_name":assignment.and_then(|a|self.config.labels.get(&a.0)),"template":assignment.map(|a|&a.1),"template_name":assignment.and_then(|a|self.config.labels.get(&a.1)),"optical_sn":d.optical_sn,"omci_adapter":d.omci_adapter,"bootstrap_adapter":d.bootstrap_adapter,"provisioning_adapter":d.provisioning_adapter,"wlan_modes":wlan_modes,"omci_auth":crate::omci_auth::view(&d.optical_sn),"omci_management":self.omci_management_view(d),"management":self.management.get(&d.id),"mqtt":self.mqtt.get(&d.id),"mqtt_bridge":crate::controller::mqtt_bridge::device_view(&d.optical_sn),"acs_bootstrap":super::bootstrap::view(d,self.config.management.as_ref(),&self.acs_status),"provisioning":operation,"services":services,"ssids":ssids,"wifi_sync":wifi_sync})
         }).collect();
         json!({"enabled":self.config.enabled,"mode":if self.config.automatic {"auto"} else {"manual"},"method":"diff","revision":self.config.revision,"triggers":self.config.triggers,"interval_minutes":self.config.interval_seconds / 60,"omci_management":{"desired":self.config.management,"state":"not_verified"},"management_network":super::management_network::view(self.config.management_network.as_ref()),"mqtt_bridge":crate::controller::mqtt_bridge::global_view(),"acs_bridge":crate::controller::acs_bridge::global_view(),"groups":self.config.groups.iter().map(|(id,t)|json!({"id":id,"name":self.config.labels.get(id),"template":t})).collect::<Vec<_>>(),"error":self.failure,"devices":devices,"pending_devices":devices.iter().filter(|d| !matches!(d["provisioning"]["state"].as_str(),Some("completed" | "disabled"))).map(|d| d["device"].clone()).collect::<Vec<_>>()})
     }
@@ -774,26 +787,12 @@ pub(crate) fn connection_request_devices() -> BTreeMap<String, super::model::Con
         .devices
         .iter()
         .filter(|d| !c.resets.blocks(&d.optical_sn))
-        .map(|d| (d.cwmp_id.clone(), c.connection_request_policy(d)))
+        .map(|d| (d.cwmp_id.clone(), d.connection_request.clone()))
         .collect()
 }
-impl Controller {
-    fn connection_request_policy(&self, device: &Device) -> super::model::ConnectionRequest {
-        let mut policy = device.connection_request.clone();
-        if policy.defaults {
-            if let Some(credentials) = self
-                .management
-                .get(&device.id)
-                .and_then(|m| m["product_class"].as_str())
-                .and_then(crate::devices::cwmp_credentials)
-            {
-                policy.username = credentials.username;
-                policy.password = credentials.password;
-                policy.defaults = false;
-            }
-        }
-        policy
-    }
+#[cfg(feature = "acs")]
+pub(crate) fn pre_inform_wake_demands() -> BTreeSet<String> {
+    controller().lock().unwrap().pre_inform_cr_demands.clone()
 }
 impl Controller {
     fn operation_view(&self, id: u64) -> Option<Value> {
@@ -1137,28 +1136,6 @@ mod tests {
         assert_ne!(view["devices"][0]["acs_bootstrap"]["state"], "not_required");
     }
     #[test]
-    fn connection_request_defaults_follow_observed_identity_and_preserve_explicit_credentials() {
-        let mut c = Controller::default();
-        let mut d = operation(OperationPhase::Completed, false).device;
-        d.connection_request.defaults = true;
-        assert!(c.connection_request_policy(&d).defaults);
-        c.management
-            .insert(d.id.clone(), json!({"product_class":"HL202-DU-C"}));
-        for adapter in ["none", "hl202-mqtt", "hl202-cu", "vendor-ct-candidate"] {
-            d.provisioning_adapter = adapter.into();
-            let policy = c.connection_request_policy(&d);
-            assert_eq!(policy.defaults, !cfg!(feature = "device-hl202"));
-            if cfg!(feature = "device-hl202") {
-                assert!(policy.credentials_available());
-            }
-        }
-        d.connection_request.defaults = false;
-        d.connection_request.username = "explicit-user".into();
-        d.connection_request.password = "example-secret".into();
-        assert_eq!(c.connection_request_policy(&d).username, "explicit-user");
-        assert_eq!(c.connection_request_policy(&d).password, "example-secret");
-    }
-    #[test]
     fn hwtc_identity_matches_serial_across_models() {
         for model in ["K155-11", "V152", "OTHER-HWTC"] {
             let devices =
@@ -1237,6 +1214,7 @@ mod tests {
                 connection_request: Default::default(),
                 items: vec![item],
                 wifi_cleanup: "preserve".into(),
+                wifi_cleanup_reserved: false,
                 wifi_preserve: BTreeSet::new(),
             },
             "rev".into(),

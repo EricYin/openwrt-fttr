@@ -36,6 +36,7 @@ mod tests {
             resolved_contract: None,
             connection_request: Default::default(),
             wifi_cleanup: "delete".into(),
+            wifi_cleanup_reserved: false,
             wifi_preserve: BTreeSet::new(),
             items: vec![Item {
                 wlan_intent: None,
@@ -141,6 +142,54 @@ mod tests {
         let calls = RPC.with(|r| r.borrow().1.len());
         assert!(r.tick(&d, true, true, false, false));
         RPC.with(|r| assert_eq!(r.borrow().1.len(), calls));
+    }
+    #[cfg(feature = "device-hl202")]
+    #[test]
+    fn one_unresolved_ssid_blocks_only_that_item() {
+        use crate::cwmp::compiler::compile_device;
+        use crate::cwmp::path::EndpointMap;
+        use crate::provisioning::model::{EndpointRef, WifiSecurity, WlanIntent};
+        let mut d = device();
+        d.provisioning_adapter = "hl202-cu".into();
+        let template = d.items[0].clone();
+        let item = |slot: u32| Item {
+            id: format!("wifi{slot}"),
+            wlan_intent: Some(WlanIntent {
+                endpoint: EndpointRef::Ssid { radio: 2, slot },
+                ssid: format!("ssid{slot}"),
+                enabled: None,
+                broadcast: None,
+                security: Some(WifiSecurity::Wpa2Psk),
+                key: Some("passphrase".into()),
+            }),
+            ..template.clone()
+        };
+        d.items = vec![item(1), item(2)];
+        // Only slot 1 has an instance; slot 2 fails compilation on its own.
+        let mut map = EndpointMap::default();
+        map.0
+            .insert(EndpointRef::Ssid { radio: 2, slot: 1 }, format!("{ROOT}1"));
+        compile_device(&mut d, &map);
+        assert!(d.items[0].blocked.is_none(), "{:?}", d.items[0].blocked);
+        assert!(!d.items[0].parameters.is_empty());
+        assert!(d.items[1].blocked.is_some());
+        assert!(d.items[1].parameters.is_empty());
+    }
+
+    #[cfg(feature = "device-zte")]
+    #[test]
+    fn contract_reserved_instances_join_the_preserve_list() {
+        let mut d = device();
+        d.provisioning_adapter = "zte-g7615av5-cm".into();
+        let r = Reconciler::new(&d, Registry::default(), true);
+        assert!(r.preserve.contains(&2));
+        assert!(r.preserve.contains(&4));
+        assert!(!r.preserve.contains(&1));
+        // The switch is the explicit opt-out: cleanup may then reach them.
+        d.wifi_cleanup_reserved = true;
+        let r = Reconciler::new(&d, Registry::default(), true);
+        assert!(!r.preserve.contains(&2));
+        assert!(!r.preserve.contains(&4));
     }
     #[test]
     fn preserve_policy_removes_owned_only_and_keep_list_wins() {
@@ -368,6 +417,16 @@ impl Reconciler {
             .filter(|i| i.kind == ItemKind::Ssid)
             .flat_map(|i| i.parameters.iter().filter_map(|p| instance(&p.name)))
             .collect();
+        let mut preserve = d.wifi_preserve.clone();
+        if !d.wifi_cleanup_reserved {
+            let contract_id = d
+                .resolved_contract
+                .as_deref()
+                .unwrap_or(&d.provisioning_adapter);
+            if let Ok(contract) = crate::cwmp::registry::lookup(contract_id) {
+                preserve.extend(contract.wlan.reserved_instances.iter().copied());
+            }
+        }
         let skip = desired.is_empty()
             && (!cleanup || (d.wifi_cleanup == "preserve" && registry.owned.is_empty()));
         Self {
@@ -385,7 +444,7 @@ impl Reconciler {
             current: None,
             cleanup,
             policy: d.wifi_cleanup.clone(),
-            preserve: d.wifi_preserve.clone(),
+            preserve,
             prepared: skip,
             additions: 0,
             reused: false,
