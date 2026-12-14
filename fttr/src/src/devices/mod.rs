@@ -41,6 +41,9 @@ pub(crate) fn matches_cwmp_identity(optical_sn: &str, product_class: &str, seria
     if cwmp::vendor::ct::matches_identity(optical_sn, product_class, serial) {
         return true;
     }
+    // Identity stays model-scoped: a bare serial-substring match would bind a
+    // device whose ProductClass belongs to another model. Vendors that embed
+    // the optical SN in the CWMP serial declare it in their model rule.
     let _ = (optical_sn, product_class, serial);
     false
 }
@@ -156,14 +159,6 @@ pub fn ensure_mqtt_management_wan(
 pub struct CwmpCredentials {
     pub username: String,
     pub password: String,
-}
-pub(crate) fn cwmp_credentials(product_class: &str) -> Option<CwmpCredentials> {
-    #[cfg(feature = "device-hl202")]
-    if let Some(credentials) = hl202::cwmp_credentials(product_class) {
-        return Some(credentials);
-    }
-    let _ = product_class;
-    None
 }
 pub async fn ensure_mqtt_management_wan_async<F: std::future::Future<Output = bool>>(
     device_id: &str,
@@ -901,6 +896,29 @@ mod tests {
             "CLASS",
             "SERIAL"
         ));
+        // The G7615AV5 rule owns this identity: its serial embeds the optical
+        // SN, and a wrong ProductClass never binds.
+        assert!(matches_cwmp_identity(
+            "ZTEGD969E937",
+            "G7615AV5",
+            "ZTEGD969E937"
+        ));
+        assert!(matches_cwmp_identity(
+            "ZTEGD969E937",
+            "G7615AV5",
+            "XZTEGD969E937X"
+        ));
+        assert!(!matches_cwmp_identity("SHORT", "G7615AV5", "SHORT"));
+        assert!(!matches_cwmp_identity(
+            "ZTEGD969E937",
+            "G7615AV5",
+            "OTHER968E937"
+        ));
+        assert!(!matches_cwmp_identity(
+            "ZTEGD969E937",
+            "OTHER-DEVICE",
+            "ZTEGD969E937"
+        ));
     }
 
     #[cfg(feature = "device-umzq")]
@@ -913,9 +931,10 @@ mod tests {
         assert!(matches_cwmp_identity(sn, "UNP720Z", "UMZQ00000002"));
         assert!(matches_cwmp_identity("OTHER-SN", "UNP720Z", "ANOTHER-SN"));
         assert!(matches_cwmp_adapter("umzq", sn, "UNP720Z", "anything"));
-        // A different model is not this device.
-        assert!(!matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
+        // A different model is not this device under the umzq rule, and identity
+        // stays model-scoped rather than binding on the serial alone.
         assert!(!matches_cwmp_adapter("umzq", sn, "OTHER-DEVICE", sn));
+        assert!(!matches_cwmp_identity(sn, "OTHER-DEVICE", sn));
         // The generic bridge and the other families keep their original rules.
         assert!(!matches_cwmp_adapter("generic", sn, "UNP720Z", sn));
         assert!(!matches_cwmp_adapter("hl202", sn, "UNP720Z", sn));

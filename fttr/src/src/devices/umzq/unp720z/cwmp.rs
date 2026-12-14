@@ -13,16 +13,10 @@ pub const CONTRACT: Contract = Contract {
     // back, set this back to false and stop.
     writes_verified: true,
     wlan: WlanContract {
-        // WLANConfiguration 1..4 are 2.4 GHz (X_CMCC_RFBand=0), 5..8 are 5 GHz (=1).
-        radio_slots: Some([[1, 2, 3, 4], [5, 6, 7, 8]]),
-        // BeaconType answers `WPA/WPA2` for a mixed SSID and `None` for an open one,
-        // i.e. the TR-181 spelling rather than TR-098's `11i` / `WPAand11i`.
-        wpa2_beacon: "WPA2",
-        wpa_wpa2_beacon: "WPA/WPA2",
         // This firmware has no RadioEnabled / BeaconAdvertisementEnabled.
         radio_enabled: "Enable",
         advertisement: "SSIDAdvertisementEnabled",
-        ..TR098_WLAN
+        ..TR181_WLAN
     },
     capability_groups: Capabilities {
         // WAN lifecycle writes and LAN/SSID binding are not exercised on this firmware.
@@ -132,7 +126,7 @@ mod tests {
     #[test]
     fn radio_slots_follow_the_observed_band_layout() {
         let slots = CONTRACT.wlan.radio_slots.unwrap();
-        assert_eq!(slots, [[1, 2, 3, 4], [5, 6, 7, 8]]);
+        assert_eq!(slots, TR098_SLOTS.unwrap());
     }
 
     #[test]

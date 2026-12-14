@@ -124,6 +124,11 @@ pub(super) fn sections_from_view(
             {
                 return Err(format!("acs_bridge {key} requires one scalar option"));
             }
+            if matches!(section.kind.as_str(), "dns_redirect" | "dns_redirect_rule")
+                && (option.is_list || section.options.contains_key(key))
+            {
+                return Err(format!("{} {key} requires one scalar option", section.kind));
+            }
             if section.kind == "acs_redirect"
                 && matches!(
                     key.as_str(),
@@ -308,19 +313,47 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                     .ok_or("invalid wifi_preserve instance")
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let use_defaults = boolean(
-            s.get("connection_request_defaults"),
-            device::CONNECTION_REQUEST_DEFAULTS
-                && (s.get("connection_request_username").is_empty()
-                    || s.get("connection_request_password").is_empty()),
+        let wifi_cleanup_reserved = boolean(
+            s.get("wifi_cleanup_reserved"),
+            device::WIFI_CLEANUP_RESERVED,
         )
-        .map_err(|error| format!("{id}: connection_request_defaults: {error}"))?;
+        .map_err(|error| format!("{id}: wifi_cleanup_reserved: {error}"))?;
         let port = if s.get("connection_request_port").is_empty() {
             super::model::ConnectionRequest::default().port
         } else {
             s.get("connection_request_port")
                 .parse::<std::num::NonZeroU16>()
                 .map_err(|_| format!("{id}: connection_request_port must be 1..65535"))?
+        };
+        let path = {
+            let raw = s.get("connection_request_path");
+            if raw.is_empty() {
+                String::new()
+            } else {
+                let trimmed = raw.trim();
+                if !trimmed.starts_with('/')
+                    || trimmed.contains(['?', '#', '\\'])
+                    || trimmed.contains("..")
+                    || trimmed
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                {
+                    return Err(format!(
+                        "{id}: connection_request_path must start with '/' and contain no relative, query or whitespace segments"
+                    ));
+                }
+                trimmed.to_owned()
+            }
+        };
+        let mac = {
+            let raw = s.get("connection_request_mac").trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(parse_mac(raw).ok_or_else(|| {
+                    format!("{id}: connection_request_mac must be a valid MAC address")
+                })?)
+            }
         };
         let connection_request = super::model::ConnectionRequest {
             enabled: boolean(s.get("connection_request"), device::CONNECTION_REQUEST)
@@ -330,9 +363,10 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
                 device::MANAGE_PERIODIC_INFORM,
             )
             .map_err(|error| format!("{id}: manage_periodic_inform: {error}"))?,
-            defaults: use_defaults,
             username: s.get("connection_request_username").into(),
             password: s.get("connection_request_password").into(),
+            path,
+            mac,
             port,
             ..Default::default()
         };
@@ -353,6 +387,7 @@ pub(super) fn compile_sections(input: Vec<(String, Section)>) -> Result<Config, 
             connection_request,
             items: Vec::new(),
             wifi_cleanup: wifi_cleanup.into(),
+            wifi_cleanup_reserved,
             wifi_preserve,
         });
     }
@@ -671,6 +706,24 @@ fn reference<'a>(
         .filter(|s| s.kind == kind)
         .ok_or_else(|| format!("missing {kind} reference {id}"))
 }
+fn parse_mac(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = if raw.contains(':') {
+        raw.split(':').collect()
+    } else if raw.contains('-') {
+        raw.split('-').collect()
+    } else {
+        return None;
+    };
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
+    {
+        return None;
+    }
+    Some(parts.join(":").to_ascii_lowercase())
+}
+
 fn boolean(value: &str, default: bool) -> Result<bool, String> {
     match value {
         "" => Ok(default),
