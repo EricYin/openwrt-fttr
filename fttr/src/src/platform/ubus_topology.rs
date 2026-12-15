@@ -84,6 +84,70 @@ impl Handlers {
         )
     }
 
+    /// Compact MAC hints for one ONU, sourced only from the topology snapshot.
+    /// No SN suffix / hostname guessing: every MAC comes from an observed
+    /// bridge-learning or wireless-association entry under the matched node.
+    pub(super) fn get_device_mac_hints(
+        &self,
+        request: DeviceMacHintsRequest,
+    ) -> Result<DeviceMacHintsReply, i32> {
+        let target_sn = request
+            .optical_sn
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        // Without a concrete ONU there is no meaningful scope; never dump every
+        // MAC learned behind every node.
+        let Some(target_sn) = target_sn else {
+            return Ok(DeviceMacHintsReply { macs: Vec::new() });
+        };
+
+        let snapshot = match self.topology_snapshot(None)? {
+            Some(snapshot) => snapshot,
+            None => return Ok(DeviceMacHintsReply { macs: Vec::new() }),
+        };
+
+        let mut macs = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for node in &snapshot.reply.nodes {
+            let TopologyNodeDetail::Onu(onu) = &node.detail else {
+                continue;
+            };
+            let Some(sn) = onu.serial_number.as_deref() else {
+                continue;
+            };
+            if sn.to_ascii_uppercase() != target_sn {
+                continue;
+            }
+            let clients = snapshot.clients(&TopologyClientsRequest {
+                node_id: node.id.clone(),
+                snapshot_id: Some(snapshot.reply.snapshot_id.clone()),
+                cursor: None,
+                limit: Some(256),
+            });
+            if let TopologyClientsReply::Ok {
+                clients: client_list,
+                ..
+            } = clients
+            {
+                for client in client_list {
+                    let mac = client.mac.to_ascii_lowercase();
+                    if mac.is_empty() || !seen.insert(mac.clone()) {
+                        continue;
+                    }
+                    macs.push(DeviceMacHint {
+                        mac,
+                        hostname: client.hostname,
+                        relation: client.relation,
+                        source: client.source,
+                    });
+                }
+            }
+        }
+
+        Ok(DeviceMacHintsReply { macs })
+    }
+
     pub(super) fn get_topology_clients(
         &self,
         request: TopologyClientsRequest,

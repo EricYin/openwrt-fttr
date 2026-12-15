@@ -322,3 +322,33 @@ pub struct NpuStatus {
     #[serde(default)]
     pub direction_mask_valid: bool,
 }
+
+/// A compact, topology-backed list of MAC addresses observed behind one ONU.
+/// Only observations from the topology snapshot are returned; no SN/hostname
+/// guessing is performed.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceMacHintsRequest {
+    /// Uppercase-normalized on the server. When absent, an empty list is returned.
+    #[serde(default)]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub optical_sn: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceMacHint {
+    /// Lowercase colon-separated MAC address.
+    pub mac: String,
+    pub hostname: Option<String>,
+    /// Reuses the topology relation vocabulary; no separate encoding.
+    pub relation: crate::TopologyRelation,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceMacHintsReply {
+    pub macs: Vec<DeviceMacHint>,
+}
