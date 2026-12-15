@@ -25,7 +25,7 @@ pub struct View {
 
 /// Default libuci context: retains the existing UCI delta semantics.
 pub fn load() -> Result<View, String> {
-    let mut uci = openwrt_uci::Uci::new().map_err(|_| "cannot initialize libuci")?;
+    let mut uci = openwrt_uci::Uci::new().map_err(|e| format!("cannot initialize libuci: {e}"))?;
     export(&mut uci, "fttr")
 }
 

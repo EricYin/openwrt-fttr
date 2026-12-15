@@ -22,10 +22,10 @@ impl Default for StartupConfig {
 static CONFIG: OnceLock<StartupConfig> = OnceLock::new();
 
 /// Read the same UCI package used by provisioning before starting the runtime.
-pub fn initialize() -> Result<(), &'static str> {
-    let view = crate::config::load().map_err(|_| "UCI read failed")?;
+pub fn initialize() -> Result<(), String> {
+    let view = crate::config::load()?;
     let config = from_view(&view)?;
-    CONFIG.set(config).map_err(|_| "already initialized")
+    CONFIG.set(config).map_err(|_| "already initialized".to_string())
 }
 
 pub(crate) fn get() -> &'static StartupConfig {
