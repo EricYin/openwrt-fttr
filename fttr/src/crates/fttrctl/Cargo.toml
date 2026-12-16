@@ -30,5 +30,5 @@ diagnostics = []
 [dependencies]
 fttr-api = { path = "../fttr-api" }
 fttr-core = { path = "../fttr-core" }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
