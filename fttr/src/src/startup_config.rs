@@ -25,7 +25,9 @@ static CONFIG: OnceLock<StartupConfig> = OnceLock::new();
 pub fn initialize() -> Result<(), String> {
     let view = crate::config::load()?;
     let config = from_view(&view)?;
-    CONFIG.set(config).map_err(|_| "already initialized".to_string())
+    CONFIG
+        .set(config)
+        .map_err(|_| "already initialized".to_string())
 }
 
 pub(crate) fn get() -> &'static StartupConfig {
