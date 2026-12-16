@@ -144,16 +144,7 @@ impl Server {
                 .state_file
                 .starts_with(crate::provisioning::runtime_store::PREFIX)
             {
-                let restart = restart_state(state);
-                if restart.tasks.is_empty() {
-                    return crate::provisioning::storage::remove_registry(&self.state_file)
-                        .map_err(io::Error::other);
-                }
-                return crate::provisioning::storage::write_atomic(
-                    &self.state_file,
-                    &serde_json::to_vec(&restart)?,
-                    true,
-                );
+                return Ok(());
             }
             let path = std::path::Path::new(&self.state_file);
             if let Some(parent) = path.parent() {

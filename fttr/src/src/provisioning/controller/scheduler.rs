@@ -810,6 +810,24 @@ mod config_change_tests {
     }
 
     #[test]
+    fn restart_with_approval_starts_new_apply_in_discovery() {
+        let (mut c, device) = fixture();
+        c.operations.clear();
+        c.load_snapshots();
+        c.start_selected(&device.id, true, false, None).unwrap();
+        c.operations.clear(); // Model a process restart while retaining admission.
+        c.recovered.clear();
+        c.startup_pending.insert(device.id.clone());
+        c.config.triggers.insert("program_start".into());
+        schedule(&mut c, &device, true, false, 101);
+        let op = &c.operations[&device.id];
+        assert!(op.apply);
+        assert!(!op.work_started);
+        assert!(!op.compiled);
+        assert!(op.results.is_empty());
+    }
+
+    #[test]
     fn changed_revision_is_scheduled_per_device_when_it_becomes_reachable() {
         let (mut c, ready) = fixture();
         let mut offline = ready.clone();

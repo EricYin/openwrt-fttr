@@ -244,6 +244,64 @@ fn changed_queue_head_waits_for_inform_before_waking_next_batch() {
 }
 
 #[test]
+fn transport_failure_retries_queued_wakeup_after_backoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tr69", listener.local_addr().unwrap());
+    let cpe = std::thread::spawn(move || {
+        // Drop the first request without a response to simulate a transient transport failure.
+        let stream = accept_with_timeout(&listener);
+        drop(stream);
+        let mut stream = accept_with_timeout(&listener);
+        assert!(!read_headers(&stream).contains("Authorization:"));
+        write!(stream, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"realm\", nonce=\"test-nonce\", qop=\"auth\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(stream);
+        let mut stream = accept_with_timeout(&listener);
+        let headers = read_headers(&stream);
+        write!(
+            stream,
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        headers
+    });
+    let fixture = fixture(&url);
+    fixture.queue();
+    let configs = configs(&url);
+    let mut worker = Worker::default();
+    let at = Instant::now();
+
+    worker.poll(&fixture.0, &configs, at);
+    assert_eq!(
+        wake_status(&fixture.0.state.lock().unwrap(), at)
+            .unwrap()
+            .state,
+        fttr_api::AcsWakeState::TransportError
+    );
+    worker.poll(&fixture.0, &configs, at + Duration::from_secs(1));
+    assert_eq!(
+        wake_status(&fixture.0.state.lock().unwrap(), at)
+            .unwrap()
+            .state,
+        fttr_api::AcsWakeState::TransportError
+    );
+    worker.poll(&fixture.0, &configs, at + Duration::from_secs(31));
+    assert!(cpe.join().unwrap().contains("Authorization: Digest"));
+    assert_eq!(
+        wake_status(
+            &fixture.0.state.lock().unwrap(),
+            at + Duration::from_secs(31)
+        )
+        .unwrap()
+        .state,
+        fttr_api::AcsWakeState::WaitingCallback
+    );
+    assert_eq!(
+        fixture.0.state.lock().unwrap().tasks[&1].state,
+        TaskState::Queued
+    );
+}
+
+#[test]
 fn slow_connection_request_does_not_block_another_device() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let slow_url = format!("http://{}/tr69", listener.local_addr().unwrap());

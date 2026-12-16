@@ -4,6 +4,21 @@ use std::io::BufRead;
 pub(super) const DEVICE: &str = "ABCDEF:test:durability";
 const NS: &str = "urn:dslforum-org:cwmp-1-0";
 
+#[test]
+fn runtime_tasks_stay_in_memory() {
+    let mut server = tests::listener_test_server();
+    let path = format!(
+        "{}acs-test-memory.json",
+        crate::provisioning::runtime_store::PREFIX
+    );
+    Arc::get_mut(&mut server).unwrap().state_file = path.clone();
+    let mut state = server.state.lock().unwrap();
+    state.tasks.insert(1, record(1));
+    server.save(&state).unwrap();
+    assert_eq!(state.tasks.len(), 1);
+    assert!(crate::provisioning::storage::read(&path).is_err());
+}
+
 fn record(id: u64) -> Task {
     Task {
         id,
@@ -112,6 +127,64 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_file(&self.0.state_file).unwrap();
     }
+}
+
+#[test]
+fn long_cwmp_session_keeps_rpc_responses_on_same_connection() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = fixture.0.clone();
+    let registry_scope = crate::provisioning::storage::test_io::registry_scope();
+    let worker = std::thread::spawn(move || {
+        let _scope = crate::provisioning::storage::test_io::enter_registry_scope(&registry_scope);
+        let (stream, _) = listener.accept().unwrap();
+        serve(&server, stream).unwrap();
+    });
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut body = String::new();
+    for _ in 0..70 {
+        let queued = fixture.0.execute_small(json!({"op":"queue", "device":DEVICE,
+            "method":"GetParameterValues", "args":{"names":["InternetGatewayDevice.DeviceInfo.ModelName"]}}));
+        assert!(queued["id"].is_u64(), "{queued}");
+        write!(client, "POST /cwmp HTTP/1.1\r\nHost: localhost\r\nCookie: fttr_session=cookie\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        client.flush().unwrap();
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            headers.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(
+            !headers.to_ascii_lowercase().contains("connection: close"),
+            "{headers}"
+        );
+        let length: usize = headers
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        let rpc = soap::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        body = soap::envelope(
+            NS,
+            &rpc.id,
+            "<cwmp:GetParameterValuesResponse><ParameterList/></cwmp:GetParameterValuesResponse>",
+        );
+    }
+    drop(reader);
+    drop(client);
+    worker.join().unwrap();
 }
 
 #[test]
