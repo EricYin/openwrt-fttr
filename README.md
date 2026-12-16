@@ -95,7 +95,9 @@ make package/luci-app-fttr/compile V=s
 | `CONFIG_FTTR_DEVICE_REALTEK` | `device-realtek` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_UMZQ` | `device-umzq` | ✅ | ❌ |
 | `CONFIG_FTTR_ACS` | `acs` | ✅ | ❌ |
+| `CONFIG_FTTR_ACS_BRIDGE` | `acs-bridge` | ✅（依赖 ACS） | ❌ |
 | `CONFIG_FTTR_MQTT` | `mqtt` | ✅ | ✅ |
+| `CONFIG_FTTR_MQTT_BRIDGE` | `mqtt-bridge` | ✅（依赖 MQTT） | ✅ |
 | `CONFIG_FTTR_NPU` | `npu` | ✅ | ✅ |
 | `CONFIG_FTTR_MIMALLOC` | `allocator-mimalloc` | ✅ | ❌ |
 
@@ -112,6 +114,14 @@ cargo test --locked --lib --no-default-features --features platform-fiberhome-an
 cargo check --locked --all-targets --no-default-features --features all-platforms,all-devices,acs,mqtt,npu,diagnostics
 ```
 
+### 调试编译
+
+`debug` feature 聚合所有设备适配、服务和诊断工具（`all-devices,acs,acs-bridge,mqtt,mqtt-bridge,npu,diagnostics`），搭配平台 feature 使用。
+
+```sh
+cargo zigbuild --profile dev --locked --target aarch64-unknown-linux-musl --features debug,platform-fiberhome-an4475-g2 --bin fttrd
+```
+
 ### Windows Rust 交叉编译
 
 在 `fttr/src` 中使用已安装的 Rust target、Zig 和 `cargo-zigbuild`（内核驱动与完整固件仍需 Linux OpenWrt 环境）：
@@ -120,7 +130,7 @@ cargo check --locked --all-targets --no-default-features --features all-platform
 $previous = $env:RUSTFLAGS
 try {
     $env:RUSTFLAGS = '-C target-feature=-crt-static -C link-arg=-dynamic'
-    cargo zigbuild --release --locked --target aarch64-unknown-linux-musl --no-default-features --features platform-h3c-hm2004-du,all-devices,acs,mqtt,npu,allocator-mimalloc --bin fttrd
+    cargo zigbuild --release --locked --target aarch64-unknown-linux-musl --no-default-features --features platform-h3c-hm2004-du,all-devices,acs,acs-bridge,mqtt,mqtt-bridge,npu,allocator-mimalloc --bin fttrd
     cargo zigbuild --release --locked -p fttrctl --target aarch64-unknown-linux-musl --no-default-features --features platform-h3c-hm2004-du,all-devices,acs,mqtt,npu --bin fttrctl
 } finally {
     $env:RUSTFLAGS = $previous

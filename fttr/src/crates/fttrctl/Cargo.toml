@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "OpenWrt FTTR command-line client"
 
 [features]
-default = ["device-hl202", "mqtt", "mqtt-bridge", "npu", "platform-h3c-hm2004-du"]
+default = ["all-devices", "acs", "acs-bridge", "mqtt", "mqtt-bridge", "npu", "platform-h3c-hm2004-du"]
 platform-h3c-hm2004-du = ["fttr-core/platform-h3c-hm2004-du"]
 platform-fiberhome-an4475-g2 = ["fttr-core/platform-fiberhome-an4475-g2"]
 platform-tianyi-tyfza1 = ["fttr-core/platform-tianyi-tyfza1"]

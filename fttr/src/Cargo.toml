@@ -13,7 +13,7 @@ default-members = ["."]
 resolver = "2"
 
 [features]
-default = ["device-hl202", "mqtt", "mqtt-bridge", "npu", "platform-h3c-hm2004-du", "allocator-mimalloc"]
+default = ["all-devices", "acs", "acs-bridge", "mqtt", "mqtt-bridge", "npu", "platform-h3c-hm2004-du", "allocator-mimalloc"]
 npu = ["tokio/process", "fttr-core/npu"]
 platform-h3c-hm2004-du = ["fttr-core/platform-h3c-hm2004-du"]
 platform-fiberhome-an4475-g2 = ["fttr-core/platform-fiberhome-an4475-g2"]
@@ -34,6 +34,7 @@ mqtt = ["dep:rumqttd", "dep:rumqttc", "fttr-core/mqtt"]
 mqtt-bridge = ["mqtt", "fttr-core/mqtt-bridge"]
 allocator-mimalloc = ["dep:mimalloc"]
 diagnostics = []
+debug = ["diagnostics", "all-devices", "acs", "acs-bridge", "mqtt", "mqtt-bridge", "npu"]
 
 [dependencies]
 fttr-api = { path = "crates/fttr-api" }
@@ -110,3 +111,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.debugoptimized]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+panic = "unwind"
+strip = false
