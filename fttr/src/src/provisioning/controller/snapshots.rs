@@ -151,44 +151,6 @@ fn read_bounded(path: &str, max: usize) -> io::Result<Vec<u8>> {
 fn invalid() -> io::Error {
     io::Error::other("invalid recovery schema, identity, or budget")
 }
-fn intent_view(view: &Value) -> Value {
-    let mut intent = serde_json::Map::new();
-    for key in [
-        "device",
-        "optical_sn",
-        "cwmp_id",
-        "operation_id",
-        "mode",
-        "state",
-        "revision",
-        "unresolved_operation",
-    ] {
-        if let Some(value) = view.get(key) {
-            intent.insert(key.into(), value.clone());
-        }
-    }
-    intent.insert("effect_uncertain".into(), Value::Bool(true));
-    intent.insert(
-        "items".into(),
-        Value::Array(
-            view["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|item| {
-                    let mut minimal = serde_json::Map::new();
-                    for key in ["id", "kind", "state", "reason"] {
-                        if let Some(value) = item.get(key) {
-                            minimal.insert(key.into(), value.clone());
-                        }
-                    }
-                    Value::Object(minimal)
-                })
-                .collect(),
-        ),
-    );
-    Value::Object(intent)
-}
 impl Snapshot {
     fn validate(&self) -> io::Result<()> {
         if self.schema != 1
@@ -241,7 +203,7 @@ impl Store {
         self.error.is_some()
     }
     pub(super) fn view(&self) -> Value {
-        json!({"schema":2,"state":if self.blocked() {"blocked"} else {"durable"},"error":self.error,"devices":self.frames.len(),"files":1,"per_device_limit":MAX_BYTES,"total_limit":MAX_TOTAL_BYTES,"durable_bytes":self.acknowledged.len()})
+        json!({"state":if self.blocked() {"blocked"} else {"memory_only"},"error":self.error})
     }
     fn file_path(&self) -> String {
         if self.directory == DIRECTORY {
@@ -399,11 +361,6 @@ impl Store {
 
 impl Controller {
     fn restore_frames(&mut self, store: &Store) {
-        let operations: Vec<_> = store
-            .frames
-            .values()
-            .filter_map(|f| f.operation.clone())
-            .collect();
         let owned: BTreeMap<_, _> = store
             .frames
             .values()
@@ -411,19 +368,10 @@ impl Controller {
             .map(|f| (f.cwmp_id.clone(), f.owned.clone()))
             .collect();
         self.recover(
-            json!({"operations": operations, "owned": owned})
+            json!({"operations": [], "owned": owned})
                 .to_string()
                 .as_bytes(),
         );
-        for frame in store.frames.values() {
-            self.attempts.insert(frame.device.clone(), frame.attempts);
-            self.next_retry_at
-                .insert(frame.device.clone(), frame.retry_at);
-            self.automatic_ready
-                .insert(frame.device.clone(), frame.reasons);
-            self.read_recovery
-                .insert(frame.device.clone(), frame.read.clone());
-        }
     }
     pub(super) fn load_snapshots(&mut self) {
         let mut store = Store::new(DIRECTORY.into());
@@ -451,7 +399,11 @@ impl Controller {
                                         return Err(invalid());
                                     }
                                 }
-                                self.recover(&bytes);
+                                self.recover(
+                                    json!({"operations": [], "owned": v["owned"]})
+                                        .to_string()
+                                        .as_bytes(),
+                                );
                                 Ok(())
                             })
                     }
@@ -468,131 +420,40 @@ impl Controller {
                 store.load_error = true;
             }
         }
-        self.snapshots = Some(store);
-        if self.persist_snapshots() {
-            // Migration is durable before program_start.
-            #[cfg(not(test))]
-            if let Err(e) = storage::remove_registry("/tmp/fttr/provisioning-state.json") {
-                eprintln!("[provisioning] retire obsolete UI cache: {e}");
+        if !store.load_error {
+            let migration = (|| -> Result<(), String> {
+                for (id, owned) in &self.owned {
+                    wan::migrate_legacy(id, owned)?;
+                }
+                if store.legacy_pending {
+                    // Commit a task-free authority before deleting split files.
+                    for frame in store.frames.values_mut() {
+                        frame.operation = None;
+                        frame.owned.clear();
+                        frame.attempts = 0;
+                        frame.retry_at = 0;
+                        frame.reasons = scheduler::Reasons::default();
+                        frame.read = ReadRecovery::default();
+                    }
+                    store
+                        .save(|path, bytes| storage::write_atomic(path, bytes, true))
+                        .map_err(|e| e.to_string())?;
+                }
+                storage::remove_registry(&store.file_path())?;
+                storage::remove_registry("/tmp/fttr/provisioning-state.json")?;
+                Ok(())
+            })();
+            if let Err(error) = migration {
+                store.error = Some(format!("migrate legacy ownership: {error}"));
+                store.load_error = true;
             }
         }
+        store.frames.clear();
+        self.snapshots = Some(store);
     }
 
     pub(super) fn persist_snapshots(&mut self) -> bool {
-        let Some(mut store) = self.snapshots.take() else {
-            return true;
-        };
-        // Iterate the union without allocating a temporary identity tree on
-        // every barrier. Preserve the original live > recovered > config
-        // precedence, including owners removed from the current configuration.
-        let configured = |id: &str| self.config.devices.iter().any(|d| d.id == id);
-        let ids = self
-            .config
-            .devices
-            .iter()
-            .map(|d| d.id.as_str())
-            .chain(
-                self.recovered
-                    .keys()
-                    .filter(|id| !configured(id))
-                    .map(String::as_str),
-            )
-            .chain(
-                self.operations
-                    .keys()
-                    .filter(|id| !configured(id) && !self.recovered.contains_key(*id))
-                    .map(String::as_str),
-            );
-        for id in ids {
-            let identity = self
-                .business_operation(id)
-                .map(|op| (op.device.optical_sn.as_str(), op.device.cwmp_id.as_str()))
-                .or_else(|| {
-                    self.recovered
-                        .get(id)
-                        .and_then(|v| Some((v["optical_sn"].as_str()?, v["cwmp_id"].as_str()?)))
-                })
-                .or_else(|| {
-                    self.config
-                        .devices
-                        .iter()
-                        .find(|d| d.id == id)
-                        .map(|d| (d.optical_sn.as_str(), d.cwmp_id.as_str()))
-                });
-            let Some((serial, cwmp_id)) = identity else {
-                continue;
-            };
-            let retain = self.business_operation(id).is_some_and(|op| {
-                op.facts().unresolved || (op.apply && op.stage != OperationPhase::Completed)
-            }) || self
-                .recovered
-                .get(id)
-                .is_some_and(|op| facts::Facts::recovered(op).unresolved);
-            if !retain {
-                store.frames.remove(id);
-                continue;
-            }
-            let active = self.business_operation(id).map(Operation::view);
-            let minimal = active
-                .as_ref()
-                .or_else(|| self.recovered.get(id))
-                .map(intent_view);
-            let operation = minimal.as_ref();
-            if !store.frames.contains_key(id) {
-                store.frames.insert(
-                    id.into(),
-                    Snapshot {
-                        schema: 1,
-                        serial: serial.into(),
-                        cwmp_id: cwmp_id.into(),
-                        operation: None,
-                        owned: BTreeMap::new(),
-                        attempts: 0,
-                        retry_at: 0,
-                        reasons: scheduler::Reasons::default(),
-                        read: ReadRecovery::default(),
-                        device: id.into(),
-                    },
-                );
-            }
-            let frame = store.frames.get_mut(id).unwrap();
-            if frame.serial != serial {
-                frame.serial = serial.into();
-            }
-            if frame.cwmp_id != cwmp_id {
-                frame.cwmp_id = cwmp_id.into();
-            }
-            // Completed histories dominate idle ticks. Compare borrowed state
-            // before cloning it, instead of rebuilding every JSON tree/map.
-            if frame.operation.as_ref() != operation {
-                // Active views are already owned temporaries. Move them into
-                // the checkpoint instead of cloning a second full JSON tree.
-                frame.operation = minimal;
-            }
-            // Only unresolved intent is a restart checkpoint. Derived histories,
-            // duplicate ownership, timers and retry episodes stay in memory.
-            frame.owned.clear();
-            frame.attempts = 0;
-            frame.retry_at = 0;
-            frame.reasons = scheduler::Reasons::default();
-            frame.read = ReadRecovery::default();
-        }
-        let success = match store.save(|path, bytes| storage::write_atomic(path, bytes, true)) {
-            Ok(()) => {
-                store.error = None;
-                true
-            }
-            Err(e) => {
-                store.acknowledged.clear();
-                store.error = Some(format!("durable recovery snapshot: {e}"));
-                false
-            }
-        };
-        if !success {
-            self.failure = store.error.clone();
-        }
-        self.snapshots = Some(store);
-        success
+        self.snapshots.as_ref().is_none_or(|store| !store.blocked())
     }
 }
 
@@ -626,14 +487,8 @@ mod tests {
         );
         c.operations.insert(id.clone(), op);
         assert!(c.persist_snapshots());
-        let frame = &c.snapshots.as_ref().unwrap().frames[&id];
-        assert_eq!(frame.attempts, 0);
-        assert_eq!(frame.read.attempts, 0);
-        assert!(frame.owned.is_empty());
-        assert!(!serde_json::to_string(&frame.operation)
-            .unwrap()
-            .contains("discard-me"));
-        assert!(facts::Facts::recovered(frame.operation.as_ref().unwrap()).unresolved);
+        assert!(c.snapshots.as_ref().unwrap().frames.is_empty());
+        assert!(!std::path::Path::new(&c.snapshots.as_ref().unwrap().file_path()).exists());
     }
 
     fn store(name: &str) -> Store {
@@ -663,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_retains_exhausted_budget_original_owner_and_interrupted_intent() {
+    fn restart_discards_old_operation_and_retry_budget() {
         let mut s = store("restart");
         let f = frame();
         s.frames.insert(f.device.clone(), f.clone());
@@ -676,13 +531,11 @@ mod tests {
         );
         let mut c = Controller::default();
         c.restore_frames(&loaded); // No configured device: orphan still survives.
-        assert_eq!(c.attempts[&f.device], 5);
-        assert_eq!(c.next_retry_at[&f.device], 900);
-        assert_eq!(c.read_recovery[&f.device].attempts, 2);
-        assert_eq!(c.read_recovery[&f.device].retry_at, 800);
-        assert!(c.previous_facts(&f.device).unwrap().unresolved);
-        assert_eq!(c.recovered[&f.device]["operation_id"], 77);
-        assert!(c.next_id >= 77);
+        assert!(c.attempts.is_empty());
+        assert!(c.next_retry_at.is_empty());
+        assert!(c.read_recovery.is_empty());
+        assert!(c.recovered.is_empty());
+        assert!(c.previous_facts(&f.device).is_none());
     }
 
     #[test]

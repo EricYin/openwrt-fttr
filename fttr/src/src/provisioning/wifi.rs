@@ -9,7 +9,9 @@ pub const ROOT: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.";
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Registry {
     pub owned: BTreeSet<u32>,
+    #[serde(default, skip_serializing)]
     pub pending: Option<WifiPendingAction>,
+    #[serde(default, skip_serializing)]
     pub pending_instance: Option<u32>,
 }
 fn path(id: &str) -> String {
@@ -212,6 +214,20 @@ mod tests {
         RPC.with(|r| assert!(r.borrow().1.iter().all(|v| v["op"] != "queue")));
     }
     #[test]
+    fn restart_registry_retains_only_known_ownership() {
+        let mut registry = Registry::default();
+        registry.owned.insert(7);
+        registry.pending = Some(WifiPendingAction::Adding);
+        registry.pending_instance = Some(8);
+        let value = serde_json::to_value(&registry).unwrap();
+        assert!(value.get("pending").is_none());
+        assert!(value.get("pending_instance").is_none());
+        let restored: Registry = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.owned, [7].into());
+        assert!(restored.pending.is_none());
+        assert!(restored.pending_instance.is_none());
+    }
+    #[test]
     fn already_disabled_extra_is_not_written_again() {
         let mut d = device();
         d.wifi_cleanup = "disable".into();
@@ -344,8 +360,13 @@ pub fn load(id: &str) -> Result<Registry, String> {
     if v["cwmp_id"] != id {
         return Err("Wi-Fi ownership identity mismatch".into());
     }
-    serde_json::from_value(v["registry"].clone())
-        .map_err(|e| format!("invalid Wi-Fi registry: {e}"))
+    let mut registry: Registry = serde_json::from_value(v["registry"].clone())
+        .map_err(|e| format!("invalid Wi-Fi registry: {e}"))?;
+    // A new process starts with inventory, not the previous RPC. Only actual
+    // known ownership survives; an unreturned AddObject is never claimed.
+    registry.pending = None;
+    registry.pending_instance = None;
+    Ok(registry)
 }
 #[cfg(not(test))]
 pub fn reset(id: &str) -> Result<(), String> {

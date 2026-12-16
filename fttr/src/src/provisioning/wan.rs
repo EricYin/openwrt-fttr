@@ -21,9 +21,33 @@ pub fn load(id: &str) -> Result<Option<BTreeMap<String, Owned>>, String> {
     if v["cwmp_id"] != id {
         return Err("WAN ownership identity mismatch".into());
     }
-    serde_json::from_value(v["owned"].clone())
-        .map(Some)
-        .map_err(|e| format!("invalid WAN ownership records: {e}"))
+    let mut owned: BTreeMap<String, Owned> = serde_json::from_value(v["owned"].clone())
+        .map_err(|e| format!("invalid WAN ownership records: {e}"))?;
+    // Incomplete lifecycle steps are not ownership proof after restart.
+    // Rediscovery may select existing connections without claiming unknown ones.
+    owned.retain(|_, entry| {
+        matches!(
+            entry.state,
+            WanOwnershipState::Ready | WanOwnershipState::Protected
+        )
+    });
+    for entry in owned.values_mut() {
+        entry.baseline = None;
+    }
+    Ok(Some(owned))
+}
+// Import ownership from the old controller checkpoint without replacing a newer
+// registry. Until discovery refreshes classification, protect every parent.
+pub(super) fn migrate_legacy(id: &str, owned: &BTreeMap<String, Owned>) -> Result<(), String> {
+    if owned.is_empty() || load(id)?.is_some() {
+        return Ok(());
+    }
+    let protected: BTreeSet<_> = owned.values().map(|entry| entry.parent).collect();
+    let bytes =
+        serde_json::to_vec(&json!({"cwmp_id":id,"owned":owned,"protected_parents":protected}))
+            .map_err(|e| e.to_string())?;
+    super::storage::write_atomic(&registry_path(id), &bytes, true)
+        .map_err(|e| format!("migrate WAN ownership: {e}"))
 }
 #[cfg(not(test))]
 pub fn reset(id: &str) -> Result<(), String> {
@@ -1054,8 +1078,23 @@ impl Reconciler {
                     .ok()
             }))
             .collect();
-        let text = json!({"cwmp_id":id,"owned":self.owned,"protected_parents":protected_parents})
-            .to_string();
+        let owned: BTreeMap<_, _> = self
+            .owned
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.state,
+                    WanOwnershipState::Ready | WanOwnershipState::Protected
+                )
+            })
+            .map(|(id, entry)| {
+                let mut entry = entry.clone();
+                entry.baseline = None;
+                (id, entry)
+            })
+            .collect();
+        let text =
+            json!({"cwmp_id":id,"owned":owned,"protected_parents":protected_parents}).to_string();
         let path = registry_path(id);
         super::storage::write_atomic(&path, text.as_bytes(), true)
             .map_err(|e| format!("persist WAN ownership: {e}"))

@@ -166,7 +166,15 @@ fn init() -> Arc<Server> {
             let enabled = false;
             let config = crate::startup_config::get();
             let state_file = config.acs_state_file.clone();
-            let state = State::load_or_block(&state_file);
+            // RPC tasks belong to one process lifetime. A restart begins with
+            // fresh discovery rather than restoring or replaying old requests.
+            let state = match crate::provisioning::storage::remove_registry(&state_file) {
+                Ok(()) => State::default(),
+                Err(error) => State {
+                    load_failure: Some(format!("retire old ACS tasks: {error}")),
+                    ..State::default()
+                },
+            };
             let failure = state.load_failure.clone();
             Mutex::new(Arc::new(Server {
                 state: Arc::new(Mutex::new(state)),

@@ -175,7 +175,6 @@ pub(super) struct Session {
     peer: String,
     device: Option<String>,
     cookie: Option<String>,
-    requests: usize,
 }
 
 impl Session {
@@ -184,7 +183,6 @@ impl Session {
             peer,
             device: None,
             cookie: None,
-            requests: 0,
         }
     }
 
@@ -199,7 +197,6 @@ impl Session {
     }
 
     fn process(&mut self, server: &Server, req: Request) -> io::Result<Action> {
-        self.requests += 1;
         server.requests.fetch_add(1, Ordering::Relaxed);
         let matches = |s: &Server| {
             super::path_allowed(s, &req.path)
@@ -430,11 +427,13 @@ impl Session {
         if let (Some(device), Some(session), Some(undo)) = (&self.device, &self.cookie, &dispatch) {
             state.note_rpc_dispatch(device, session, undo.id);
         }
-        let close_socket = self.requests >= 64
-            || req
-                .headers
-                .get("connection")
-                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        // Do not close a connection solely because it has carried many RPCs:
+        // the response may contain another RPC, whose reply the CPE must send
+        // in this same CWMP session. Idle sockets remain bounded by HTTP timeouts.
+        let close_socket = req
+            .headers
+            .get("connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
         if let Some(task) = followup.filter(|_| {
             response.is_none()
                 && !server.stopping.load(Ordering::Acquire)

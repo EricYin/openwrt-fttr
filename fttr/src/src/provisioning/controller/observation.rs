@@ -357,12 +357,12 @@ mod tests {
     }
 
     #[test]
-    fn observation_preserves_durable_unknown_and_does_not_enable_apply() {
+    fn observation_preserves_live_unknown_and_does_not_enable_apply() {
         let (mut c, d, old) = fixture();
         c.load_snapshots();
         assert!(c.persist_snapshots());
         let path = crate::provisioning::runtime_store::Record::Recovery.path("");
-        let before = crate::provisioning::storage::read(&path).unwrap();
+        assert!(crate::provisioning::storage::read(&path).is_err());
         let id = c.observe_selected(&d.id).unwrap();
         c.retain_configured_state();
         assert_eq!(c.operation_view(15), Some(old.clone()));
@@ -373,7 +373,7 @@ mod tests {
         );
         c.compact_completed();
         assert!(c.persist_snapshots());
-        assert_eq!(crate::provisioning::storage::read(path).unwrap(), before);
+        assert!(crate::provisioning::storage::read(path).is_err());
         assert_eq!(c.operation_view(15), Some(old));
         let view = c.observation_view(&d).unwrap();
         assert_eq!(view["observation"]["comparison"], "match");
