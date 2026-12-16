@@ -1282,7 +1282,9 @@ mod lifecycle_tests {
         assert!(!session.expired(start + Duration::from_secs(15)));
         session.observe(&PloamFrame::new(1, 4, [0; 10]).to_bytes(), later);
         assert!(!session.expired(start + Duration::from_secs(15)));
-        assert!(session.expired(later + Duration::from_secs(107)));
+        // The valid directed RX above refreshed last_valid_rx to `later`, so
+        // the 120s confirmed-evidence window is anchored there, not at `start`.
+        assert!(session.expired(later + Duration::from_secs(121)));
         // A measured but never confirmed activation must not remain O4 forever.
         session.confirmed = false;
         assert!(session.expired(start + Duration::from_secs(10)));
