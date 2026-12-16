@@ -4,7 +4,6 @@ use fttr_api::{
     CalibrationMode, CalibrationSource, CalibrationState, CalibrationVersion,
     TemperatureCompensationStatus,
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read},
@@ -13,7 +12,7 @@ use std::{
 
 pub const FIRMWARE_PATH: &str = "/lib/firmware/modified_UX3326.bin";
 pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    fttr_core::sha256_hex(bytes)
 }
 
 #[derive(Clone, Debug)]

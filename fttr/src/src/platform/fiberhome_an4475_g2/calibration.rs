@@ -3,7 +3,6 @@ use fttr_api::{
     NativeCalibrationApplication, NativeCalibrationInfo, NativeCalibrationTable,
     PlatformCalibrationProfile,
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -49,7 +48,7 @@ fn table_info(raw: io::Result<Vec<u8>>) -> NativeCalibrationTable {
     };
     match raw {
         Ok(bytes) => {
-            info.sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+            info.sha256 = Some(fttr_core::sha256_hex(&bytes));
             match validate_factory(&bytes) {
                 Ok(()) => {
                     info.valid = true;
@@ -106,7 +105,7 @@ fn apply_with(
     let result = load().and_then(|raw| {
         validate_factory(&raw)?;
         checkpoint()?;
-        let sha256 = format!("{:x}", Sha256::digest(&raw));
+        let sha256 = fttr_core::sha256_hex(&raw);
         program(&raw, checkpoint)?;
         // The final pacing interval may have crossed cancellation/deadline.
         // Do not publish success or permit TX restoration in that case.
