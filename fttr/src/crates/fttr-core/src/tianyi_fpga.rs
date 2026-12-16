@@ -4,7 +4,6 @@
 //! `tyfza1-cane-fpga` kernel module (no `/dev/mem`, no sysfs GPIO).
 use crate::ploam::PloamFrame;
 use fttr_api::{FpgaCounterDescriptor, FpgaDiagnosticRequest, FpgaGrant, FpgaOnu, FpgaSnapshot};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -253,7 +252,7 @@ pub fn read_fpga_snapshot<B: CaneBus>(
     };
     Ok(FpgaSnapshot {
         schema_version: 2,
-        source_sha256: format!("{:x}", Sha256::digest(version.to_be_bytes())),
+        source_sha256: crate::sha256_hex(&version.to_be_bytes()),
         limitations: limitations.into(),
         started_unix_ms,
         read_duration_us: started.elapsed().as_micros() as u64,

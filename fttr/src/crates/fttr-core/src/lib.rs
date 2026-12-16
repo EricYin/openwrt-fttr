@@ -47,3 +47,16 @@ pub mod tianyi_fpga;
 pub mod tianyi_offline;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 pub mod tianyi_optical;
+
+/// Lowercase hex-encoded SHA-256 digest (64 chars).
+///
+/// Encodes each digest byte explicitly instead of using the `LowerHex` impl on
+/// the digest type, which sha2 0.11 dropped in favour of `hybrid_array` and
+/// which differs between the sha2 versions used across this workspace.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}

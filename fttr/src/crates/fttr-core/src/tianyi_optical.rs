@@ -6,7 +6,6 @@ use fttr_api::{
     MeasurementEvidence, NativeCalibrationApplication, NativeCalibrationInfo,
     NativeCalibrationTable, PlatformCalibrationProfile,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -642,7 +641,7 @@ pub fn record_calibration_applied(blob: &CalibrationBlob) -> NativeCalibrationAp
     }
     let receipt = NativeCalibrationApplication {
         applied: true,
-        sha256: Some(format!("{:x}", Sha256::digest(&blob.raw))),
+        sha256: Some(crate::sha256_hex(&blob.raw)),
         applied_unix: Some(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -748,7 +747,7 @@ pub fn info() -> NativeCalibrationInfo {
             size: blob.raw.len() as u32,
             payload_bytes: blob.registers.len() as u32,
             chip_id: Some(blob.chip_type),
-            sha256: Some(format!("{:x}", Sha256::digest(&blob.raw))),
+            sha256: Some(crate::sha256_hex(&blob.raw)),
             valid: true,
             error: None,
         },

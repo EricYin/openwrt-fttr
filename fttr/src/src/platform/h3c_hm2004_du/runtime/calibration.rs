@@ -3,7 +3,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use fttr_api::{
     CalibrationInfo, CalibrationSaved, CalibrationSource, FactoryCalibration, FirmwareCalibration,
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Write},
@@ -12,7 +11,7 @@ use std::{
 
 const PATH: &str = "/lib/firmware/modified_UX3326.bin";
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    fttr_core::sha256_hex(bytes)
 }
 
 pub(super) fn get() -> io::Result<CalibrationInfo> {
