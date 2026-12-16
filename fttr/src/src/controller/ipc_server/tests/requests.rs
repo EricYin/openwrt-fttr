@@ -587,6 +587,7 @@ fn optical_quiesce_cancels_ranging_and_live_onus_even_when_carrier_fails() {
         allocated: false,
         confirmed: false,
         last_valid_rx: now,
+        last_probe: now,
     };
     let mut ranging = Some(session(1));
     let mut online = BTreeMap::from([(2, session(2))]);
