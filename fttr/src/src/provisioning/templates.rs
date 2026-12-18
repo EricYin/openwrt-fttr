@@ -180,6 +180,124 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
     })
 }
 
+fn parse_smartlink_mac(raw: &str) -> Result<[u8; 6], String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
+        return Err("smartlink local_mac must be colon-separated hex octets".into());
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts) {
+        *slot = u8::from_str_radix(part, 16)
+            .map_err(|_| "smartlink local_mac must be colon-separated hex octets".to_string())?;
+    }
+    if mac == [0; 6] || mac[0] & 1 != 0 {
+        return Err("smartlink local_mac must be a valid unicast MAC address".into());
+    }
+    Ok(mac)
+}
+
+fn validate_smartlink_path(raw: &str, key: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "smartlink {key} must be an absolute path without '..', whitespace, or control bytes"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_smartlink(all: &[(String, Section)]) -> Result<super::model::SmartLinkConfig, String> {
+    use super::model::SmartLinkConfig;
+    use fttr_api::uci_defaults::smartlink as defaults;
+
+    let sections: Vec<_> = all.iter().filter(|(_, s)| s.kind == "smartlink").collect();
+    if sections.len() > 1 || sections.first().is_some_and(|(id, _)| id != "smartlink") {
+        return Err("smartlink requires one named smartlink section".into());
+    }
+    let Some((_, s)) = sections.first() else {
+        return Ok(SmartLinkConfig::default());
+    };
+    let enabled = parse_bool_flag(s.get("enabled"), defaults::ENABLED, "smartlink enabled")?;
+    let allow_expired_certs = parse_bool_flag(
+        s.get("allow_expired_certs"),
+        defaults::ALLOW_EXPIRED_CERTS,
+        "smartlink allow_expired_certs",
+    )?;
+    let interface = s.get_nonempty("interface", defaults::INTERFACE).trim();
+    if interface.is_empty()
+        || interface.len() > 15
+        || !interface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(format!("smartlink invalid interface: {interface}"));
+    }
+    let local_ip = {
+        let raw = s.get("local_ip").trim();
+        if raw.is_empty() {
+            None
+        } else {
+            let ip: std::net::Ipv4Addr = raw
+                .parse()
+                .map_err(|_| format!("invalid smartlink local_ip: {raw}"))?;
+            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+                return Err(format!(
+                    "smartlink local_ip must be a unicast IPv4 address: {raw}"
+                ));
+            }
+            Some(ip)
+        }
+    };
+    let local_mac = {
+        let raw = s.get("local_mac").trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(parse_smartlink_mac(raw)?)
+        }
+    };
+    let parse_optional_path = |opt: &str, default: &str| -> Result<String, String> {
+        let raw = s.get(opt);
+        if raw.trim().is_empty() {
+            Ok(if enabled {
+                default.to_string()
+            } else {
+                String::new()
+            })
+        } else {
+            validate_smartlink_path(raw, opt)
+        }
+    };
+    let cert_der_path =
+        parse_optional_path("cert_der", fttr_api::uci_defaults::smartlink::CERT_DER)?;
+    let ca_der_path = parse_optional_path("ca_der", fttr_api::uci_defaults::smartlink::CA_DER)?;
+    let key_pkcs8_der_path =
+        parse_optional_path("key_der", fttr_api::uci_defaults::smartlink::KEY_DER)?;
+    if enabled && !cfg!(feature = "smartlink") {
+        return Err(
+            "smartlink listener enabled in config, but fttrd was compiled without smartlink feature"
+                .into(),
+        );
+    }
+    Ok(SmartLinkConfig {
+        enabled,
+        interface: interface.to_owned(),
+        local_ip,
+        local_mac,
+        cert_der_path,
+        ca_der_path,
+        key_pkcs8_der_path,
+        allow_expired_certs,
+    })
+}
+
 fn parse_dns_redirect(
     all: &[(String, Section)],
     management: Option<&super::management_network::Desired>,
@@ -391,6 +509,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         _ => return Err("mqtt_bridge enabled must be 0 or 1".into()),
     };
     let acs_bridge = parse_acs_bridge(&all)?;
+    let smartlink = parse_smartlink(&all)?;
     // Validate every template, including ones not assigned to a group yet.
     for (id, s) in &all {
         if s.kind == "downstream" {
@@ -413,6 +532,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 | "mqtt"
                 | "mqtt_bridge"
                 | "acs_bridge"
+                | "smartlink"
                 | "acs_redirect"
                 | "dns_redirect"
                 | "dns_redirect_rule"
@@ -425,6 +545,16 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             "fiberhome" => &["onu_count", "rx_snapshot"],
             "mqtt_bridge" => &["enabled"],
             "acs_bridge" => &["enabled", "management_gateway"],
+            "smartlink" => &[
+                "enabled",
+                "interface",
+                "local_ip",
+                "local_mac",
+                "cert_der",
+                "ca_der",
+                "key_der",
+                "allow_expired_certs",
+            ],
             "dns_redirect" => &["enabled", "scope", "advertise_dns", "unmatched"],
             "dns_redirect_rule" => &["enabled", "domain", "answer"],
             "acs_redirect" => &[
@@ -710,6 +840,15 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         }
         let mut network_ids = Vec::new();
         let mut bindings = Vec::new();
+        if d.get("provisioning_adapter") == crate::adapters::provisioning::K155_SMARTLINK
+            && all
+                .iter()
+                .any(|(_, s)| s.kind == "network" && s.get("template") == template_id)
+        {
+            return Err(format!(
+                "{device}: k155-smartlink supports WLAN provisioning only; WAN networks are unsupported"
+            ));
+        }
         for (id, s) in all
             .iter()
             .filter(|(_, s)| s.kind == "network" && s.get("template") == template_id)
@@ -793,6 +932,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         }
     }
     cfg.acs_bridge = acs_bridge;
+    cfg.smartlink = smartlink;
     if let Some(count) = onu_count {
         if cfg.onu_pins.values().any(|id| *id >= count) {
             return Err(format!(
@@ -910,7 +1050,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             canonical_section(&mut canonical, id, &business);
             if !matches!(
                 business.kind.as_str(),
-                "management" | "acs" | "omci_auth" | "mqtt_bridge" | "acs_bridge" | "acs_redirect"
+                "management"
+                    | "acs"
+                    | "omci_auth"
+                    | "mqtt_bridge"
+                    | "acs_bridge"
+                    | "acs_redirect"
+                    | "smartlink"
             ) {
                 if business.kind == "device" {
                     business.options.retain(|key, _| {
@@ -1128,7 +1274,9 @@ mod tests {
                     );
                 }
             }
-            crate::cwmp::compiler::compile_device(device, &endpoints);
+            if !device.uses_openwrt_omci() && !device.uses_k155_smartlink() {
+                crate::cwmp::compiler::compile_device(device, &endpoints);
+            }
         }
         Ok(cfg)
     }
@@ -1949,5 +2097,89 @@ mod tests {
     #[test]
     fn one_endpoint_cannot_belong_to_two_networks() {
         assert!(compile("config template 't'\nconfig network 'a'\n option template 't'\n option vlan '1'\n list service_list 'INTERNET'\n list port 'lan1'\nconfig network 'b'\n option template 't'\n option vlan '2'\n list service_list 'IPTV'\n list port 'lan1'").is_err());
+    }
+
+    #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
+    #[test]
+    fn k155_smartlink_compiles_wlan_only_and_rejects_wan_networks() {
+        let wlan_only = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'k155'\n option optical_sn 'HWTC0000CAFE'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'k155-smartlink'\n option group 'g'\nconfig wifi 'w2'\n option template 't'\n option ssid 'SmartLink2G'\n option radio '2g'\n option security 'wpa2-psk'\n option key 'fixture-pass'\nconfig wifi 'w5'\n option template 't'\n option ssid 'SmartLink5G'\n option radio '5g'\n option security 'wpa2-psk'\n option key 'fixture-pass'";
+        let cfg = compile(wlan_only).unwrap();
+        let d = &cfg.devices[0];
+        assert_eq!(d.backend(), "command");
+        assert!(!d.cwmp_enabled());
+        assert_eq!(d.items.len(), 2);
+        assert!(d
+            .items
+            .iter()
+            .all(|i| i.kind == ItemKind::Ssid && i.wlan_intent.is_some()));
+
+        let with_wan = format!(
+            "{wlan_only}\nconfig network 'wan'\n option template 't'\n option vlan '100'\n list service_list 'INTERNET'"
+        );
+        assert!(compile(&with_wan).is_err());
+    }
+
+    #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
+    #[test]
+    fn k155_smartlink_adapter_is_rejected_without_feature() {
+        let wlan_only = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'k155'\n option optical_sn 'HWTC0000CAFE'\n option omci_adapter 'hwtc'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'k155-smartlink'\n option group 'g'";
+        assert!(compile(wlan_only).is_err());
+    }
+
+    #[test]
+    fn smartlink_config_is_strict_and_independent_of_business_revision() {
+        let base = "config template 't'\nconfig group 'g'\n option template 't'\nconfig device 'd'\n option optical_sn 'H3CT1234ABCD'\n option omci_adapter 'generic'\n option bootstrap_adapter 'none'\n option provisioning_adapter 'none'\n option group 'g'\n";
+        let off = super::compile(base).unwrap();
+        assert!(!off.smartlink.enabled);
+        assert_eq!(off.smartlink.interface, "br-lan");
+
+        let enabled_cfg = format!(
+            "{base}config smartlink 'smartlink'\n option enabled '1'\n option interface 'fttr4'\n option local_ip '192.0.2.1'\n option local_mac '02:00:00:00:00:01'\n option cert_der '/etc/fttr/smartlink/leaf.der'\n option ca_der '/etc/fttr/smartlink/ca.der'\n option key_der '/etc/fttr/smartlink/key.der'\n option allow_expired_certs '0'\n"
+        );
+        if cfg!(feature = "smartlink") {
+            let on = super::compile(&enabled_cfg).unwrap();
+            assert!(on.smartlink.enabled);
+            assert_eq!(on.smartlink.interface, "fttr4");
+            assert_eq!(
+                on.smartlink.local_ip,
+                Some(std::net::Ipv4Addr::new(192, 0, 2, 1))
+            );
+            assert_eq!(on.smartlink.local_mac, Some([0x02, 0, 0, 0, 0, 1]));
+            assert_eq!(on.business_revision(), off.business_revision());
+            assert_ne!(on.revision, off.revision);
+        } else {
+            assert!(super::compile(&enabled_cfg).is_err());
+        }
+
+        if cfg!(feature = "smartlink") {
+            let defaults_only = super::compile(&format!(
+                "{base}config smartlink 'smartlink'\n option enabled '1'\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                defaults_only.smartlink.cert_der_path,
+                "/etc/fttr/smartlink/leaf.der"
+            );
+            assert_eq!(
+                defaults_only.smartlink.ca_der_path,
+                "/etc/fttr/smartlink/ca.der"
+            );
+            assert_eq!(
+                defaults_only.smartlink.key_pkcs8_der_path,
+                "/etc/fttr/smartlink/key.der"
+            );
+        }
+
+        for bad in [
+            "config smartlink 'other'\n option enabled '0'\n",
+            "config smartlink 'smartlink'\n option enabled 'yes'\n",
+            "config smartlink 'smartlink'\n option interface 'bad/iface'\n",
+            "config smartlink 'smartlink'\n option local_ip '0.0.0.0'\n",
+            "config smartlink 'smartlink'\n option local_mac '01:00:5e:00:00:01'\n",
+            "config smartlink 'smartlink'\n option cert_der '../secret.der'\n",
+            "config smartlink 'smartlink'\n list enabled '1'\n",
+        ] {
+            assert!(super::compile(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
     }
 }

@@ -31,6 +31,7 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
     );
     assert_eq!(cli["features"]["acs"], cfg!(feature = "acs"));
     assert_eq!(cli["features"]["acs-bridge"], cfg!(feature = "acs-bridge"));
+    assert_eq!(cli["features"]["smartlink"], cfg!(feature = "smartlink"));
     assert_eq!(
         cli["features"]["device-hl202"],
         cfg!(feature = "device-hl202")
@@ -45,11 +46,15 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
     );
     assert_eq!(
         cli["pages"]["config"],
-        cfg!(feature = "acs") || (cfg!(feature = "device-hl202") && cfg!(feature = "mqtt"))
+        cfg!(feature = "acs")
+            || (cfg!(feature = "device-hl202") && cfg!(feature = "mqtt"))
+            || (cfg!(feature = "device-hwtc") && cfg!(feature = "smartlink"))
     );
     assert_eq!(
         cli["pages"]["sync"],
-        cfg!(feature = "acs") || (cfg!(feature = "device-hl202") && cfg!(feature = "mqtt"))
+        cfg!(feature = "acs")
+            || (cfg!(feature = "device-hl202") && cfg!(feature = "mqtt"))
+            || (cfg!(feature = "device-hwtc") && cfg!(feature = "smartlink"))
     );
     for page in ["status", "about"] {
         assert_eq!(cli["pages"][page], true);
@@ -90,6 +95,10 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
     assert_eq!(
         provisioning.iter().any(|a| a["id"] == "hl202-mqtt"),
         cfg!(all(feature = "device-hl202", feature = "mqtt"))
+    );
+    assert_eq!(
+        provisioning.iter().any(|a| a["id"] == "k155-smartlink"),
+        cfg!(all(feature = "device-hwtc", feature = "smartlink"))
     );
     assert_eq!(
         provisioning

@@ -56,6 +56,12 @@ pub mod platform;
 pub mod pon_engine;
 pub mod provisioning;
 mod runtime;
+#[cfg(any(
+    feature = "smartlink",
+    feature = "smartlink-diagnostics",
+    all(feature = "diagnostics", feature = "device-hwtc")
+))]
+pub mod smartlink;
 pub mod startup_config;
 #[cfg(any(feature = "mqtt", test))]
 mod telemetry_sources;

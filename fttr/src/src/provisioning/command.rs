@@ -102,6 +102,19 @@ impl Job {
             reboot_from.is_some(),
             Duration::from_secs(100),
             async move {
+                if let Some(epoch) = auth_epoch.filter(|_| device.uses_k155_smartlink()) {
+                    if reboot_from.is_some() {
+                        return Err(
+                            "SmartLink recovery restart observation is not supported yet".into(),
+                        );
+                    }
+                    return crate::omci_auth::execution_scope(
+                        device.optical_sn.clone(),
+                        epoch,
+                        crate::devices::observe_smartlink(&device, epoch),
+                    )
+                    .await;
+                }
                 #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
                 if let Some(epoch) =
                     auth_epoch.filter(|_| device.provisioning_adapter == "hl202-mqtt")
@@ -130,7 +143,7 @@ impl Job {
                     .await;
                 }
                 let _ = (device, auth_epoch, reboot_from);
-                Err("HL202 recovery observation unavailable or unauthorized".into())
+                Err("command recovery observation unavailable or unauthorized".into())
             },
         )
     }
@@ -151,6 +164,16 @@ impl Job {
                 })
                 .await
                 .map_err(|_| Failure::uncertain("OpenWrt OMCI recovery executor terminated"))?;
+            }
+            if device.uses_k155_smartlink() {
+                let epoch =
+                    auth_epoch.ok_or_else(|| Failure::from("OMCI authentication pending"))?;
+                return crate::omci_auth::execution_scope(
+                    device.optical_sn.clone(),
+                    epoch,
+                    crate::devices::recover_smartlink(device, apply, operation_id, epoch),
+                )
+                .await;
             }
             #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
             if let Some(epoch) = auth_epoch.filter(|_| device.provisioning_adapter == "hl202-mqtt")
@@ -189,6 +212,25 @@ impl Job {
                 })
                 .await
                 .map_err(|_| Failure::uncertain("OpenWrt OMCI executor terminated"))?
+            });
+        }
+        if device.uses_k155_smartlink() {
+            return Self::spawn(apply, Duration::from_secs(8 * 60), async move {
+                let epoch =
+                    auth_epoch.ok_or_else(|| Failure::from("OMCI authentication pending"))?;
+                crate::omci_auth::execution_scope(
+                    device.optical_sn.clone(),
+                    epoch,
+                    crate::devices::run_smartlink(
+                        device,
+                        apply,
+                        full,
+                        revision,
+                        operation_id,
+                        epoch,
+                    ),
+                )
+                .await
             });
         }
         Self::spawn(apply, Duration::from_secs(8 * 60), async move {

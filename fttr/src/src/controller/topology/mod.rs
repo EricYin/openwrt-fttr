@@ -401,7 +401,10 @@ fn project(
                 uptime_seconds: onu.uptime_seconds,
                 fec: onu.fec,
                 binding: pin,
-                extensions: TopologyExtensions { hl202: ext },
+                extensions: TopologyExtensions {
+                    hl202: ext,
+                    k155: None,
+                },
                 measurements: onu
                     .measurements
                     .into_iter()

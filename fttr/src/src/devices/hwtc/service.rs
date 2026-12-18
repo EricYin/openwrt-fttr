@@ -53,7 +53,12 @@ pub(super) fn configure_profile(
     }
     crate::omci_auth::admit(id, || Ok(()))?;
     let port = platform.resources().onu(id)?.gem_id;
-    super::bridge::configure(&mut session, port, platform.resources().onu(id)?.alloc_id)?;
+    super::bridge::configure(
+        &mut session,
+        port,
+        platform.resources().onu(id)?.alloc_id,
+        profile == super::Profile::K155,
+    )?;
     if profile == super::Profile::V152 {
         super::v152::service::after_bridge(&mut session)?;
     }

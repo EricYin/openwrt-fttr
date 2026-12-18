@@ -19,6 +19,8 @@ pub(crate) struct State {
     pub identity_at: Option<std::time::Instant>,
     pub mib: Option<std::sync::mpsc::SyncSender<super::inventory::WorkerRequest>>,
     pub wake: Option<Arc<crate::platform::openwrt::wake::Wake>>,
+    #[cfg(feature = "device-hwtc")]
+    pub private_info: Option<crate::devices::hwtc::PrivateInfo>,
 }
 impl State {
     pub fn business_status(&self, carrier: bool, management_ready: bool) -> BusinessStatus {
@@ -110,6 +112,10 @@ impl Services {
         if let Some(state) = self.states.lock().unwrap().get_mut(&id) {
             state.phase = BusinessPhase::Offline;
             state.mib = None;
+            #[cfg(feature = "device-hwtc")]
+            {
+                state.private_info = None;
+            }
             if let Some(wake) = state.wake.take() {
                 wake.notify();
             }

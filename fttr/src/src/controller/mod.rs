@@ -22,6 +22,7 @@ pub(crate) mod pon_mac;
 pub mod profile;
 pub(crate) mod redirect_net;
 pub(crate) mod service;
+pub(crate) mod subgateway;
 pub(crate) mod telemetry;
 pub(crate) mod topology;
 pub(crate) mod ubus_mib;

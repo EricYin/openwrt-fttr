@@ -27,6 +27,11 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
     if let Ok(mut registry) = crate::mqtt_identity::shared().lock() {
         registry.update_topology(online_onus.clone(), source_links.clone(), now());
     }
+    crate::devices::smartlink_update_topology(
+        &online,
+        source_links.as_ref().map_err(String::as_str),
+        now(),
+    );
     #[cfg(feature = "acs")]
     let (devices, acs_status) = crate::acs::observations();
     #[cfg(not(feature = "acs"))]
@@ -172,6 +177,16 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                 .flatten()
                 .is_some();
         c.mqtt.insert(d.id.clone(), json!({"state":if mqtt_reachable {"online"} else {"waiting_transport"},"optical_online":online.contains(&d.optical_sn)}));
+        let smartlink_status = crate::devices::smartlink_device_view(
+            &d.optical_sn,
+            online.contains(&d.optical_sn),
+            time,
+        );
+        if d.uses_k155_smartlink() {
+            c.smartlink.insert(d.id.clone(), smartlink_status.clone());
+        } else {
+            c.smartlink.remove(&d.id);
+        }
         let boot = observed.is_some_and(|device| device.boot);
         let new_boot = boot && at.is_some() && at != c.last_boot.get(&d.id).copied();
         if boot {
@@ -200,6 +215,8 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
         if d.backend_kind() == Backend::Command {
             let reachable = if d.uses_openwrt_omci() {
                 online.contains(&d.optical_sn)
+            } else if d.uses_k155_smartlink() {
+                smartlink_status["state"] == "online"
             } else {
                 mqtt_reachable
             };

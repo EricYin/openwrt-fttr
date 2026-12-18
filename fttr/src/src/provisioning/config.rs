@@ -124,6 +124,22 @@ pub(super) fn sections_from_view(
             {
                 return Err(format!("acs_bridge {key} requires one scalar option"));
             }
+            if section.kind == "smartlink"
+                && matches!(
+                    key.as_str(),
+                    "enabled"
+                        | "interface"
+                        | "local_ip"
+                        | "local_mac"
+                        | "cert_der"
+                        | "ca_der"
+                        | "key_der"
+                        | "allow_expired_certs"
+                )
+                && (option.is_list || section.options.contains_key(key))
+            {
+                return Err(format!("smartlink {key} requires one scalar option"));
+            }
             if matches!(section.kind.as_str(), "dns_redirect" | "dns_redirect_rule")
                 && (option.is_list || section.options.contains_key(key))
             {

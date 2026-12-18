@@ -61,6 +61,7 @@ pub fn bootstrap() -> Vec<AdapterCapability> {
 
 pub const OPENWRT_OMCI: &str = "openwrt-omci";
 pub const HL202_MQTT: &str = "hl202-mqtt";
+pub const K155_SMARTLINK: &str = "k155-smartlink";
 
 pub fn provisioning() -> Vec<AdapterCapability> {
     let mut entries = vec![
@@ -77,6 +78,12 @@ pub fn provisioning() -> Vec<AdapterCapability> {
         entries.push(AdapterCapability {
             id: HL202_MQTT,
             name: "HL202 MQTT direct",
+        });
+    }
+    if cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
+        entries.push(AdapterCapability {
+            id: K155_SMARTLINK,
+            name: "HWTC K155 SmartLink (WLAN)",
         });
     }
     if cfg!(feature = "acs") {

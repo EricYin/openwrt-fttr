@@ -155,6 +155,9 @@ pub struct SyncStatusReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub acs_bridge: Option<crate::AcsBridgeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub smartlink: Option<crate::SmartLinkStatus>,
 }
 
 #[derive(Serialize, Deserialize)]
