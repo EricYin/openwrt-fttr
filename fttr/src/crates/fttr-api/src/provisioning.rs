@@ -854,6 +854,39 @@ pub struct DeviceMqttBridgeStatus {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SmartLinkStatus {
+    pub enabled: bool,
+    pub state: String,
+    pub port: u16,
+    pub capability: String,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub active_sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceSmartLinkStatus {
+    pub state: String,
+    pub optical_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "number | null", optional = nullable))]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "number | null", optional = nullable))]
+    pub heartbeat_age_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub peer_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub reason: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct DeviceSync {
@@ -876,6 +909,9 @@ pub struct DeviceSync {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub mqtt_bridge: Option<DeviceMqttBridgeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub smartlink: Option<DeviceSmartLinkStatus>,
     pub acs_bootstrap: AcsBootstrap,
     pub provisioning: ProvisioningStatus,
     pub services: Vec<SyncItem>,

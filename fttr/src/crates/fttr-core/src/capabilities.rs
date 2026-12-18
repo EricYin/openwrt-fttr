@@ -35,6 +35,8 @@ pub fn compiled_with_operations_for_version(
     let acs = cfg!(feature = "acs");
     let mqtt = cfg!(feature = "mqtt");
     let hl202 = cfg!(feature = "device-hl202");
+    let hwtc = cfg!(feature = "device-hwtc");
+    let smartlink = cfg!(feature = "smartlink");
     let operations: Vec<_> = operations.into_iter().collect();
     let hardware = operations
         .iter()
@@ -53,9 +55,10 @@ pub fn compiled_with_operations_for_version(
             acs_bridge: cfg!(feature = "acs-bridge"),
             mqtt,
             mqtt_bridge: cfg!(feature = "mqtt-bridge"),
+            smartlink,
             npu: cfg!(feature = "npu"),
             device_hl202: hl202,
-            device_hwtc: cfg!(feature = "device-hwtc"),
+            device_hwtc: hwtc,
             device_star: cfg!(feature = "device-star"),
             device_zte: cfg!(feature = "device-zte"),
             device_scty: cfg!(feature = "device-scty"),
@@ -66,8 +69,9 @@ pub fn compiled_with_operations_for_version(
             omci_mib,
             mqtt_telemetry: mqtt,
             hl202_management: hl202 && mqtt,
+            smartlink_provisioning: hwtc && smartlink,
             cwmp: acs,
-            command_provisioning: hl202 && mqtt,
+            command_provisioning: (hl202 && mqtt) || (hwtc && smartlink),
         },
         pages: CapabilityPages {
             status: true,
@@ -75,9 +79,9 @@ pub fn compiled_with_operations_for_version(
             npu: offload,
             calibration,
             about: true,
-            config: acs || (hl202 && mqtt),
-            sync: acs || (hl202 && mqtt),
-            hl202: hl202 && mqtt,
+            config: acs || (hl202 && mqtt) || (hwtc && smartlink),
+            sync: acs || (hl202 && mqtt) || (hwtc && smartlink),
+            hl202: (hl202 && mqtt) || (hwtc && smartlink),
         },
         adapters: fttr_api::AdapterCapabilities {
             omci: crate::adapters::omci(),

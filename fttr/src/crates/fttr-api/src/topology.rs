@@ -199,6 +199,8 @@ pub enum TopologyBindingState {
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct TopologyExtensions {
     pub hl202: Option<TopologyHl202>,
+    #[serde(default)]
+    pub k155: Option<crate::K155ExtendedInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

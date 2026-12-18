@@ -26,6 +26,8 @@ pub use commands::*;
 pub use operations::*;
 mod topology;
 pub use topology::*;
+mod subgateway;
+pub use subgateway::*;
 pub mod uci_defaults;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -64,6 +66,7 @@ pub struct CapabilityFeatures {
     pub mqtt: bool,
     #[serde(rename = "mqtt-bridge")]
     pub mqtt_bridge: bool,
+    pub smartlink: bool,
     pub npu: bool,
     #[serde(rename = "device-hl202")]
     pub device_hl202: bool,
@@ -85,6 +88,7 @@ pub struct CapabilityFunctions {
     pub omci_mib: bool,
     pub mqtt_telemetry: bool,
     pub hl202_management: bool,
+    pub smartlink_provisioning: bool,
     pub cwmp: bool,
     pub command_provisioning: bool,
 }
@@ -265,11 +269,14 @@ macro_rules! fttr_methods {
             HL202_ACCOUNTS_START, hl202_accounts_start, hl202AccountsStart, HlAccountsRequest, JobStartReply, Write, Hl202, [target];
             HL202_ACCOUNT_UPDATE, hl202_account_update, hl202AccountUpdate, HlUpdateRequest, JobStartReply, Write, Hl202, [target, kind, entry, password, active];
             HL202_EXEC_START, hl202_exec_start, hl202ExecStart, HlExecRequest, JobStartReply, Write, Hl202, [target, script, timeout_seconds];
+            SUBGATEWAY_LIST, subgateway_list, subgatewayList, EmptyRequest, SubGatewayListReply, Read, Always, [];
+            SUBGATEWAY_SMARTLINK_QUERY, subgateway_smartlink_query, subgatewaySmartlinkQuery, SubGatewaySmartLinkRequest, JobStartReply, Write, Always, [optical_sn];
             JOB_RESULT, job_result, jobResult, JobRequest, JobChunkReply, Read, Always, [job, chunk];
             GET_CALIBRATION, get_calibration, getCalibration, EmptyRequest, CalibrationInfoReply, Read, Always, [];
             SELECT_CALIBRATION, select_calibration, selectCalibration, CalibrationSelectRequest, CalibrationInfoReply, Write, Always, [source];
             SAVE_CALIBRATION, save_calibration, saveCalibration, CalibrationSaveRequest, CalibrationSaveReply, Write, Always, [data];
             APPLY_CALIBRATION, apply_calibration, applyCalibration, EmptyRequest, JobStartReply, Write, Always, [];
+            UPLOAD_SMARTLINK_CERT, upload_smartlink_cert, uploadSmartlinkCert, SmartLinkCertUploadRequest, SmartLinkCertUploadReply, Write, Always, [kind, data_base64];
         }
     };
 }

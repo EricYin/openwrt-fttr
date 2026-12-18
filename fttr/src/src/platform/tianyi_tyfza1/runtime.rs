@@ -1967,6 +1967,8 @@ async fn run_async(platform: PlatformContext) {
     }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
+    #[cfg(feature = "smartlink")]
+    crate::smartlink::service::stop_runtime();
     #[cfg(feature = "acs")]
     crate::acs::shutdown();
     if exit_code == 0 && !crate::runtime::is_restart_shutdown() {

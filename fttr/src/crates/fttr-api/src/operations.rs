@@ -346,6 +346,26 @@ pub struct MibStartRequest {
     pub tables: bool,
 }
 
+/// Uncalibrated private PLOAM response, encoded as hexadecimal bytes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ExtendedInfoSample {
+    pub raw_hex: String,
+    pub age_seconds: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct K155ExtendedInfo {
+    pub capability_bits: Option<u8>,
+    pub rx_power: Option<ExtendedInfoSample>,
+    /// V152-derived conversion; unavailable for invalid or non-positive samples.
+    pub rx_power_dbm: Option<f64>,
+    pub equipment_id: Option<ExtendedInfoSample>,
+    pub equipment_id_text: Option<String>,
+    pub optical_thresholds: Option<ExtendedInfoSample>,
+}
+
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct JobRequest {
@@ -409,4 +429,33 @@ pub struct HlExecRequest {
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct CalibrationSaveRequest {
     pub data: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SmartLinkCertKind {
+    Leaf,
+    Ca,
+    Key,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SmartLinkCertUploadRequest {
+    pub kind: SmartLinkCertKind,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum SmartLinkCertUploadReply {
+    Uploaded {
+        kind: SmartLinkCertKind,
+        path: String,
+        #[cfg_attr(feature = "codegen", ts(type = "number"))]
+        bytes: usize,
+    },
+    Error(CommandError),
 }

@@ -85,6 +85,7 @@ impl Controller {
             && self.config.omci_auth == next.omci_auth
             && self.config.mqtt_bridge_enabled == next.mqtt_bridge_enabled
             && self.config.acs_bridge == next.acs_bridge
+            && self.config.smartlink == next.smartlink
             && same(&self.config.management, &next.management)
             && same(&self.config.management_network, &next.management_network)
     }
@@ -404,6 +405,7 @@ impl Controller {
             }) {
                 self.management.remove(&previous.id);
                 self.mqtt.remove(&previous.id);
+                self.smartlink.remove(&previous.id);
                 self.last_boot.remove(&previous.id);
                 self.last_online.remove(&previous.id);
             }
@@ -425,6 +427,7 @@ impl Controller {
         crate::omci_auth::bind(&config.devices);
         crate::controller::mqtt_bridge::configure(config.mqtt_bridge_enabled);
         crate::controller::acs_bridge::configure(&config.acs_bridge);
+        crate::devices::smartlink_configure(&config.smartlink);
         self.config = config.into();
         super::super::bootstrap::configure(&self.config.devices);
         super::super::health_watch::config(

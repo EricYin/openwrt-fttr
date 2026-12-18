@@ -70,11 +70,22 @@ impl Controller {
         if d.uses_openwrt_omci() {
             return crate::provisioning::openwrt_omci::has_recoverable_tx(d);
         }
+        if d.uses_k155_smartlink() {
+            return crate::devices::smartlink_has_recoverable_tx(&d.optical_sn);
+        }
         if d.provisioning_adapter == "hl202-mqtt" {
             #[cfg(all(feature = "device-hl202", feature = "mqtt"))]
             return crate::devices::hl202::provisioning::has_recoverable_tx(&d.optical_sn);
         }
         false
+    }
+
+    fn supports_command_recovery(d: &Device) -> bool {
+        d.provisioning_adapter == "hl202-mqtt" || d.uses_openwrt_omci() || d.uses_k155_smartlink()
+    }
+
+    fn supports_command_observation(d: &Device) -> bool {
+        d.provisioning_adapter == "hl202-mqtt" || d.uses_k155_smartlink()
     }
 
     pub(super) fn recover_selected(&mut self, target: &str, apply: bool) -> Result<u64, String> {
@@ -90,15 +101,16 @@ impl Controller {
             .iter()
             .filter(|d| d.id == target || d.optical_sn == target);
         let d = devices.next().ok_or("select one configured device")?;
-        if devices.next().is_some()
-            || (d.provisioning_adapter != "hl202-mqtt" && !d.uses_openwrt_omci())
-        {
+        if devices.next().is_some() || !Self::supports_command_recovery(d) {
             return Err("select one configured recoverable device".into());
         }
         if d.provisioning_adapter == "hl202-mqtt"
             && !cfg!(all(feature = "device-hl202", feature = "mqtt"))
         {
             return Err("HL202 transaction recovery not compiled".into());
+        }
+        if d.uses_k155_smartlink() && !cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
+            return Err("K155 SmartLink transaction recovery not compiled".into());
         }
         if self.operations.contains_key(&d.id)
             || self.resets.blocks(&d.optical_sn)
@@ -107,7 +119,11 @@ impl Controller {
             return Err("active operation, reset, or authorization blocks recovery".into());
         }
         if !d.uses_openwrt_omci() && !self.business_ready(d) {
-            return Err("waiting for a fresh authorized MQTT binding".into());
+            return Err(if d.uses_k155_smartlink() {
+                "waiting for a fresh authorized SmartLink session".into()
+            } else {
+                "waiting for a fresh authorized MQTT binding".into()
+            });
         }
         let owner = self
             .recovery_owner(d)
@@ -141,7 +157,7 @@ impl Controller {
             .devices
             .iter()
             .filter(|d| {
-                (d.provisioning_adapter == "hl202-mqtt" || d.uses_openwrt_omci())
+                Self::supports_command_recovery(d)
                     && (target == "all" || target == d.id || target == d.optical_sn)
                     && self.recovery_owner(d).is_some()
             })
@@ -158,7 +174,11 @@ impl Controller {
                 return Err("active operation or reset blocks recovery".into());
             }
             if !d.uses_openwrt_omci() && !self.business_ready(d) {
-                return Err("waiting for a fresh authorized MQTT binding".into());
+                return Err(if d.uses_k155_smartlink() {
+                    "waiting for a fresh authorized SmartLink session".into()
+                } else {
+                    "waiting for a fresh authorized MQTT binding".into()
+                });
             }
         }
         if self.snapshots.is_some() {
@@ -177,9 +197,6 @@ impl Controller {
     }
 
     pub(super) fn observe_selected(&mut self, target: &str) -> Result<u64, String> {
-        if !cfg!(all(feature = "device-hl202", feature = "mqtt")) {
-            return Err("HL202 recovery observation not compiled".into());
-        }
         if self.pending_config.is_some() || self.snapshots.as_ref().is_some_and(|s| s.blocked()) {
             return Err("configuration or recovery storage blocks observation".into());
         }
@@ -188,9 +205,19 @@ impl Controller {
             .devices
             .iter()
             .filter(|d| d.id == target || d.optical_sn == target);
-        let d = devices.next().ok_or("select one configured HL202 device")?;
-        if devices.next().is_some() || d.provisioning_adapter != "hl202-mqtt" {
-            return Err("select one configured HL202 device".into());
+        let d = devices
+            .next()
+            .ok_or("select one configured command device")?;
+        if devices.next().is_some() || !Self::supports_command_observation(d) {
+            return Err("select one configured observable command device".into());
+        }
+        if d.provisioning_adapter == "hl202-mqtt"
+            && !cfg!(all(feature = "device-hl202", feature = "mqtt"))
+        {
+            return Err("HL202 recovery observation not compiled".into());
+        }
+        if d.uses_k155_smartlink() && !cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
+            return Err("K155 SmartLink recovery observation not compiled".into());
         }
         if self.operations.contains_key(&d.id)
             || self.resets.blocks(&d.optical_sn)
@@ -199,7 +226,11 @@ impl Controller {
             return Err("active operation, reset, or authorization blocks observation".into());
         }
         if !self.business_ready(d) {
-            return Err("waiting for a fresh authorized MQTT binding".into());
+            return Err(if d.uses_k155_smartlink() {
+                "waiting for a fresh authorized SmartLink session".into()
+            } else {
+                "waiting for a fresh authorized MQTT binding".into()
+            });
         }
         let owner = self
             .recovery_owner(d)
@@ -221,7 +252,7 @@ impl Controller {
     }
 
     pub(super) fn observation_view(&self, d: &Device) -> Option<Value> {
-        if d.provisioning_adapter != "hl202-mqtt" && !d.uses_openwrt_omci() {
+        if !Self::supports_command_recovery(d) {
             return None;
         }
         let old_id = self.recovery_owner(d)?["operation_id"].as_u64()?;
@@ -253,7 +284,7 @@ impl Controller {
             || !self.config.enabled
             || !self.config.automatic
             || self.operations.contains_key(&d.id)
-            || (d.provisioning_adapter != "hl202-mqtt" && !d.uses_openwrt_omci())
+            || !Self::supports_command_recovery(d)
             || self.recovery_owner(d).is_none()
         {
             return;
@@ -289,7 +320,7 @@ impl Controller {
             }
             return;
         }
-        if d.provisioning_adapter != "hl202-mqtt" {
+        if !Self::supports_command_observation(d) {
             return;
         }
         if recent.is_some_and(|v| {

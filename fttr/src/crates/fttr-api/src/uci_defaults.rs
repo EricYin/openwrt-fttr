@@ -146,6 +146,7 @@ defaults! {
     fiberhome { ONU_COUNT: u8 = 128, RX_SNAPSHOT: bool = false, }
     mqtt_bridge { ENABLED: bool = false, }
     acs_bridge { ENABLED: bool = false, MANAGEMENT_GATEWAY: bool = false, }
+    smartlink { ENABLED: bool = false, INTERFACE: &str = "br-lan", CERT_DER: &str = "/etc/fttr/smartlink/leaf.der", CA_DER: &str = "/etc/fttr/smartlink/ca.der", KEY_DER: &str = "/etc/fttr/smartlink/key.der", ALLOW_EXPIRED_CERTS: bool = false, }
     acs_redirect {
         ENABLED: bool = true,
         SCOPE: &str = "lan",

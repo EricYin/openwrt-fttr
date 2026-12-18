@@ -17,7 +17,8 @@ impl Handlers {
         }
         // get_status releases all engine/device locks before querying external services.
         let status = self.get_status(EmptyRequest {})?;
-        let snapshot = topology::build(status, &self.engine, &self.services);
+        #[allow(unused_mut)] // Modified only when the K155 adapter is compiled in.
+        let mut snapshot = topology::build(status, &self.engine, &self.services);
         // Reject mixed registrations if optical identity changed during local collection.
         {
             let engine = self.engine.lock().map_err(|_| UBUS_ERROR_INTERNAL)?;
@@ -50,6 +51,54 @@ impl Handlers {
                     {
                         return Err(UBUS_ERROR_INTERNAL);
                     }
+                }
+            }
+            // Attach private samples only while the same registration and service
+            // generation validated above are locked. Snapshot pagination then keeps
+            // the extension consistent with the rest of this topology snapshot.
+            #[cfg(feature = "device-hwtc")]
+            for node in &mut snapshot.reply.nodes {
+                let TopologyNodeDetail::Onu(onu) = &mut node.detail else {
+                    continue;
+                };
+                let (Some(id), Some(sn), Some(business)) = (
+                    onu.onu_id,
+                    onu.serial_number.as_deref(),
+                    onu.business.as_ref(),
+                ) else {
+                    continue;
+                };
+                if onu.registration != Some(RegistrationState::O5Operation) || !onu.identity_current
+                {
+                    continue;
+                }
+                let Some(state) = services.get(&id).filter(|state| {
+                    state.generation == business.generation
+                        && state.phase != crate::model::BusinessPhase::Offline
+                }) else {
+                    continue;
+                };
+                let (Some(active), Some(identity)) = (
+                    engine.active_onus.iter().find(|current| {
+                        current.onu_id == id
+                            && current.full_sn_str().trim().eq_ignore_ascii_case(sn)
+                            && current.state == crate::pon_engine::ploam::OnuState::O5Operation
+                    }),
+                    state.identity.as_ref(),
+                ) else {
+                    continue;
+                };
+                let vendor = String::from_utf8_lossy(&active.vendor_id);
+                if crate::devices::select_with_serial(&vendor, identity, Some(sn))
+                    == crate::devices::Adapter::Hwtc(crate::devices::hwtc::Profile::K155)
+                {
+                    onu.extensions.k155 = Some(
+                        state
+                            .private_info
+                            .as_ref()
+                            .map(|info| info.snapshot(std::time::Instant::now()))
+                            .unwrap_or_default(),
+                    );
                 }
             }
         }

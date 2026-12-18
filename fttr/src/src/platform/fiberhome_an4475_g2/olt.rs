@@ -61,7 +61,7 @@ impl OnuUpstreamRate {
         }
     }
 
-    const fn stock_onu_type(self) -> u8 {
+    pub(super) const fn stock_onu_type(self) -> u8 {
         match self {
             Self::Rate1p25G => 1,
             Self::Rate2p5G => 7,

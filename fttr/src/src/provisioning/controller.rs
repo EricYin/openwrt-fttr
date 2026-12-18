@@ -215,6 +215,7 @@ struct Controller {
     operations: BTreeMap<String, Operation>,
     management: BTreeMap<String, Value>,
     mqtt: BTreeMap<String, Value>,
+    smartlink: BTreeMap<String, Value>,
     last_online: BTreeSet<String>,
     startup_pending: BTreeSet<String>,
     last_boot: BTreeMap<String, u64>,
@@ -248,6 +249,33 @@ pub(crate) fn allows_generic_bridge(serial: &str) -> bool {
         .devices
         .iter()
         .any(|d| d.optical_sn.eq_ignore_ascii_case(serial) && d.omci_adapter == "generic")
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmartLinkSubGateway {
+    pub name: Option<String>,
+    pub optical_sn: String,
+    pub pinned_onu_id: Option<u16>,
+}
+
+/// Configured K155 SmartLink sub-gateways (cheap view without building the
+/// full provisioning snapshot). Used by the sub-gateway management list.
+pub(crate) fn smartlink_subgateways() -> Vec<SmartLinkSubGateway> {
+    let c = controller().lock().unwrap();
+    c.config
+        .devices
+        .iter()
+        .filter(|d| d.uses_k155_smartlink())
+        .map(|d| SmartLinkSubGateway {
+            name: c.config.labels.get(&d.id).cloned(),
+            optical_sn: d.optical_sn.clone(),
+            pinned_onu_id: c
+                .config
+                .onu_pins
+                .get(&d.optical_sn)
+                .map(|id| u16::from(*id)),
+        })
+        .collect()
 }
 
 pub(crate) fn configured_omci_adapter(serial: &str) -> Option<String> {
@@ -704,12 +732,22 @@ impl Controller {
                     d.provisioning_adapter.as_str()
                 },
             );
-            let wlan_modes = crate::cwmp::registry::lookup(contract_id)
-                .map(|c| c.wlan_modes())
-                .unwrap_or_default();
-            json!({"device":d.id,"name":self.config.labels.get(&d.id),"group":assignment.map(|a|&a.0),"group_name":assignment.and_then(|a|self.config.labels.get(&a.0)),"template":assignment.map(|a|&a.1),"template_name":assignment.and_then(|a|self.config.labels.get(&a.1)),"optical_sn":d.optical_sn,"omci_adapter":d.omci_adapter,"bootstrap_adapter":d.bootstrap_adapter,"provisioning_adapter":d.provisioning_adapter,"wlan_modes":wlan_modes,"omci_auth":crate::omci_auth::view(&d.optical_sn),"omci_management":self.omci_management_view(d),"management":self.management.get(&d.id),"mqtt":self.mqtt.get(&d.id),"mqtt_bridge":crate::controller::mqtt_bridge::device_view(&d.optical_sn),"acs_bootstrap":super::bootstrap::view(d,self.config.management.as_ref(),&self.acs_status),"provisioning":operation,"services":services,"ssids":ssids,"wifi_sync":wifi_sync})
+            let wlan_modes = if d.uses_k155_smartlink() {
+                vec![
+                    "none",
+                    "wpa-psk/wpa2-psk",
+                    "wpa2-psk",
+                    "wpa3-sae",
+                    "wpa2-psk/wpa3-sae",
+                ]
+            } else {
+                crate::cwmp::registry::lookup(contract_id)
+                    .map(|c| c.wlan_modes())
+                    .unwrap_or_default()
+            };
+            json!({"device":d.id,"name":self.config.labels.get(&d.id),"group":assignment.map(|a|&a.0),"group_name":assignment.and_then(|a|self.config.labels.get(&a.0)),"template":assignment.map(|a|&a.1),"template_name":assignment.and_then(|a|self.config.labels.get(&a.1)),"optical_sn":d.optical_sn,"omci_adapter":d.omci_adapter,"bootstrap_adapter":d.bootstrap_adapter,"provisioning_adapter":d.provisioning_adapter,"wlan_modes":wlan_modes,"omci_auth":crate::omci_auth::view(&d.optical_sn),"omci_management":self.omci_management_view(d),"management":self.management.get(&d.id),"mqtt":self.mqtt.get(&d.id),"mqtt_bridge":crate::controller::mqtt_bridge::device_view(&d.optical_sn),"smartlink":self.smartlink.get(&d.id),"acs_bootstrap":super::bootstrap::view(d,self.config.management.as_ref(),&self.acs_status),"provisioning":operation,"services":services,"ssids":ssids,"wifi_sync":wifi_sync})
         }).collect();
-        json!({"enabled":self.config.enabled,"mode":if self.config.automatic {"auto"} else {"manual"},"method":"diff","revision":self.config.revision,"triggers":self.config.triggers,"interval_minutes":self.config.interval_seconds / 60,"omci_management":{"desired":self.config.management,"state":"not_verified"},"management_network":super::management_network::view(self.config.management_network.as_ref()),"mqtt_bridge":crate::controller::mqtt_bridge::global_view(),"acs_bridge":crate::controller::acs_bridge::global_view(),"groups":self.config.groups.iter().map(|(id,t)|json!({"id":id,"name":self.config.labels.get(id),"template":t})).collect::<Vec<_>>(),"error":self.failure,"devices":devices,"pending_devices":devices.iter().filter(|d| !matches!(d["provisioning"]["state"].as_str(),Some("completed" | "disabled"))).map(|d| d["device"].clone()).collect::<Vec<_>>()})
+        json!({"enabled":self.config.enabled,"mode":if self.config.automatic {"auto"} else {"manual"},"method":"diff","revision":self.config.revision,"triggers":self.config.triggers,"interval_minutes":self.config.interval_seconds / 60,"omci_management":{"desired":self.config.management,"state":"not_verified"},"management_network":super::management_network::view(self.config.management_network.as_ref()),"mqtt_bridge":crate::controller::mqtt_bridge::global_view(),"smartlink":crate::devices::smartlink_global_view(),"acs_bridge":crate::controller::acs_bridge::global_view(),"groups":self.config.groups.iter().map(|(id,t)|json!({"id":id,"name":self.config.labels.get(id),"template":t})).collect::<Vec<_>>(),"error":self.failure,"devices":devices,"pending_devices":devices.iter().filter(|d| !matches!(d["provisioning"]["state"].as_str(),Some("completed" | "disabled"))).map(|d| d["device"].clone()).collect::<Vec<_>>()})
     }
 
     fn business_ready(&self, device: &Device) -> bool {
@@ -717,10 +755,17 @@ impl Controller {
             return false;
         }
         match device.backend() {
-            "command" => self
-                .mqtt
-                .get(&device.id)
-                .is_some_and(|s| s["state"] == "online"),
+            "command" => {
+                if device.uses_k155_smartlink() {
+                    self.smartlink
+                        .get(&device.id)
+                        .is_some_and(|s| s["state"] == "online")
+                } else {
+                    self.mqtt
+                        .get(&device.id)
+                        .is_some_and(|s| s["state"] == "online")
+                }
+            }
             "acs" => {
                 self.management
                     .get(&device.id)
@@ -1134,6 +1179,43 @@ mod tests {
         assert_eq!(view["devices"][0]["mqtt"]["state"], "online");
         assert_eq!(view["pending_devices"], json!([]));
         assert_ne!(view["devices"][0]["acs_bootstrap"]["state"], "not_required");
+    }
+
+    #[test]
+    fn k155_smartlink_status_tracks_smartlink_channel_and_publishes_verified_wlan_modes() {
+        let mut c = Controller::default();
+        let mut d = operation(OperationPhase::Completed, false).device;
+        d.optical_sn = "HWTC00001234".into();
+        d.omci_adapter = "hwtc".into();
+        d.bootstrap_adapter = "none".into();
+        d.provisioning_adapter = crate::adapters::provisioning::K155_SMARTLINK.into();
+        crate::omci_auth::test_authorize(&d.optical_sn);
+
+        c.smartlink.insert(
+            d.id.clone(),
+            json!({"state":"waiting_optical","optical_online":false}),
+        );
+        assert!(!c.business_ready(&d));
+
+        c.smartlink.insert(
+            d.id.clone(),
+            json!({"state":"online","optical_online":true,"generation":1}),
+        );
+        assert!(c.business_ready(&d));
+
+        c.config.devices.push(d);
+        let view = c.business_snapshot();
+        assert_eq!(
+            view["devices"][0]["wlan_modes"],
+            json!([
+                "none",
+                "wpa-psk/wpa2-psk",
+                "wpa2-psk",
+                "wpa3-sae",
+                "wpa2-psk/wpa3-sae"
+            ])
+        );
+        assert_eq!(view["devices"][0]["smartlink"]["state"], "online");
     }
     #[test]
     fn hwtc_identity_matches_serial_across_models() {

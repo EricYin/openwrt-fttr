@@ -310,10 +310,15 @@ impl Device {
     pub(crate) fn uses_openwrt_omci(&self) -> bool {
         self.provisioning_adapter == crate::adapters::provisioning::OPENWRT_OMCI
     }
+    pub(crate) fn uses_k155_smartlink(&self) -> bool {
+        self.provisioning_adapter == crate::adapters::provisioning::K155_SMARTLINK
+    }
     pub fn backend_kind(&self) -> Backend {
         match self.provisioning_adapter.as_str() {
             "none" => Backend::Disabled,
-            "hl202-mqtt" | crate::adapters::provisioning::OPENWRT_OMCI => Backend::Command,
+            "hl202-mqtt"
+            | crate::adapters::provisioning::OPENWRT_OMCI
+            | crate::adapters::provisioning::K155_SMARTLINK => Backend::Command,
             _ => Backend::Acs, // ACS identifiers are validated by the configuration compiler.
         }
     }
@@ -399,6 +404,34 @@ pub struct AcsBridgeConfig {
     pub rules: Vec<AcsRedirectRuleConfig>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmartLinkConfig {
+    pub enabled: bool,
+    pub interface: String,
+    pub local_ip: Option<std::net::Ipv4Addr>,
+    pub local_mac: Option<[u8; 6]>,
+    pub cert_der_path: String,
+    pub ca_der_path: String,
+    pub key_pkcs8_der_path: String,
+    pub allow_expired_certs: bool,
+}
+
+impl Default for SmartLinkConfig {
+    fn default() -> Self {
+        use fttr_api::uci_defaults::smartlink as defaults;
+        Self {
+            enabled: defaults::ENABLED,
+            interface: defaults::INTERFACE.into(),
+            local_ip: None,
+            local_mac: None,
+            cert_der_path: String::new(),
+            ca_der_path: String::new(),
+            key_pkcs8_der_path: String::new(),
+            allow_expired_certs: defaults::ALLOW_EXPIRED_CERTS,
+        }
+    }
+}
+
 pub(crate) fn resolve_configured_device<'a>(
     devices: &'a [Device],
     target: &str,
@@ -436,6 +469,7 @@ pub struct Config {
     pub management_network: Option<super::management_network::Desired>,
     pub mqtt_bridge_enabled: bool,
     pub acs_bridge: AcsBridgeConfig,
+    pub smartlink: SmartLinkConfig,
     pub allow_unsupported_as_bridge: bool,
     pub labels: BTreeMap<String, String>,
 }
@@ -506,5 +540,8 @@ mod backend_tests {
         assert_eq!(device.backend(), "acs");
         device.omci_adapter = "hwtc".into();
         assert_eq!(device.backend(), "acs");
+        device.provisioning_adapter = crate::adapters::provisioning::K155_SMARTLINK.into();
+        assert_eq!(device.backend(), "command");
+        assert!(!device.cwmp_enabled());
     }
 }

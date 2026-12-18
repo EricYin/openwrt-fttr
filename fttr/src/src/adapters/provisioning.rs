@@ -2,13 +2,14 @@
 use crate::cwmp::{contract::Contract, registry};
 use fttr_api::AdapterCapability;
 
-pub use fttr_core::adapters::OPENWRT_OMCI;
+pub use fttr_core::adapters::{K155_SMARTLINK, OPENWRT_OMCI};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Disabled,
     Mqtt,
     Omci,
+    SmartLink,
     Acs,
 }
 
@@ -36,6 +37,13 @@ pub fn available() -> Vec<Adapter> {
             contract: registry::lookup(fttr_core::cwmp_ids::HL202).ok(),
         });
     }
+    if cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
+        entries.push(Adapter {
+            id: K155_SMARTLINK,
+            transport: Transport::SmartLink,
+            contract: None,
+        });
+    }
     if cfg!(feature = "acs") {
         entries.extend(registry::available().into_iter().map(|contract| Adapter {
             id: contract.id,
@@ -55,6 +63,7 @@ pub fn capabilities() -> Vec<AdapterCapability> {
                 Transport::Disabled => "No business provisioning",
                 Transport::Mqtt => "HL202 MQTT direct",
                 Transport::Omci => "OpenWrt private OMCI",
+                Transport::SmartLink => "HWTC K155 SmartLink (WLAN)",
                 Transport::Acs => entry.id,
             },
         })

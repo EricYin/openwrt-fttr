@@ -274,6 +274,27 @@ impl Handlers {
         })?)
     }
 
+    fn subgateway_list(&self, _: EmptyRequest) -> Result<SubGatewayListReply, i32> {
+        Ok(crate::controller::subgateway::list(
+            &self.engine,
+            &self.services,
+        ))
+    }
+    fn subgateway_smartlink_query(
+        &self,
+        request: SubGatewaySmartLinkRequest,
+    ) -> Result<JobStartReply, i32> {
+        let optical_sn = request.optical_sn.trim().to_ascii_uppercase();
+        if optical_sn.is_empty() {
+            return Err(2);
+        }
+        response(self.jobs.start("subgateway", move || {
+            let snapshot = crate::devices::smartlink_inspect(&optical_sn);
+            serde_json::to_value(snapshot).unwrap_or_else(
+                |_| serde_json::json!({"error": "SmartLink snapshot serialization failed"}),
+            )
+        }))
+    }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(CalibrationInfoReply::Native(super::optical::info()))
     }
@@ -288,6 +309,16 @@ impl Handlers {
         Ok(CalibrationSaveReply::Error(CommandError {
             error: "calibration upload unsupported on TYFZA1".into(),
         }))
+    }
+
+    fn upload_smartlink_cert(
+        &self,
+        request: SmartLinkCertUploadRequest,
+    ) -> Result<SmartLinkCertUploadReply, i32> {
+        Ok(crate::devices::smartlink_upload_cert(
+            request.kind,
+            &request.data_base64,
+        ))
     }
 
     fn apply_calibration(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {

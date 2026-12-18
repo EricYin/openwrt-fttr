@@ -5,7 +5,12 @@ use crate::pon_engine::omci::attributes::AttributeValue as V;
 use crate::pon_engine::omci::OmciSession;
 use std::io;
 
-pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io::Result<()> {
+pub(super) fn configure(
+    session: &mut OmciSession,
+    port: u16,
+    alloc: u16,
+    k155: bool,
+) -> io::Result<()> {
     let entity = 0x200u16;
     create_verified(session, 272, 1, &me::gal(), &[1])?;
     create_verified(session, 45, entity, &me::bridge_profile(), &[1, 2, 3])?;
@@ -47,13 +52,28 @@ pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io:
             return Err(e);
         }
     }
+    if k155 {
+        match session.read_attributes(266, entity, &[1, 2, 3, 4, 7]) {
+            Ok(_) => println!("K155_GEM_IW_GET_OK"),
+            Err(e) if crate::pon_engine::omci::error::is_unknown_instance(&e) => {
+                println!("K155_GEM_IW_ABSENT")
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("K155 GEM IW GET failed: {e}"),
+                ))
+            }
+        }
+    }
     create_verified(
         session,
         266,
         entity,
         &me::gem_iw(entity, entity, 1),
         &[1, 2, 3, 4, 7],
-    )?;
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("HWTC GEM IW setup failed: {e}")))?;
     for (instance, number, tp, pointer) in [
         (0x201u16, 1u8, 1u8, 0x101u16),
         (0x202, 2, 1, 0x102),

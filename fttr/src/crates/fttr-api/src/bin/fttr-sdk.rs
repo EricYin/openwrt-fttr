@@ -67,6 +67,7 @@ fn render() -> BTreeMap<&'static str, String> {
     add::<HlAccountReply>(&mut types);
     add::<HlExecReply>(&mut types);
     add::<HlQuery>(&mut types);
+    add::<SubGatewaySmartLinkSnapshot>(&mut types);
     add::<FpgaDelta>(&mut types);
     let type_names = imports.into_iter().collect::<Vec<_>>().join(", ");
     let type_source = format!("{banner}{}", types.values().cloned().collect::<String>())
@@ -117,6 +118,7 @@ fn render_acl(template: &str) -> Result<String, Box<dyn std::error::Error>> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut check = false;
     let mut output = None;
+    let mut frontend_dir = None;
     let mut uci_output = None;
     let mut uci_only = false;
     let mut args = env::args().skip(1);
@@ -135,8 +137,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("--out-dir requires a path")?,
                 ))
             }
+            "--frontend-dir" => {
+                frontend_dir = Some(PathBuf::from(
+                    args.next().ok_or("--frontend-dir requires a path")?,
+                ))
+            }
             "--help" | "-h" => {
-                println!("fttr-sdk [--generate | --check] [--out-dir PATH | --uci-only] [--uci-out PATH]");
+                println!(
+                    "fttr-sdk [--generate | --check] [--frontend-dir PATH | --out-dir PATH | --uci-only] [--uci-out PATH]"
+                );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {arg}").into()),
@@ -153,16 +162,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         uci,
     )]);
     if uci_only {
-        if output.is_some() {
-            return Err("--out-dir cannot be used with --uci-only".into());
+        if output.is_some() || frontend_dir.is_some() {
+            return Err("--out-dir and --frontend-dir cannot be used with --uci-only".into());
         }
         return write_outputs(&files, check);
     }
+    if output.is_some() && frontend_dir.is_some() {
+        return Err("--out-dir and --frontend-dir cannot be used together".into());
+    }
     let output = output.unwrap_or_else(|| {
-        repository
-            .parent()
-            .unwrap()
-            .join("luci-app-fttr/src/api/generated")
+        let frontend = frontend_dir
+            .or_else(|| {
+                env::var_os("FTTR_FRONTEND_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| repository.parent().unwrap().join("luci-app-fttr"));
+        frontend.join("src/api/generated")
     });
     // Require the documented frontend layout before creating any directories.
     let frontend = output
@@ -172,7 +188,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("expected FRONTEND/src/api/generated")?;
     if !frontend.join("package.json").is_file() || !frontend.join("src").is_dir() {
         return Err(format!(
-            "frontend not found at {}; use --out-dir FRONTEND/src/api/generated",
+            "frontend not found at {}; use --frontend-dir FRONTEND, --out-dir FRONTEND/src/api/generated, or FTTR_FRONTEND_DIR",
             frontend.display()
         )
         .into());
