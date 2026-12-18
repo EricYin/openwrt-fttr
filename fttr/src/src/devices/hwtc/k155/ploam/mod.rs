@@ -3,11 +3,20 @@
 use crate::pon_engine::ploam::PloamFrame;
 use std::time::{Duration, Instant};
 
+pub(super) mod codec;
+pub(crate) mod manager;
+#[cfg(any(test, all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2")))]
+mod recy;
+#[cfg(all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2"))]
+mod recy_probe;
+
 const TIMEOUT: Duration = Duration::from_secs(3);
 const REFRESH: Duration = Duration::from_secs(60);
 
-#[cfg(all(feature = "diagnostics", feature = "platform-fiberhome-an4475-g2"))]
-mod recy_probe;
+/// Return true if `id` is a private/FMCI PLOAM message ID kept out of raw logs.
+pub(crate) fn is_private_message_id(id: u8) -> bool {
+    matches!(id, 0xee | 0xf0..=0xf4)
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct PrivateInfo {
@@ -293,7 +302,10 @@ impl Session {
                 }
                 if self.received == (1u64 << len) - 1 {
                     self.info.samples[usize::from(op)] = Some((self.response[..len].to_vec(), now));
-                    println!("[+] ONU {} private PLOAM F0 op={op} complete: {len} bytes (values uncalibrated)", self.id);
+                    println!(
+                        "[+] ONU {} private PLOAM F0 op={op} complete: {len} bytes (values uncalibrated)",
+                        self.id
+                    );
                     self.request = None;
                 }
             }

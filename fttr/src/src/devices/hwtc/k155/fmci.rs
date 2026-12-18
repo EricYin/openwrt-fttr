@@ -1,8 +1,8 @@
 //! K155 FMCI mutual authentication, scoped to one optical registration.
 //! F3 resource reassignment is intentionally separate from authentication.
-use super::ploam_diagnostics::{
-    auth_fragments, fmci_challenge_plaintext, fmci_f4_plaintext, fmci_verify_peer_f4, peer_ability,
-    AuthFragments,
+use super::ploam::codec::{
+    auth_fragments, fmci_ability, fmci_challenge_plaintext, fmci_f4_plaintext, fmci_verify_peer_f4,
+    peer_ability, AuthFragments,
 };
 use crate::pon_engine::ploam::PloamFrame;
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -199,7 +199,7 @@ impl Session {
         }
         if self.phase == Phase::SendAbility {
             self.phase = Phase::WaitAbility;
-            let raw = super::ploam_diagnostics::fmci_ability(self.id);
+            let raw = fmci_ability(self.id);
             return Some(PloamFrame::new(self.id, 0xf1, raw[2..].try_into().unwrap()));
         }
         let message = match self.phase {

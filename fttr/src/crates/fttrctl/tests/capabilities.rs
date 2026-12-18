@@ -43,6 +43,7 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
     assert_eq!(
         cli["pages"]["hl202"],
         cfg!(all(feature = "device-hl202", feature = "mqtt"))
+            || cfg!(all(feature = "device-hwtc", feature = "smartlink"))
     );
     assert_eq!(
         cli["pages"]["config"],

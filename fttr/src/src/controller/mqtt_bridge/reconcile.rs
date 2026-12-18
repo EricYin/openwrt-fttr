@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub(super) const SYN_FRESHNESS: Duration = Duration::from_secs(120);
 const TRIAL_DURATION: Duration = Duration::from_secs(15);
@@ -77,12 +77,7 @@ fn coordinator() -> &'static Mutex<Coordinator> {
     COORDINATOR.get_or_init(|| Mutex::new(Coordinator::default()))
 }
 
-pub(super) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+pub(super) use crate::net_util::now_secs;
 
 pub(super) fn observe_dhcp_payload(payload: &[u8], source: Ipv4Addr, now_inst: Instant) {
     let wake_needed = if let Ok(mut c) = coordinator().lock() {

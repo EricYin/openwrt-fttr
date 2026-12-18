@@ -12,8 +12,7 @@ fn main() -> std::io::Result<()> {
     let target: Ipv4Addr = args[1].parse().map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid IPv4 address")
     })?;
-    let response =
-        openwrt_fttr::devices::hwtc::k155::smartlink::discover(target, Duration::from_secs(3))?;
+    let response = openwrt_fttr::smartlink::discover(target, Duration::from_secs(3))?;
     println!("discovery response: descriptor_version={} capabilities=0x{:08x}; identity and authentication unverified", response.descriptor_version, response.capabilities);
     Ok(())
 }

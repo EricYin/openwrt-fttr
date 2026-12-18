@@ -1,7 +1,7 @@
-//! Offline V152 PLOAM frame primitives. These do not transmit or authenticate.
+//! V152-derived private PLOAM frame codecs for K155 FMCI mutual authentication.
 //!
 //! Layouts refer to the V152 OLT software-frame boundary, not a complete
-//! optical wire frame. Peer support and F7 time-field semantics are unknown.
+//! optical wire frame.
 
 /// V152 OLT F1 announcement: version 1, algorithm mask 3, selectors 0..=9.
 pub fn fmci_ability(onu: u8) -> [u8; 12] {
@@ -49,7 +49,11 @@ pub fn fmci_f4_plaintext(peer_f2: &[u8; 16], serial_suffix: [u8; 4]) -> [u8; 16]
 
 /// Validate the authenticated peer F4 for the standard FTTR scene.
 /// Never call this on unverified ciphertext or an unauthenticated plaintext.
-pub fn fmci_verify_peer_f4(peer_f4: &[u8; 16], challenge: [u8; 8], serial_suffix: [u8; 4]) -> bool {
+pub fn fmci_verify_peer_f4(
+    peer_f4: &[u8; 16],
+    challenge: [u8; 8],
+    serial_suffix: [u8; 4],
+) -> bool {
     let expected = u64::from_le_bytes(challenge).wrapping_add(0x1234);
     &peer_f4[..4] == b"CcAa"
         && peer_f4[4..8] == serial_suffix
@@ -117,36 +121,6 @@ impl AuthFragments {
             Ok(None)
         }
     }
-}
-
-/// V152 Recy request frames only. Sending these without authenticated state
-/// and corresponding host resource preparation is not a complete Recy flow.
-#[cfg(any(test, feature = "diagnostics"))]
-#[allow(dead_code)]
-pub fn recy_request(onu: u8, stage: u8) -> Option<[u8; 12]> {
-    if onu > 31 || !matches!(stage, 1 | 2) {
-        return None;
-    }
-    let mut frame = [0; 12];
-    frame[..4].copy_from_slice(&[onu, 0xf3, 0, stage]);
-    frame[4..6].copy_from_slice(&(onu as u16).to_le_bytes());
-    if stage == 2 {
-        frame[6..8].copy_from_slice(&(1024 + u16::from(onu)).to_le_bytes());
-    }
-    Some(frame)
-}
-
-/// Reproduce the F7 encapsulator with opaque input bytes. It emits broadcast
-/// frames; this does not assert units, clock semantics, or device support.
-#[cfg(any(test, feature = "diagnostics"))]
-#[allow(dead_code)]
-pub fn current_time_frames(raw: &[u8; 14]) -> [[u8; 12]; 2] {
-    let mut frames = [[0; 12]; 2];
-    frames[0][..3].copy_from_slice(&[0xff, 0xf7, 0]);
-    frames[0][3..9].copy_from_slice(&raw[..6]);
-    frames[1][..3].copy_from_slice(&[0xff, 0xf7, 1]);
-    frames[1][3..11].copy_from_slice(&raw[6..]);
-    frames
 }
 
 #[cfg(test)]
@@ -221,21 +195,5 @@ mod tests {
         assert!(assembler.push(&bad).is_err());
         assert_eq!(assembler.push(&frames[1]), Ok(None));
         assert!(auth_fragments(3, 0xf3, &payload).is_none());
-    }
-
-    #[test]
-    fn recy_and_time_layouts_match_encapsulators() {
-        assert_eq!(
-            recy_request(2, 1).unwrap(),
-            [2, 0xf3, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0]
-        );
-        assert_eq!(
-            recy_request(2, 2).unwrap(),
-            [2, 0xf3, 0, 2, 2, 0, 2, 4, 0, 0, 0, 0]
-        );
-        assert!(recy_request(32, 1).is_none());
-        let frames = current_time_frames(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
-        assert_eq!(frames[0], [255, 247, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0]);
-        assert_eq!(frames[1], [255, 247, 1, 6, 7, 8, 9, 10, 11, 12, 13, 0]);
     }
 }

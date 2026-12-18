@@ -18,22 +18,6 @@ pub fn configure(
     )
 }
 
-pub(in crate::devices::hwtc) fn verify_identity(session: &mut OmciSession) -> io::Result<()> {
-    let equipment = session.get(257, 0, 0x8000)?;
-    let bytes = &equipment.payload[3..23];
-    let end = bytes
-        .iter()
-        .position(|b| *b == 0 || *b == 0xff)
-        .unwrap_or(bytes.len());
-    if bytes[..end] != *b"V152" {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "V152 identity required",
-        ));
-    }
-    Ok(())
-}
-
 pub(in crate::devices::hwtc) fn after_bridge(session: &mut OmciSession) -> io::Result<()> {
     // VEIP is ONU-created: unlock, never Create class 329.
     let before = session.get(329, 0x601, 0x8000)?;

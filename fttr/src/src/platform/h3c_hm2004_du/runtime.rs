@@ -681,7 +681,7 @@ async fn run_async(platform: PlatformContext) {
             let mut pending_cleanup = BTreeSet::new();
             let mut services = super::service::Services::new(platform, service_states);
             #[cfg(feature = "device-hwtc")]
-            let mut private_ploam: BTreeMap<u8, crate::devices::hwtc::PrivatePloamSession> = BTreeMap::new();
+            let mut private_ploam = crate::devices::hwtc::PrivatePloamManager::<()>::default();
             let mut grant_cycle = 0usize;
             let mut optics = OpticalActor { state };
             let mut mac_poll = crate::controller::pon_mac::Poll::default();
@@ -749,37 +749,29 @@ async fn run_async(platform: PlatformContext) {
                 }
                 if stopping.load(Ordering::Acquire) || !ready || !mac_allowed || optics.state != OpticalState::Enabled {
                     #[cfg(feature = "device-hwtc")]
-                    private_ploam.clear();
-                    #[cfg(feature = "device-hwtc")]
-                    for state in services.states.lock().unwrap().values_mut() { state.private_info = None; }
+                    private_ploam.clear(&mut services.states.lock().unwrap());
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
                 #[cfg(feature = "device-hwtc")]
                 {
-                    let mut states = services.states.lock().unwrap();
-                    private_ploam.retain(|id, session| online.contains_key(id)
-                        && states.get(id).is_some_and(|s| s.generation == session.generation && s.phase != crate::model::BusinessPhase::Offline));
-                    for (&id, registration) in &online {
-                        let Some(state) = states.get(&id) else { continue };
-                        let Some(identity) = state.identity.as_ref() else { private_ploam.remove(&id); continue };
-                        let vendor = String::from_utf8_lossy(&registration.serial[..4]);
-                        let serial = format!("{}{:02X}{:02X}{:02X}{:02X}", vendor, registration.serial[4], registration.serial[5], registration.serial[6], registration.serial[7]);
-                        let selected = crate::devices::select_with_serial(&vendor, identity, Some(&serial));
-                        if state.phase != crate::model::BusinessPhase::Offline && crate::omci_auth::allowed(&serial) && selected == crate::devices::Adapter::Hwtc(crate::devices::hwtc::Profile::K155) {
-                            private_ploam.entry(id).or_insert_with(|| crate::devices::hwtc::PrivatePloamSession::with_registration(id, state.generation, &registration.serial, Instant::now()));
-                        } else { private_ploam.remove(&id); }
-                    }
-                    for (&id, state) in states.iter_mut() {
-                        if !private_ploam.contains_key(&id) { state.private_info = None; }
-                    }
-                    for (&id, session) in &mut private_ploam {
-                        if let Some(frame) = session.next(Instant::now()) {
-                            if let Err(error) = bosa::send_ploam_msg(&frame.to_bytes()) {
-                                tx_errors += 1;
-                                session.send_failed();
-                                eprintln!("[-] ONU {id} private PLOAM send failed: {error}");
-                            } else { tx_ok += 1; }
+                    let outgoing = {
+                        let mut states = services.states.lock().unwrap();
+                        private_ploam.sync_online(
+                            &mut states,
+                            online.iter().map(|(&id, reg)| (id, reg.serial, 0, ())),
+                            |_, _| true,
+                            Instant::now(),
+                        );
+                        private_ploam.drain_outgoing(Instant::now())
+                    };
+                    for (id, (), frame) in outgoing {
+                        if let Err(error) = bosa::send_ploam_msg(&frame.to_bytes()) {
+                            tx_errors += 1;
+                            private_ploam.mark_send_failed(id);
+                            eprintln!("[-] ONU {id} private PLOAM send failed: {error}");
+                        } else {
+                            tx_ok += 1;
                         }
                     }
                 }
@@ -920,10 +912,15 @@ async fn run_async(platform: PlatformContext) {
                     }
                     rx_frames += 1;
                     // Keep private PLOAM and Password payloads out of logs even on CRC failure.
-                    if !matches!(
-                        rx_data.get(1),
-                        Some(0xee | 0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf4)
-                    ) && rx_data.get(1) != Some(&PLOAM_UPSTREAM_PASSWORD)
+                    #[cfg(feature = "device-hwtc")]
+                    let is_private_ploam = rx_data
+                        .get(1)
+                        .copied()
+                        .is_some_and(crate::devices::hwtc::is_private_ploam_message);
+                    #[cfg(not(feature = "device-hwtc"))]
+                    let is_private_ploam = matches!(rx_data.get(1), Some(0xee | 0xf0..=0xf4));
+                    if !is_private_ploam
+                        && rx_data.get(1) != Some(&PLOAM_UPSTREAM_PASSWORD)
                         && (rx_data.get(1) != Some(&4)
                             || last_idle_sample.elapsed() >= Duration::from_secs(30))
                     {
@@ -935,11 +932,12 @@ async fn run_async(platform: PlatformContext) {
                     if let Some(frame) = PloamFrame::from_bytes(&rx_data) {
                         rx_valid += 1;
                         #[cfg(feature = "device-hwtc")]
-                        if let Some(session) = private_ploam.get_mut(&frame.onu_id) {
-                            session.receive(&frame, Instant::now());
-                            if let Some(state) = services.states.lock().unwrap().get_mut(&frame.onu_id).filter(|state| state.generation == session.generation && state.phase != crate::model::BusinessPhase::Offline) {
-                                state.private_info = Some(session.info());
-                            }
+                        if private_ploam.contains_onu(frame.onu_id) {
+                            private_ploam.receive(
+                                &frame,
+                                &mut services.states.lock().unwrap(),
+                                Instant::now(),
+                            );
                         }
                         #[cfg(not(feature = "device-hwtc"))]
                         let _ = frame;

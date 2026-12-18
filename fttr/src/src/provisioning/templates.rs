@@ -181,36 +181,21 @@ fn parse_acs_bridge(all: &[(String, Section)]) -> Result<super::model::AcsBridge
 }
 
 fn parse_smartlink_mac(raw: &str) -> Result<[u8; 6], String> {
-    let parts: Vec<&str> = raw.split(':').collect();
-    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
-        return Err("smartlink local_mac must be colon-separated hex octets".into());
-    }
-    let mut mac = [0u8; 6];
-    for (slot, part) in mac.iter_mut().zip(parts) {
-        *slot = u8::from_str_radix(part, 16)
-            .map_err(|_| "smartlink local_mac must be colon-separated hex octets".to_string())?;
-    }
-    if mac == [0; 6] || mac[0] & 1 != 0 {
+    let mac = crate::net_util::parse_mac(raw)
+        .map_err(|_| "smartlink local_mac must be colon-separated hex octets".to_string())?;
+    if !crate::net_util::is_unicast_mac(mac) {
         return Err("smartlink local_mac must be a valid unicast MAC address".into());
     }
     Ok(mac)
 }
 
 fn validate_smartlink_path(raw: &str, key: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed.starts_with('/')
-        || trimmed.contains("..")
-        || trimmed.contains('\\')
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if !crate::net_util::is_valid_abs_path(raw) {
         return Err(format!(
             "smartlink {key} must be an absolute path without '..', whitespace, or control bytes"
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(raw.trim().to_owned())
 }
 
 fn parse_smartlink(all: &[(String, Section)]) -> Result<super::model::SmartLinkConfig, String> {
@@ -231,12 +216,7 @@ fn parse_smartlink(all: &[(String, Section)]) -> Result<super::model::SmartLinkC
         "smartlink allow_expired_certs",
     )?;
     let interface = s.get_nonempty("interface", defaults::INTERFACE).trim();
-    if interface.is_empty()
-        || interface.len() > 15
-        || !interface
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
+    if !crate::net_util::is_valid_iface_name(interface) {
         return Err(format!("smartlink invalid interface: {interface}"));
     }
     let local_ip = {
@@ -247,7 +227,7 @@ fn parse_smartlink(all: &[(String, Section)]) -> Result<super::model::SmartLinkC
             let ip: std::net::Ipv4Addr = raw
                 .parse()
                 .map_err(|_| format!("invalid smartlink local_ip: {raw}"))?;
-            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            if !crate::net_util::is_unicast_ipv4(ip) {
                 return Err(format!(
                     "smartlink local_ip must be a unicast IPv4 address: {raw}"
                 ));

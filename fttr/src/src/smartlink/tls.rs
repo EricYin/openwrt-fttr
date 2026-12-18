@@ -1,10 +1,10 @@
-//! Mutual TLS helpers for K155 SmartLink diagnostics.
-//! `38445` is the verified K155 path; `38443` is an unverified diagnostic only.
+//! Mutual TLS helpers and certificate material validation for SmartLink (`38445` service and diagnostics).
 //! Enforces CA chain, key usage, and handshake signature checks via `rustls`
 //! while allowing explicit opt-in tolerance for expired/not-yet-valid certs.
 
 use rustls::{
     client::danger::HandshakeSignatureValid,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
     server::{
         danger::{ClientCertVerified, ClientCertVerifier},
@@ -15,88 +15,35 @@ use rustls::{
 };
 use std::{fmt, sync::Arc, time::Duration};
 
-#[cfg(target_os = "linux")]
-use std::{
-    ffi::CString,
-    io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-};
-
 const MAX_VALIDITY_CHAIN_STEPS: usize = 5;
 
-#[cfg(target_os = "linux")]
-pub fn open_raw_discovery_socket(interface: &str) -> io::Result<OwnedFd> {
-    let interface = CString::new(interface).map_err(|_| io::Error::other("invalid interface"))?;
-    let index = unsafe { libc::if_nametoindex(interface.as_ptr()) };
-    if index == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let protocol = (libc::ETH_P_ALL as u16).to_be();
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            i32::from(protocol),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-    addr.sll_family = libc::AF_PACKET as u16;
-    addr.sll_protocol = protocol;
-    addr.sll_ifindex = index as i32;
-    let rc = unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            &addr as *const _ as *const libc::sockaddr,
-            std::mem::size_of_val(&addr) as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
+#[allow(deprecated)] // `ring` is the crate's sole configured rustls crypto provider.
+fn ring_provider() -> Arc<CryptoProvider> {
+    Arc::new(default_provider())
 }
 
-#[cfg(target_os = "linux")]
-pub fn poll_inbound_discovery_frame<'a>(
-    raw: &OwnedFd,
-    buf: &'a mut [u8],
-    timeout_ms: i32,
-) -> io::Result<Option<&'a [u8]>> {
-    let mut pfd = libc::pollfd {
-        fd: raw.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let result = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+#[allow(deprecated)]
+use rustls::crypto::ring::default_provider;
+
+/// Complete a server-side TLS handshake, retrying `WouldBlock`/`TimedOut` until `deadline`.
+#[cfg(any(test, feature = "smartlink-diagnostics"))]
+pub fn complete_handshake_until_deadline(
+    tls: &mut rustls::ServerConnection,
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    while tls.is_handshaking() {
+        match tls.complete_io(stream) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && std::time::Instant::now() < deadline => {}
+            Err(e) => return Err(e),
+        }
     }
-    if result == 0 || pfd.revents & libc::POLLIN == 0 {
-        return Ok(None);
-    }
-    let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-    let mut from_len = std::mem::size_of_val(&from) as libc::socklen_t;
-    let n = unsafe {
-        libc::recvfrom(
-            raw.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            &mut from as *mut _ as *mut libc::sockaddr,
-            &mut from_len,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if from.sll_pkttype == libc::PACKET_OUTGOING {
-        return Ok(None);
-    }
-    Ok(Some(&buf[..n as usize]))
+    Ok(())
 }
 
 /// `ClientCertVerifier` delegating all chain, usage, and signature checks to
@@ -119,7 +66,7 @@ impl SmartLinkClientVerifier {
         roots: Arc<RootCertStore>,
         ignore_validity_window: bool,
     ) -> Result<Self, rustls::server::VerifierBuilderError> {
-        let inner = WebPkiClientVerifier::builder(roots).build()?;
+        let inner = WebPkiClientVerifier::builder_with_provider(roots, ring_provider()).build()?;
         Ok(Self {
             inner,
             ignore_validity_window,
@@ -240,7 +187,8 @@ pub fn build_server_config(
     ignore_validity_window: bool,
 ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error>> {
     let verifier = Arc::new(SmartLinkClientVerifier::new(roots, ignore_validity_window)?);
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
     Ok(Arc::new(config))

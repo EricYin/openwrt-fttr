@@ -2174,7 +2174,7 @@ async fn run_async(platform: PlatformContext) {
             }
             let mut services = service::Services::new(platform, states_loop);
             #[cfg(feature = "device-hwtc")]
-            let mut private_ploam: BTreeMap<u8, ([u8; 8], u64, crate::devices::hwtc::PrivatePloamSession)> = BTreeMap::new();
+            let mut private_ploam = crate::devices::hwtc::PrivatePloamManager::<([u8; 8], u64)>::default();
             #[cfg(all(feature = "device-hwtc", feature = "diagnostics"))]
             let mut recy_probe = k155_recy_probe::Probe::default();
             let mut optics = OpticalActor { state };
@@ -2286,10 +2286,7 @@ async fn run_async(platform: PlatformContext) {
                 if !ready_loop.load(Ordering::Acquire) || optics.state != OpticalState::Enabled
                     || crate::controller::pon_mac::snapshot().tx_enabled != Some(true) {
                     #[cfg(feature = "device-hwtc")]
-                    {
-                        private_ploam.clear();
-                        for state in services.states.lock().unwrap().values_mut() { state.private_info = None; }
-                    }
+                    private_ploam.clear(&mut services.states.lock().unwrap());
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -2557,7 +2554,7 @@ async fn run_async(platform: PlatformContext) {
                     });
                     #[cfg(feature = "device-hwtc")]
                     let private_frames: Vec<_> = report.ploams.iter()
-                        .filter(|record| !record.stock_error_flag() && matches!(record.message_id(), 0xee | 0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf4))
+                        .filter(|record| !record.stock_error_flag() && crate::devices::hwtc::is_private_ploam_message(record.message_id()))
                         .filter_map(super::olt::parse_upstream_ploam)
                         .collect();
                     #[cfg(feature = "device-hwtc")]
@@ -2662,44 +2659,31 @@ async fn run_async(platform: PlatformContext) {
                                         .then(|| Some((id, session.registration_epoch(id)?, session.first_service_generation(id)?)))?
                                 }).collect::<Vec<_>>())
                             }).unwrap_or_default();
-                            let mut outgoing = Vec::new();
-                            {
+                            let outgoing = {
                                 let mut states = services.states.lock().unwrap();
-                                private_ploam.retain(|id, (serial, epoch, session)| active.iter().any(|(active_id, active_serial)| id == active_id && serial == active_serial)
-                                    && registrations.iter().any(|(active_id, active_epoch, _)| id == active_id && epoch == active_epoch)
-                                    && states.get(id).is_some_and(|s| s.generation == session.generation && s.phase != crate::model::BusinessPhase::Offline));
-                                for &(id, serial) in &active {
-                                    let Some(state) = states.get(&id) else { continue };
-                                    let Some((_, epoch, first_generation)) = registrations.iter().find(|(registered_id, _, _)| *registered_id == id) else { continue };
-                                    if state.generation < *first_generation { continue }
-                                    let Some(identity) = state.identity.as_ref() else { private_ploam.remove(&id); continue };
-                                    let vendor = String::from_utf8_lossy(&serial[..4]);
-                                    let optical_sn = format!("{}{:02X}{:02X}{:02X}{:02X}", vendor, serial[4], serial[5], serial[6], serial[7]);
-                                    let selected = crate::devices::select_with_serial(&vendor, identity, Some(&optical_sn));
-                                    if state.phase != crate::model::BusinessPhase::Offline && crate::omci_auth::allowed(&optical_sn) && selected == crate::devices::Adapter::Hwtc(crate::devices::hwtc::Profile::K155) {
-                                        private_ploam.entry(id).or_insert_with(|| (serial, *epoch, crate::devices::hwtc::PrivatePloamSession::with_registration(id, state.generation, &serial, Instant::now())));
-                                    } else { private_ploam.remove(&id); }
-                                }
-                                for (&id, state) in states.iter_mut() {
-                                    if !private_ploam.contains_key(&id) { state.private_info = None; }
-                                }
+                                private_ploam.sync_online(
+                                    &mut states,
+                                    active.iter().filter_map(|&(id, serial)| {
+                                        registrations
+                                            .iter()
+                                            .find(|(registered_id, _, _)| *registered_id == id)
+                                            .map(|&(_, epoch, first_gen)| {
+                                                (id, serial, first_gen, (serial, epoch))
+                                            })
+                                    }),
+                                    |a, b| a == b,
+                                    Instant::now(),
+                                );
                                 for frame in private_frames {
-                                    if let Some((_, _, session)) = private_ploam.get_mut(&frame.onu_id) {
-                                        session.receive(&frame, Instant::now());
-                                        if let Some(state) = states.get_mut(&frame.onu_id).filter(|state| state.generation == session.generation && state.phase != crate::model::BusinessPhase::Offline) {
-                                            state.private_info = Some(session.info());
-                                        }
-                                    }
+                                    private_ploam.receive(&frame, &mut states, Instant::now());
                                 }
-                                for (&id, (_, epoch, session)) in &mut private_ploam {
-                                    if let Some(frame) = session.next(Instant::now()) { outgoing.push((id, *epoch, frame)); }
-                                }
-                            }
+                                private_ploam.drain_outgoing(Instant::now())
+                            };
                             #[cfg(feature = "diagnostics")]
-                            recy_probe.poll(&mut private_ploam, &services.states);
-                            for (id, epoch, frame) in outgoing {
+                            recy_probe.poll(private_ploam.sessions_mut(), &services.states);
+                            for (id, (_, epoch), frame) in outgoing {
                                 if let Err(error) = send_ploam(&frame, Some(epoch)) {
-                                    if let Some((_, _, session)) = private_ploam.get_mut(&id) { session.send_failed(); }
+                                    private_ploam.mark_send_failed(id);
                                     eprintln!("[-] ONU {id} private PLOAM send failed: {error}");
                                 }
                             }

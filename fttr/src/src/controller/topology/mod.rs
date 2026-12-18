@@ -15,22 +15,17 @@ const TTL: u32 = 30;
 const CACHE_SIZE: usize = 4;
 const CONTROLLER: &str = "controller";
 
-pub(super) fn unix_time() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+pub(super) use crate::net_util::now_secs as unix_time;
 
 pub(super) fn normalize_mac(value: &str) -> Option<String> {
     let hex: String = value.chars().filter(|c| !matches!(c, ':' | '-')).collect();
     if hex.len() != 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let bytes: Vec<_> = (0..6)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
-        .collect();
-    if bytes[0] & 1 != 0 || bytes.iter().all(|b| *b == 0) {
+    let bytes: [u8; 6] = std::array::from_fn(|i| {
+        u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()
+    });
+    if !crate::net_util::is_unicast_mac(bytes) {
         return None;
     }
     Some(
