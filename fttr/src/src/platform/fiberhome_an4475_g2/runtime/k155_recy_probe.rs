@@ -146,14 +146,14 @@ fn v152_rate_profile(stock: GdbaAllocConfig, granularity: u32, fec: bool) -> Gdb
 impl Probe {
     pub(super) fn poll(
         &mut self,
-        sessions: &mut BTreeMap<u8, ([u8; 8], u64, PrivatePloamSession)>,
+        sessions: &mut BTreeMap<u8, (([u8; 8], u64), PrivatePloamSession)>,
         states: &service::States,
     ) {
         let now = Instant::now();
         if let Some((id, epoch, stock)) = self.active {
             if sessions
                 .get(&id)
-                .is_some_and(|(_, current, s)| *current == epoch && s.recy_running())
+                .is_some_and(|((_, current), s)| *current == epoch && s.recy_running())
             {
                 return;
             }
@@ -183,9 +183,9 @@ impl Probe {
         }
         self.last_request_poll = Some(now);
         if let Some((id, serial, generation)) = request() {
-            if let Some((_, epoch, s)) = sessions
+            if let Some(((_, epoch), s)) = sessions
                 .get_mut(&id)
-                .filter(|(_, _, s)| s.can_start_recy() && s.generation == generation)
+                .filter(|(_, s)| s.can_start_recy() && s.generation == generation)
             {
                 match prepare(id, &serial, generation, *epoch, states) {
                     Ok(stock) => {

@@ -6,13 +6,12 @@
 use crate::smartlink::{
     framing::Address,
     service::{global_registry, now_secs, RegistryRpcClient},
-    session::{
-        get_all_wlan_basic_cfg_request, get_device_capability_request, get_device_info_request,
+    rpc::{
+        call_get_all_wlan_basic_cfg, call_get_device_info, get_device_capability_request,
         get_protocol_capability_request, get_slave_ethernet_config_inst_request,
-        get_slave_ethernet_config_request, parse_all_wlan_basic_cfg_response,
-        parse_device_info_response, parse_protocol_capability_response, parse_simple_xml_response,
-        parse_slave_ethernet_config_inst_response, parse_slave_ethernet_config_response,
-        SmartLinkRpc,
+        get_slave_ethernet_config_request, parse_protocol_capability_response,
+        parse_simple_xml_response, parse_slave_ethernet_config_inst_response,
+        parse_slave_ethernet_config_response, SmartLinkRpc,
     },
 };
 use fttr_api::{
@@ -92,33 +91,21 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
 ) {
     let mut seq = 1u32;
 
-    // GetDeviceInfo (existing verified parser).
-    match get_device_info_request(src, dst, seq, CALLER_ID)
-        .and_then(|request| rpc.call(request, "GetDeviceInfo"))
-    {
-        Ok(response) => match parse_device_info_response(&response) {
-            Ok(info) if info.return_code == 0 => {
-                out.device_info = Some(SubGatewayDeviceInfo {
-                    sync_code: info.sync_code,
-                    non_wifi_sync_code: info.non_wifi_sync_code,
-                    protocol_version: info.protocol_version,
-                    uptime_seconds: info.uptime,
-                    update_cert_cap: info.update_cert_cap,
-                    wifi_bands: info.wifi_bands,
-                    standard_capability: info.standard_capability,
-                    leaf_tags: info.leaf_tags.into_iter().take(MAX_LEAF_TAGS).collect(),
-                });
-            }
-            Ok(info) => out
-                .errors
-                .push(format!("GetDeviceInfo returned error {}", info.return_code)),
-            Err(error) => out
-                .errors
-                .push(format!("invalid GetDeviceInfo response: {error}")),
-        },
-        Err(error) => out.errors.push(format!("GetDeviceInfo failed: {error}")),
+    match call_get_device_info(rpc, src, dst, &mut seq, CALLER_ID) {
+        Ok(info) => {
+            out.device_info = Some(SubGatewayDeviceInfo {
+                sync_code: info.sync_code,
+                non_wifi_sync_code: info.non_wifi_sync_code,
+                protocol_version: info.protocol_version,
+                uptime_seconds: info.uptime,
+                update_cert_cap: info.update_cert_cap,
+                wifi_bands: info.wifi_bands,
+                standard_capability: info.standard_capability,
+                leaf_tags: info.leaf_tags.into_iter().take(MAX_LEAF_TAGS).collect(),
+            });
+        }
+        Err(error) => out.errors.push(error),
     }
-    seq += 1;
 
     // GetProtocolCapability (UDM app).
     match get_protocol_capability_request(src, dst, seq, CALLER_ID)
@@ -250,34 +237,20 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
     }
     seq += 1;
 
-    // GetAllWlanBasicCfg: non-identifying WLAN slot summary.
-    match get_all_wlan_basic_cfg_request(src, dst, seq, CALLER_ID)
-        .and_then(|request| rpc.call(request, "GetAllWlanBasicCfg"))
-    {
-        Ok(response) => match parse_all_wlan_basic_cfg_response(&response) {
-            Ok(basic) if basic.return_code == 0 => {
-                out.wlan_slots = basic
-                    .entries
-                    .into_iter()
-                    .map(|entry| SubGatewayWlanSlot {
-                        wl_inst: entry.wl_inst,
-                        status: entry.status,
-                        ssid_length: entry.ssid_len,
-                        has_bssid: entry.has_bssid,
-                    })
-                    .collect();
-            }
-            Ok(basic) => out.errors.push(format!(
-                "GetAllWlanBasicCfg returned error {}",
-                basic.return_code
-            )),
-            Err(error) => out
-                .errors
-                .push(format!("invalid GetAllWlanBasicCfg response: {error}")),
-        },
-        Err(error) => out
-            .errors
-            .push(format!("GetAllWlanBasicCfg failed: {error}")),
+    match call_get_all_wlan_basic_cfg(rpc, src, dst, &mut seq, CALLER_ID) {
+        Ok(basic) => {
+            out.wlan_slots = basic
+                .entries
+                .into_iter()
+                .map(|entry| SubGatewayWlanSlot {
+                    wl_inst: entry.wl_inst,
+                    status: entry.status,
+                    ssid_length: entry.ssid_len,
+                    has_bssid: entry.has_bssid,
+                })
+                .collect();
+        }
+        Err(error) => out.errors.push(error),
     }
 }
 
@@ -285,36 +258,10 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
 mod tests {
     use super::*;
     use crate::smartlink::{
-        crc32,
-        framing::{Frame, Header, Kind},
-        session::AP_WIFI_SERVICE_ID,
+        framing::Frame,
+        rpc::{test_xml_response_frame, AP_WIFI_SERVICE_ID},
     };
     use std::io;
-
-    fn response(action: &str, seq: u32, ret: i32, xml: &str) -> Frame {
-        let mut payload = vec![0u8; 28];
-        payload[12..16].copy_from_slice(&crc32(action.as_bytes()).to_le_bytes());
-        payload[20..24].copy_from_slice(&(ret as u32).to_le_bytes());
-        let body = format!("{xml}\0");
-        payload[24..28].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        payload.extend_from_slice(body.as_bytes());
-        Frame {
-            header: Header {
-                format: 1,
-                sequence: seq,
-                source: Address {
-                    device: 2,
-                    service: 17,
-                },
-                destination: Address {
-                    device: 1,
-                    service: 1,
-                },
-                kind: Kind::Response,
-            },
-            payload,
-        }
-    }
 
     struct FakeRpc {
         calls: Vec<String>,
@@ -343,7 +290,7 @@ mod tests {
                 "GetAllWlanBasicCfg" => "<GetAllWlanBasicCfg><AllWlanBasicPara NumberOfInstances=\"2\"><AllWlanBasicParaInstance1 Ssid=\"A\" Bssid=\"02:00:00:00:00:04\" Status=\"Up\" WlInst=\"1\"/><AllWlanBasicParaInstance2 Status=\"Disabled\" WlInst=\"5\"/></AllWlanBasicPara></GetAllWlanBasicCfg>",
                 other => panic!("unexpected action {other}"),
             };
-            Ok(response(action, req.header.sequence, 0, xml))
+            Ok(test_xml_response_frame(&req, 0, xml))
         }
     }
 

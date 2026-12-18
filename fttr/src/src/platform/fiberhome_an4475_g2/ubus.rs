@@ -18,8 +18,7 @@ use std::{
     },
     time::Duration,
 };
-#[path = "../ubus_topology.rs"]
-mod topology;
+use crate::platform::ubus_common::{self, response};
 
 fn bind<Q: DeserializeOwned + 'static, R: Serialize + 'static>(
     method: &Method<Q, R>,
@@ -52,10 +51,6 @@ fn optical(optics: &OpticalClient, command: OpticalCommand) -> Result<OpticalRep
         ),
     };
     serde_json::from_value::<OpticalReply>(response).map_err(|_| UBUS_ERROR_INTERNAL)
-}
-
-fn response<R: DeserializeOwned>(value: serde_json::Value) -> Result<R, i32> {
-    serde_json::from_value(value).map_err(|_| UBUS_ERROR_INTERNAL)
 }
 
 #[derive(Clone)]
@@ -101,6 +96,44 @@ impl Handlers {
             status.jobs = serde_json::from_value(jobs).ok();
         }
         Ok(status)
+    }
+    fn get_topology(&self, _: EmptyRequest) -> Result<TopologyReply, i32> {
+        ubus_common::get_topology(&self.topology, &self.engine, &self.services, || {
+            self.get_status(EmptyRequest {})
+        })
+    }
+    fn get_topology_node(&self, request: TopologyNodeRequest) -> Result<TopologyNodeReply, i32> {
+        ubus_common::get_topology_node(
+            &self.topology,
+            &self.engine,
+            &self.services,
+            || self.get_status(EmptyRequest {}),
+            request,
+        )
+    }
+    fn get_topology_clients(
+        &self,
+        request: TopologyClientsRequest,
+    ) -> Result<TopologyClientsReply, i32> {
+        ubus_common::get_topology_clients(
+            &self.topology,
+            &self.engine,
+            &self.services,
+            || self.get_status(EmptyRequest {}),
+            request,
+        )
+    }
+    fn get_device_mac_hints(
+        &self,
+        request: DeviceMacHintsRequest,
+    ) -> Result<DeviceMacHintsReply, i32> {
+        ubus_common::get_device_mac_hints(
+            &self.topology,
+            &self.engine,
+            &self.services,
+            || self.get_status(EmptyRequest {}),
+            request,
+        )
     }
     fn get_sync(&self, _: EmptyRequest) -> Result<SyncStatusReply, i32> {
         serde_json::from_value(crate::provisioning::snapshot()).map_err(|_| UBUS_ERROR_INTERNAL)
@@ -280,25 +313,13 @@ impl Handlers {
         })?)
     }
     fn subgateway_list(&self, _: EmptyRequest) -> Result<SubGatewayListReply, i32> {
-        Ok(crate::controller::subgateway::list(
-            &self.engine,
-            &self.services,
-        ))
+        ubus_common::subgateway_list(&self.engine, &self.services)
     }
     fn subgateway_smartlink_query(
         &self,
         request: SubGatewaySmartLinkRequest,
     ) -> Result<JobStartReply, i32> {
-        let optical_sn = request.optical_sn.trim().to_ascii_uppercase();
-        if optical_sn.is_empty() {
-            return Err(2);
-        }
-        response(self.jobs.start("subgateway", move || {
-            let snapshot = crate::devices::smartlink_inspect(&optical_sn);
-            serde_json::to_value(snapshot).unwrap_or_else(
-                |_| serde_json::json!({"error": "SmartLink snapshot serialization failed"}),
-            )
-        }))
+        ubus_common::subgateway_smartlink_query(&self.jobs, request)
     }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(CalibrationInfoReply::Native(super::calibration::info()))
@@ -317,10 +338,7 @@ impl Handlers {
         &self,
         request: SmartLinkCertUploadRequest,
     ) -> Result<SmartLinkCertUploadReply, i32> {
-        Ok(crate::devices::smartlink_upload_cert(
-            request.kind,
-            &request.data_base64,
-        ))
+        ubus_common::upload_smartlink_cert(request)
     }
     fn apply_calibration(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
         let optics = self.optics.clone();

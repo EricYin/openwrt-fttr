@@ -1,20 +1,22 @@
-//! Independent SmartLink v2 subsystem (UDP 38000 discovery, framing, TSP RPC, and mutual TLS).
+//! SmartLink v2 UDP 38000 discovery framing, L2 raw-socket polling, and probe client.
 //!
-//! Discovery capability masks `0x4`/`0x2`/`0x1` select TLS ports
-//! `38443`/`38444`/`38445`. For K155 only `38445` (`0x1`, HiLink) is verified
-//! in diagnostic runs; `38443` and `38444` remain unverified.
 //! A valid discovery reply alone never establishes authentication or optical identity.
 
+use super::crc32;
+use crate::net_util::{is_unicast_ipv4, is_unicast_mac};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::Ipv4Addr;
+
+#[cfg(any(test, feature = "diagnostics"))]
+use std::net::{SocketAddrV4, UdpSocket};
+#[cfg(any(test, feature = "diagnostics"))]
 use std::time::Duration;
 
-pub mod framing;
-#[cfg(any(feature = "smartlink", feature = "smartlink-diagnostics"))]
-pub mod service;
-pub mod session;
-#[cfg(any(feature = "smartlink", feature = "smartlink-diagnostics"))]
-pub mod tls;
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::CString,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+};
 
 pub const DISCOVERY_PORT: u16 = 38000;
 pub const VERIFIED_DISCOVERY_CAPABILITY: u32 = 0x1;
@@ -22,32 +24,6 @@ pub const VERIFIED_TLS_PORT: u16 = 38_445;
 
 pub const DISCOVERY_REQUEST: [u8; 16] =
     [0x23, 0x03, 0x23, 0x20, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-
-/// Compute standard IEEE CRC32 (matches V152 SmartLink device ID / descriptor hash).
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
-    }
-    !crc
-}
-
-/// Parse a colon-separated 6-octet MAC address.
-pub fn parse_mac(s: &str) -> io::Result<[u8; 6]> {
-    let parts: Vec<_> = s.split(':').collect();
-    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"));
-    }
-    let mut mac = [0; 6];
-    for (out, part) in mac.iter_mut().zip(parts) {
-        *out = u8::from_str_radix(part, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid MAC"))?;
-    }
-    Ok(mac)
-}
 
 /// Source L2/L3 metadata of a received SmartLink discovery request; omits `Debug`
 /// so identifiers are not printed into logs.
@@ -100,14 +76,6 @@ pub fn parse_discovery_frame(
     })
 }
 
-/// Only fields whose offsets and representation were established are decoded.
-/// The raw address descriptor, MAC, and device ID are intentionally not logged.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DiscoveryResponse {
-    pub descriptor_version: u32,
-    pub capabilities: u32,
-}
-
 /// Build the HG response used by the SmartLink server. The caller must separately
 /// authorize the discovery source and associate the eventual TLS peer.
 pub fn hg_discovery_response(
@@ -117,11 +85,8 @@ pub fn hg_discovery_response(
     capabilities: u32,
 ) -> io::Result<[u8; 168]> {
     if request != DISCOVERY_REQUEST
-        || address.is_unspecified()
-        || address.is_multicast()
-        || address.is_broadcast()
-        || mac == [0; 6]
-        || mac[0] & 1 != 0
+        || !is_unicast_ipv4(address)
+        || !is_unicast_mac(mac)
         || capabilities == 0
     {
         return Err(io::Error::new(
@@ -145,6 +110,16 @@ pub fn hg_discovery_response(
     Ok(response)
 }
 
+/// Only fields whose offsets and representation were established are decoded.
+/// The raw address descriptor, MAC, and device ID are intentionally not logged.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiscoveryResponse {
+    pub descriptor_version: u32,
+    pub capabilities: u32,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
 pub fn parse_discovery_response(data: &[u8]) -> io::Result<DiscoveryResponse> {
     fn word(bytes: &[u8]) -> u32 {
         u32::from_le_bytes(bytes.try_into().unwrap())
@@ -166,12 +141,9 @@ pub fn parse_discovery_response(data: &[u8]) -> io::Result<DiscoveryResponse> {
 }
 
 /// Send one unicast query and accept replies only from that address and port.
+#[cfg(any(test, feature = "diagnostics"))]
 pub fn discover(target: Ipv4Addr, timeout: Duration) -> io::Result<DiscoveryResponse> {
-    if target.is_unspecified()
-        || target.is_multicast()
-        || target.is_broadcast()
-        || timeout.is_zero()
-    {
+    if !is_unicast_ipv4(target) || timeout.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a unicast IPv4 target and nonzero timeout",
@@ -185,6 +157,111 @@ pub fn discover(target: Ipv4Addr, timeout: Duration) -> io::Result<DiscoveryResp
     let mut response = [0u8; 169];
     let len = socket.recv(&mut response)?;
     parse_discovery_response(&response[..len])
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_raw_discovery_socket(interface: &str) -> io::Result<OwnedFd> {
+    let interface = CString::new(interface).map_err(|_| io::Error::other("invalid interface"))?;
+    let index = unsafe { libc::if_nametoindex(interface.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let protocol = (libc::ETH_P_ALL as u16).to_be();
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            i32::from(protocol),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = protocol;
+    addr.sll_ifindex = index as i32;
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &addr as *const _ as *const libc::sockaddr,
+            std::mem::size_of_val(&addr) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+pub fn poll_inbound_discovery_frame<'a>(
+    raw: &OwnedFd,
+    buf: &'a mut [u8],
+    timeout_ms: i32,
+) -> io::Result<Option<&'a [u8]>> {
+    let mut pfd = libc::pollfd {
+        fd: raw.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if result == 0 || pfd.revents & libc::POLLIN == 0 {
+        return Ok(None);
+    }
+    let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    let mut from_len = std::mem::size_of_val(&from) as libc::socklen_t;
+    let n = unsafe {
+        libc::recvfrom(
+            raw.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+            &mut from as *mut _ as *mut libc::sockaddr,
+            &mut from_len,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if from.sll_pkttype == libc::PACKET_OUTGOING {
+        return Ok(None);
+    }
+    Ok(Some(&buf[..n as usize]))
+}
+
+/// Poll for an inbound L2 discovery frame, reopening the raw socket on transient interface down errors.
+#[cfg(all(target_os = "linux", any(test, feature = "smartlink-diagnostics")))]
+pub fn poll_discovery_with_reopen<'a>(
+    raw: &mut OwnedFd,
+    interface: &str,
+    buf: &'a mut [u8],
+    timeout_ms: i32,
+) -> io::Result<Option<&'a [u8]>> {
+    match poll_inbound_discovery_frame(raw, buf, timeout_ms) {
+        Ok(frame) => Ok(frame),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(code)
+                    if code == libc::ENETDOWN
+                        || code == libc::ENODEV
+                        || code == libc::ENXIO
+                        || code == libc::EINTR
+            ) =>
+        {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if let Ok(reopened) = open_raw_discovery_socket(interface) {
+                *raw = reopened;
+            }
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

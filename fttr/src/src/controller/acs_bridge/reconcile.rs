@@ -17,18 +17,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fttr_api::uci_defaults::acs::{PATH as DEFAULT_ACS_PATH, PORT as DEFAULT_ACS_PORT};
 
 type MatcherKey = (Option<Ipv4Addr>, Ipv4Addr, u8, u16, Ipv4Addr, u16);
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+use crate::net_util::now_secs;
 
 struct Coordinator {
     config: AcsBridgeConfig,

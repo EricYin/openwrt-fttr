@@ -33,11 +33,10 @@ pub(super) fn configure_profile(
     let mut lease = platform.management_lease(id)?;
     let _channel = platform.channel(id, 0)?;
     verify(&mut session, 256, 0, 0x8000, b"HWTC")?;
-    if profile == super::Profile::V152 {
-        super::v152::service::verify_identity(&mut session)?;
-    }
-    if profile == super::Profile::K155 {
-        super::k155::service::verify_identity(&mut session)?;
+    match profile {
+        super::Profile::V152 => verify_equipment_id(&mut session, b"V152", "V152")?,
+        super::Profile::K155 => verify_equipment_id(&mut session, b"K155-11", "K155-11")?,
+        super::Profile::Standard => {}
     }
     // Dispatch is vendor-wide by request. Confirm the live ONU-G vendor before
     // any profile writes; per-model topology still requires validation.
@@ -53,12 +52,7 @@ pub(super) fn configure_profile(
     }
     crate::omci_auth::admit(id, || Ok(()))?;
     let port = platform.resources().onu(id)?.gem_id;
-    super::bridge::configure(
-        &mut session,
-        port,
-        platform.resources().onu(id)?.alloc_id,
-        profile == super::Profile::K155,
-    )?;
+    super::bridge::configure(&mut session, port, platform.resources().onu(id)?.alloc_id)?;
     if profile == super::Profile::V152 {
         super::v152::service::after_bridge(&mut session)?;
     }
@@ -67,5 +61,25 @@ pub(super) fn configure_profile(
     crate::controller::management::bootstrap(&mut session, id, 0x601);
     lease.disarm()?;
     println!("HWTC_LEASE_PERSISTED id={id}");
+    Ok(())
+}
+
+fn verify_equipment_id(
+    session: &mut OmciSession,
+    expected: &[u8],
+    label: &str,
+) -> io::Result<()> {
+    let equipment = session.get(257, 0, 0x8000)?;
+    let bytes = &equipment.payload[3..23];
+    let end = bytes
+        .iter()
+        .position(|b| *b == 0 || *b == 0xff)
+        .unwrap_or(bytes.len());
+    if bytes[..end] != *expected {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{label} identity required"),
+        ));
+    }
     Ok(())
 }

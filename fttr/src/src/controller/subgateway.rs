@@ -10,7 +10,6 @@ use fttr_api::{
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 struct ActiveOnu {
@@ -44,12 +43,7 @@ fn active_onus(engine: &Arc<Mutex<PonEngine>>, services: &States) -> HashMap<Str
         .collect()
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+use crate::net_util::now_secs;
 
 /// List manageable sub-gateways (HL202 MQTT + configured K155 SmartLink).
 /// Reads only live runtime/registry state; no SmartLink RPC is issued here.

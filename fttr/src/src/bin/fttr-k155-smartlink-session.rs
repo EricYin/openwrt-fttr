@@ -1,5 +1,5 @@
 //! Bounded externally supervised SmartLink stream diagnostic; TLS is external.
-use openwrt_fttr::devices::hwtc::k155::smartlink::{
+use openwrt_fttr::smartlink::{
     framing::{FrameReader, Kind},
     parse_mac,
     session::{AddressSession, Event},

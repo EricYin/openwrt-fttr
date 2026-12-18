@@ -733,13 +733,7 @@ impl Controller {
                 },
             );
             let wlan_modes = if d.uses_k155_smartlink() {
-                vec![
-                    "none",
-                    "wpa-psk/wpa2-psk",
-                    "wpa2-psk",
-                    "wpa3-sae",
-                    "wpa2-psk/wpa3-sae",
-                ]
+                crate::devices::smartlink_wlan_modes()
             } else {
                 crate::cwmp::registry::lookup(contract_id)
                     .map(|c| c.wlan_modes())

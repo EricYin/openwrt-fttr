@@ -34,7 +34,7 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(12);
@@ -100,22 +100,16 @@ impl SmartLinkServiceConfig {
         if !self.enabled {
             return Ok(());
         }
-        let iface = self.interface.trim();
-        if iface.is_empty()
-            || iface.len() > 15
-            || !iface
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !crate::net_util::is_valid_iface_name(&self.interface) {
             return Err("smartlink requires a valid network interface name".into());
         }
         if let Some(ip) = self.local_ip {
-            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            if !crate::net_util::is_unicast_ipv4(ip) {
                 return Err("smartlink local_ip must be a valid unicast IPv4 address".into());
             }
         }
         if let Some(mac) = self.local_mac {
-            if mac == [0; 6] || mac[0] & 1 != 0 {
+            if !crate::net_util::is_unicast_mac(mac) {
                 return Err("smartlink local_mac must be a valid unicast MAC address".into());
             }
         }
@@ -130,7 +124,7 @@ impl SmartLinkServiceConfig {
             ("ca", &self.ca_der_path),
             ("key", &self.key_pkcs8_der_path),
         ] {
-            if !valid_credential_path(path) {
+            if !crate::net_util::is_valid_abs_path(path) {
                 return Err(format!(
                     "smartlink {name} credential path is missing or invalid"
                 ));
@@ -138,17 +132,6 @@ impl SmartLinkServiceConfig {
         }
         Ok(())
     }
-}
-
-fn valid_credential_path(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && trimmed.starts_with('/')
-        && !trimmed.contains("..")
-        && !trimmed.contains('\\')
-        && !trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,12 +488,7 @@ impl SmartLinkRpc for RegistryRpcClient {
     }
 }
 
-pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+pub(crate) use crate::net_util::now_secs;
 
 /// Canonical 12-hex uppercase MAC key matching `link_identity::discover`.
 pub fn format_mac_key(mac: &[u8; 6]) -> String {
@@ -730,7 +708,7 @@ pub fn global_view() -> Value {
 mod linux {
     use super::*;
     use crate::smartlink::parse_mac;
-    use crate::smartlink::tls::{open_raw_discovery_socket, poll_inbound_discovery_frame};
+    use crate::smartlink::discovery::{open_raw_discovery_socket, poll_inbound_discovery_frame};
     use std::ffi::CStr;
 
     struct SessionSlotGuard(Arc<AtomicUsize>);
@@ -743,7 +721,7 @@ mod linux {
     fn resolve_interface_mac(interface: &str) -> Option<[u8; 6]> {
         let raw = fs::read_to_string(format!("/sys/class/net/{interface}/address")).ok()?;
         let mac = parse_mac(raw.trim()).ok()?;
-        (mac != [0; 6] && mac[0] & 1 == 0).then_some(mac)
+        crate::net_util::is_unicast_mac(mac).then_some(mac)
     }
 
     fn resolve_interface_ipv4(interface: &str) -> Option<Ipv4Addr> {
@@ -762,7 +740,7 @@ mod linux {
                         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
                         let octets = sin.sin_addr.s_addr.to_ne_bytes();
                         let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
-                        if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
+                        if crate::net_util::is_unicast_ipv4(ip) {
                             found = Some(ip);
                             break;
                         }

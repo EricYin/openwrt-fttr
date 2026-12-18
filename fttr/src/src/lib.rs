@@ -17,6 +17,7 @@ pub mod model;
 #[cfg(feature = "mqtt")]
 pub mod mqtt;
 pub mod mqtt_identity;
+pub(crate) mod net_util;
 /// Optional offload API; implementations live with their hardware platform.
 pub mod npu {
     #[cfg(not(all(

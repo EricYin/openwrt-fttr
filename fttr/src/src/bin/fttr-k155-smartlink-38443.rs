@@ -12,15 +12,15 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use openwrt_fttr::devices::hwtc::k155::smartlink::{
+    use openwrt_fttr::smartlink::{
+        discovery::{open_raw_discovery_socket, poll_discovery_with_reopen},
         hg_discovery_response, parse_discovery_frame, parse_mac,
-        tls::{open_raw_discovery_socket, poll_inbound_discovery_frame},
+        tls::{build_server_config, complete_handshake_until_deadline},
         DISCOVERY_REQUEST,
     };
     use rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-        server::WebPkiClientVerifier,
-        RootCertStore, ServerConfig, ServerConnection,
+        RootCertStore, ServerConnection,
     };
     use std::{
         fs, io,
@@ -66,12 +66,7 @@ mod linux {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(fs::read(&a[7])?))?;
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fs::read(&a[8])?));
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-        let config = Arc::new(
-            ServerConfig::builder()
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(certs, key)?,
-        );
+        let config = build_server_config(certs, key, Arc::new(roots), false)?;
         let listener = TcpListener::bind(SocketAddrV4::new(local, DIAGNOSTIC_TLS_PORT))?;
         listener.set_nonblocking(true)?;
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 38000))?;
@@ -82,26 +77,7 @@ mod linux {
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut buf = [0u8; 2048];
         while Instant::now() < deadline {
-            let polled = match poll_inbound_discovery_frame(&raw, &mut buf, 100) {
-                Ok(frame) => frame,
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(code)
-                            if code == libc::ENETDOWN
-                                || code == libc::ENODEV
-                                || code == libc::ENXIO
-                                || code == libc::EINTR
-                    ) =>
-                {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if let Ok(reopened) = open_raw_discovery_socket(&a[1]) {
-                        raw = reopened;
-                    }
-                    None
-                }
-                Err(err) => return Err(err.into()),
-            };
+            let polled = poll_discovery_with_reopen(&mut raw, &a[1], &mut buf, 100)?;
             if let Some(frame) = polled {
                 if let Some(peer) = parse_discovery_frame(frame, Some(target)) {
                     udp.send_to(&response, SocketAddrV4::new(peer.ip, peer.port))?;
@@ -115,17 +91,7 @@ mod linux {
                     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(8)))?;
                     let mut tls = ServerConnection::new(config.clone())?;
-                    while tls.is_handshaking() {
-                        match tls.complete_io(&mut stream) {
-                            Ok(_) => {}
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                                ) && Instant::now() < deadline => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
+                    complete_handshake_until_deadline(&mut tls, &mut stream, deadline)?;
                     println!("mutual_tls_established");
                     return Ok(ExitOutcome::Success);
                 }

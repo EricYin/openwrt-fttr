@@ -1,4 +1,4 @@
-use super::super::recy::{Outcome, Recy};
+use super::recy::{Outcome, Recy};
 use super::{Duration, Instant, PloamFrame, Session};
 
 const WINDOW: Duration = Duration::from_secs(5);
@@ -55,7 +55,7 @@ impl Attempt {
         match outcome {
             Outcome::Send(raw) => self.queued = Some(raw),
             Outcome::Complete(mac) => {
-                let wan_mac_present = mac != [0; 6] && mac[0] & 1 == 0;
+                let wan_mac_present = crate::net_util::is_unicast_mac(mac);
                 println!("[+] ONU {id} K155 Recy complete: wan_mac_present={wan_mac_present}");
             }
             Outcome::Failed => println!("[-] ONU {id} K155 Recy exhausted V152 retries"),

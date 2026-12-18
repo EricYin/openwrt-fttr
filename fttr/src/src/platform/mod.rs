@@ -12,3 +12,9 @@ pub mod resources;
 pub mod runtime;
 pub(crate) mod status;
 pub mod tianyi_tyfza1;
+#[cfg(any(
+    feature = "platform-h3c-hm2004-du",
+    feature = "platform-fiberhome-an4475-g2",
+    feature = "platform-tianyi-tyfza1"
+))]
+pub(crate) mod ubus_common;

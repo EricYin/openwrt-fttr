@@ -14,8 +14,9 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use openwrt_fttr::devices::hwtc::k155::smartlink::{
+    use openwrt_fttr::smartlink::{
         crc32,
+        discovery::{open_raw_discovery_socket, poll_discovery_with_reopen},
         framing::{Address, Frame, FrameReader},
         hg_discovery_response, parse_discovery_frame, parse_mac,
         session::{
@@ -27,7 +28,7 @@ mod linux {
             rollback_transaction_request, start_transaction_request, AddressSession, Event,
             SmartLinkRpc, WlanConfigurationSummary, WlanWritePlan,
         },
-        tls::{build_server_config, open_raw_discovery_socket, poll_inbound_discovery_frame},
+        tls::{build_server_config, complete_handshake_until_deadline},
         DiscoveryPeer, DISCOVERY_REQUEST,
     };
     use rustls::{
@@ -348,26 +349,7 @@ mod linux {
         let mut bound_peer: Option<DiscoveryPeer> = None;
 
         while Instant::now() < deadline {
-            let polled = match poll_inbound_discovery_frame(&raw, &mut buf, 100) {
-                Ok(frame) => frame,
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(code)
-                            if code == libc::ENETDOWN
-                                || code == libc::ENODEV
-                                || code == libc::ENXIO
-                                || code == libc::EINTR
-                    ) =>
-                {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if let Ok(reopened) = open_raw_discovery_socket(&a[1]) {
-                        raw = reopened;
-                    }
-                    None
-                }
-                Err(err) => return Err(err.into()),
-            };
+            let polled = poll_discovery_with_reopen(&mut raw, &a[1], &mut buf, 100)?;
             if let Some(frame) = polled {
                 if let Some(peer) = parse_discovery_frame(frame, expected_target) {
                     let same_peer = match bound_peer {
@@ -401,17 +383,7 @@ mod linux {
                     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
                     let mut tls = ServerConnection::new(config.clone())?;
-                    while tls.is_handshaking() {
-                        match tls.complete_io(&mut stream) {
-                            Ok(_) => {}
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                                ) && Instant::now() < deadline => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
+                    complete_handshake_until_deadline(&mut tls, &mut stream, deadline)?;
 
                     let peer_certs = tls.peer_certificates().unwrap_or(&[]);
                     let leaf_match = peer_certs
