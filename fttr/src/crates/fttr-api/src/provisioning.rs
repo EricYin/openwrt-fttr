@@ -323,6 +323,7 @@ pub struct WifiOwned {
 wire_enum!(WanStage {
     Waiting => "waiting", Inventory => "inventory", Classifying => "classifying",
     AddingParent => "adding_parent", ChildNames => "child_names", AddingChild => "adding_child",
+    VerifyChild => "verify_child",
     DeleteGuard => "delete_guard", Deleting => "deleting", VerifyDelete => "verify_delete",
     EmptyParent => "empty_parent", DeletingParent => "deleting_parent",
     VerifyParentDelete => "verify_parent_delete", Next => "next", Done => "done",

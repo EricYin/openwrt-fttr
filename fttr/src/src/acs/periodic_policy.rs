@@ -93,11 +93,7 @@ impl Policy {
                 .find(|p| p["name"] == self.root.path(leaf))
                 .and_then(|p| p["value"].as_str())
         };
-        let enabled = match value("PeriodicInformEnable") {
-            Some("true" | "1") => Some(true),
-            Some("false" | "0") => Some(false),
-            _ => None,
-        };
+        let enabled = value("PeriodicInformEnable").and_then(parse_boolean);
         let interval = value("PeriodicInformInterval").and_then(|v| v.parse::<u32>().ok());
         self.observed_enable = enabled;
         self.observed_interval = interval;
@@ -146,7 +142,7 @@ impl Policy {
             Phase::Capability => {
                 let writable = result.rows().into_iter().flatten().any(|p| {
                     p["name"] == self.root.path("PeriodicInformInterval")
-                        && matches!(p["writable"].as_str(), Some("true" | "1"))
+                        && p["writable"].as_str().and_then(parse_boolean) == Some(true)
                 });
                 if !writable {
                     self.stop(
@@ -189,6 +185,16 @@ impl Policy {
             | Phase::Unreachable
             | Phase::Unknown => None,
         }
+    }
+}
+
+fn parse_boolean(value: &str) -> Option<bool> {
+    match value.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        value if value.eq_ignore_ascii_case("true") => Some(true),
+        value if value.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
     }
 }
 

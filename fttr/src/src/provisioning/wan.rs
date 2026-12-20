@@ -162,6 +162,7 @@ pub struct Reconciler {
     prune: bool,
     replacing: BTreeSet<String>,
     parents: BTreeSet<u32>,
+    baseline_connections: BTreeSet<(u32, u32, String)>,
     vlans: BTreeMap<u32, (u32, bool)>,
     priorities: BTreeMap<u32, u32>,
     final_started: bool,
@@ -197,6 +198,7 @@ impl Reconciler {
             prune,
             replacing: BTreeSet::new(),
             parents: BTreeSet::new(),
+            baseline_connections: BTreeSet::new(),
             vlans: BTreeMap::new(),
             priorities: BTreeMap::new(),
             final_started: false,
@@ -379,6 +381,7 @@ impl Reconciler {
                 WanPhase::Inventory
                     | WanPhase::Classifying
                     | WanPhase::ChildNames
+                    | WanPhase::VerifyChild
                     | WanPhase::DeleteGuard
                     | WanPhase::VerifyDelete
                     | WanPhase::EmptyParent
@@ -418,6 +421,7 @@ impl Reconciler {
                             }
                         }
                     }
+                    self.baseline_connections = connections.clone();
                     self.discovery = connections.into_iter().collect();
                     self.discovered.clear();
                     self.discover_next(device);
@@ -499,6 +503,16 @@ impl Reconciler {
                         );
                         return false;
                     };
+                    if self.parents.contains(&n)
+                        && !device.contract().requirements.parent_add_reuses_existing
+                    {
+                        self.fail(
+                            device,
+                            ItemOutcome::Blocked,
+                            "AddObject returned an existing WAN parent; ownership and writes withheld",
+                        );
+                        return false;
+                    }
                     self.parents.insert(n);
                     let id = self.current.as_ref().unwrap().0.clone();
                     let o = self.owned.get_mut(&id).unwrap();
@@ -531,7 +545,18 @@ impl Reconciler {
                                 .ok()
                         })
                         .collect();
-                    if children.len() > 1 {
+                    let reused = device.contract().requirements.parent_add_reuses_existing;
+                    let baseline: BTreeSet<u32> = if reused {
+                        self.baseline_connections
+                            .iter()
+                            .filter(|(p, _, _)| *p == o.parent)
+                            .map(|(_, c, _)| *c)
+                            .collect()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let new_children: Vec<u32> = children.difference(&baseline).copied().collect();
+                    if new_children.len() > 1 {
                         self.fail(
                             device,
                             ItemOutcome::Blocked,
@@ -539,9 +564,18 @@ impl Reconciler {
                         );
                         return false;
                     }
-                    if let Some(n) = children.first() {
+                    if let Some(n) = new_children.first() {
+                        self.baseline_connections.insert((o.parent, *n, ip_kind()));
                         let o = self.owned.get_mut(&id).unwrap();
                         o.connection = *n;
+                        o.state = WanOwnershipState::Ready;
+                        self.remap(device, &id);
+                        self.current = None;
+                        self.stage = WanPhase::Next;
+                    } else if !reused && !children.is_empty() {
+                        let n = *children.first().unwrap();
+                        let o = self.owned.get_mut(&id).unwrap();
+                        o.connection = n;
                         o.state = WanOwnershipState::Ready;
                         self.remap(device, &id);
                         self.current = None;
@@ -571,8 +605,87 @@ impl Reconciler {
                         return false;
                     };
                     let id = self.current.as_ref().unwrap().0.clone();
+                    if device.contract().requirements.parent_add_reuses_existing {
+                        let o = &self.owned[&id];
+                        if self
+                            .baseline_connections
+                            .iter()
+                            .any(|(p, c, _)| *p == o.parent && *c == n)
+                        {
+                            self.fail(
+                                device,
+                                ItemOutcome::Blocked,
+                                "child AddObject returned an existing WAN connection; ownership withheld",
+                            );
+                            return false;
+                        }
+                        self.queue(
+                            device,
+                            "GetParameterNames",
+                            json!({"path":ROOT,"next_level":false}),
+                            WanPhase::VerifyChild,
+                        );
+                        return false;
+                    }
                     let o = self.owned.get_mut(&id).unwrap();
                     o.connection = n;
+                    o.state = WanOwnershipState::Ready;
+                    self.remap(device, &id);
+                    self.current = None;
+                    self.stage = WanPhase::Next;
+                }
+                WanPhase::VerifyChild => {
+                    let id = self.current.as_ref().unwrap().0.clone();
+                    let mut created = BTreeSet::new();
+                    for p in v.result().rows().into_iter().flatten() {
+                        let Some(name) = p["name"].as_str().and_then(|n| n.strip_prefix(ROOT))
+                        else {
+                            continue;
+                        };
+                        let parts: Vec<_> = name.split('.').collect();
+                        if parts.len() >= 3
+                            && matches!(parts[1], "WANIPConnection" | "WANPPPConnection")
+                        {
+                            if let (Ok(parent), Ok(child)) =
+                                (parts[0].parse::<u32>(), parts[2].parse::<u32>())
+                            {
+                                if parent > 0 && child > 0 {
+                                    created.insert((parent, child, parts[1].to_string()));
+                                }
+                            }
+                        }
+                    }
+                    let added: Vec<_> = created
+                        .difference(&self.baseline_connections)
+                        .cloned()
+                        .collect();
+                    if added.len() != 1 {
+                        self.fail(
+                            device,
+                            ItemOutcome::Unknown,
+                            if added.is_empty() {
+                                "child AddObject acknowledged but no new WAN connection appeared"
+                            } else {
+                                "child AddObject produced multiple new WAN connections"
+                            },
+                        );
+                        return false;
+                    }
+                    let (parent, connection, kind) = added.into_iter().next().unwrap();
+                    if kind != "WANIPConnection" {
+                        self.fail(
+                            device,
+                            ItemOutcome::Blocked,
+                            "child AddObject allocated an unexpected WAN connection type",
+                        );
+                        return false;
+                    }
+                    self.baseline_connections
+                        .insert((parent, connection, kind.clone()));
+                    let o = self.owned.get_mut(&id).unwrap();
+                    o.parent = parent;
+                    o.connection = connection;
+                    o.kind = kind;
                     o.state = WanOwnershipState::Ready;
                     self.remap(device, &id);
                     self.current = None;
@@ -676,6 +789,8 @@ impl Reconciler {
                         );
                         return false;
                     }
+                    self.baseline_connections
+                        .remove(&(o.parent, o.connection, o.kind.clone()));
                     if self.replacing.remove(&id) {
                         let baseline = self.parents.clone();
                         let o = self.owned.get_mut(&id).unwrap();
@@ -904,10 +1019,23 @@ impl Reconciler {
                 .filter(|i| i.kind == ItemKind::DeviceService && i.auto_instance.is_some())
                 .filter_map(|i| self.owned.get(&i.id))
                 .collect();
-            let matched = expected.len() == editable.len()
-                && expected.iter().zip(&editable).all(|(a, b)| {
-                    a.parent == b.parent && a.connection == b.connection && a.kind == b.kind
-                });
+            let matched = if device.contract().requirements.explicit_owned_wan {
+                expected.iter().all(|a| {
+                    editable.iter().any(|b| {
+                        a.parent == b.parent && a.connection == b.connection && a.kind == b.kind
+                    })
+                }) && expected.len()
+                    == device
+                        .items
+                        .iter()
+                        .filter(|i| i.kind == ItemKind::DeviceService && i.auto_instance.is_some())
+                        .count()
+            } else {
+                expected.len() == editable.len()
+                    && expected.iter().zip(&editable).all(|(a, b)| {
+                        a.parent == b.parent && a.connection == b.connection && a.kind == b.kind
+                    })
+            };
             self.results.insert("final_inventory".into(),json!({"state":if matched {"verified"} else if self.final_apply {"blocked"} else {"drift"},"reason":if matched {"full WAN inventory matches ordered configuration"} else {"full WAN inventory differs after reconciliation"}}));
             self.stage = WanPhase::Done;
             return;
@@ -945,7 +1073,18 @@ impl Reconciler {
                             same_path(o) && o.service_list.eq_ignore_ascii_case(&old.service_list)
                         })
                     {
-                        self.actions.push_back((id.clone(), false));
+                        let shared =
+                            self.discovered
+                                .iter()
+                                .any(|o| o.parent == old.parent && !same_path(o))
+                                || self.protected_roots.iter().any(|root| {
+                                    root.starts_with(&format!("{ROOT}{}.", old.parent))
+                                });
+                        if device.contract().requirements.exclusive_wan_parent && shared {
+                            self.results.insert(id.clone(), json!({"state":"blocked","reason":"owned WAN shares a parent whose settings may be changed by connection writes"}));
+                        } else {
+                            self.actions.push_back((id.clone(), false));
+                        }
                     } else {
                         self.results.insert(id.clone(), json!({"state":"blocked","reason":"previously owned WAN is absent or no longer matches its recorded ownership; replacement withheld"}));
                     }
@@ -1051,7 +1190,7 @@ impl Reconciler {
             self.owned
                 .extend(previous.into_iter().filter(|(id, _)| !desired.contains(id)));
         }
-        if self.prune {
+        if self.prune && !device.contract().requirements.explicit_owned_wan {
             for (index, o) in editable.iter().enumerate().skip(desired.len()).rev() {
                 let id = format!("surplus_{index}");
                 self.owned.insert(id.clone(), o.clone());
@@ -1338,6 +1477,120 @@ mod tests {
         assert!(r.actions.is_empty());
         assert_eq!(r.results["internet"]["state"], "blocked");
     }
+    #[cfg(feature = "device-cmiot")]
+    #[test]
+    fn p2ng_full_sync_preserves_external_wans_and_allows_shared_parent() {
+        let mut d = device();
+        d.provisioning_adapter = fttr_core::cwmp_ids::CMIOT_P2NG_CIN.into();
+        d.items[0].parameters[0].value = "OTHER".into();
+        let row = |parent, connection| Owned {
+            parent,
+            connection,
+            kind: ip_kind(),
+            state: WanOwnershipState::Ready,
+            service_list: "OTHER".into(),
+            baseline: None,
+        };
+        let mut r = Reconciler::new(&d, BTreeMap::new(), true);
+        r.discovered = vec![row(1, 1), row(2, 1)];
+        r.discover_next(&mut d);
+        assert_eq!(
+            r.actions.iter().cloned().collect::<Vec<_>>(),
+            vec![("internet".into(), false)]
+        );
+        assert!(r.owned.is_empty());
+
+        r.owned.insert("internet".into(), row(2, 1));
+        r.discovered.push(row(2, 2));
+        r.discover_next(&mut d);
+        assert_eq!(
+            r.actions.iter().cloned().collect::<Vec<_>>(),
+            vec![("internet".into(), false)]
+        );
+        assert!(!r.results.contains_key("internet"));
+    }
+    #[cfg(feature = "device-cmiot")]
+    #[test]
+    fn p2ng_creation_reuses_existing_parent_and_verifies_new_child() {
+        let mut d = device();
+        d.provisioning_adapter = fttr_core::cwmp_ids::CMIOT_P2NG_CIN.into();
+        d.items[0].parameters[0].name = format!("{ROOT}1000.WANIPConnection.1.X_CMCC_ServiceList");
+        d.items[0].parameters[0].value = "OTHER".into();
+        let mut r = Reconciler::new(&d, BTreeMap::new(), true);
+        let management = format!("{ROOT}1.WANIPConnection.1.");
+        responses(vec![
+            json!({"busy":false}),
+            json!({"id":1}),
+            ok(json!([{"name": management}])),
+            json!({"id":2}),
+            ok(json!([
+                {"name": format!("{management}X_CMCC_ServiceList"), "value": "TR069"},
+                {"name": format!("{management}X_CMCC_VLANMode"), "value": "2"},
+                {"name": format!("{management}X_CMCC_VLANIDMark"), "value": "3950"},
+            ])),
+            json!({"busy":false}),
+            json!({"id":3}),
+            json!({"state":"completed","result":{"instance_number":"1"}}),
+            json!({"id":4}),
+            ok(json!([{"name": management}])),
+            json!({"id":5}),
+            json!({"state":"completed","result":{"instance_number":"2"}}),
+            json!({"id":6}),
+            ok(json!([{"name": management}, {"name": format!("{ROOT}1.WANIPConnection.2.")}])),
+        ]);
+        for _ in 0..8 {
+            r.tick(&mut d, true, false, true);
+        }
+        assert_eq!(r.owned["internet"].parent, 1);
+        assert_eq!(r.owned["internet"].connection, 2);
+        assert_eq!(r.owned["internet"].state, WanOwnershipState::Ready);
+        assert_eq!(
+            d.items[0].parameters[0].name,
+            format!("{ROOT}1.WANIPConnection.2.X_CMCC_ServiceList")
+        );
+        RPC.with(|r| {
+            let calls = r.borrow().1.clone();
+            assert!(calls.iter().any(|v| {
+                v["method"] == "AddObject"
+                    && v["args"]["object"] == format!("{ROOT}1.WANIPConnection.")
+            }));
+            assert!(calls.iter().all(|v| v["method"] != "SetParameterValues"));
+        });
+    }
+    #[cfg(feature = "device-cmiot")]
+    #[test]
+    fn p2ng_child_add_returning_existing_connection_is_blocked() {
+        let mut d = device();
+        d.provisioning_adapter = fttr_core::cwmp_ids::CMIOT_P2NG_CIN.into();
+        d.items[0].parameters[0].name = format!("{ROOT}1000.WANIPConnection.1.X_CMCC_ServiceList");
+        d.items[0].parameters[0].value = "OTHER".into();
+        let mut r = Reconciler::new(&d, BTreeMap::new(), true);
+        let management = format!("{ROOT}1.WANIPConnection.1.");
+        responses(vec![
+            json!({"busy":false}),
+            json!({"id":1}),
+            ok(json!([{"name": management}])),
+            json!({"id":2}),
+            ok(json!([
+                {"name": format!("{management}X_CMCC_ServiceList"), "value": "TR069"},
+                {"name": format!("{management}X_CMCC_VLANMode"), "value": "2"},
+                {"name": format!("{management}X_CMCC_VLANIDMark"), "value": "3950"},
+            ])),
+            json!({"busy":false}),
+            json!({"id":3}),
+            json!({"state":"completed","result":{"instance_number":"1"}}),
+            json!({"id":4}),
+            ok(json!([{"name": management}])),
+            json!({"id":5}),
+            json!({"state":"completed","result":{"instance_number":"1"}}),
+        ]);
+        for _ in 0..7 {
+            r.tick(&mut d, true, false, true);
+        }
+        assert_eq!(r.results["internet"]["state"], "blocked");
+        assert_eq!(r.owned["internet"].connection, 0);
+        assert!(d.items[0].parameters[0].name.contains(".1000."));
+    }
     #[test]
     #[cfg_attr(not(feature = "device-hwtc"), ignore = "requires HWTC contract")]
     fn auto_creation_uses_returned_parent_and_child_instances() {
@@ -1363,6 +1616,24 @@ mod tests {
             d.items[0].parameters[0].name,
             format!("{ROOT}7.WANIPConnection.3.X_HW_SERVICELIST")
         );
+    }
+    #[test]
+    fn add_parent_returning_existing_instance_never_adopts_it() {
+        let mut d = device();
+        let mut r = Reconciler::new(&d, BTreeMap::new(), true);
+        responses(vec![
+            json!({"busy":false}),
+            json!({"id":1}),
+            ok(json!([{"name":format!("{ROOT}1.")}])),
+            json!({"id":2}),
+            json!({"state":"completed","result":{"instance_number":"1"}}),
+        ]);
+        for _ in 0..3 {
+            r.tick(&mut d, true, false, true);
+        }
+        assert_eq!(r.results["internet"]["state"], "blocked");
+        assert_eq!(r.owned["internet"].parent, 0);
+        assert!(d.items[0].parameters[0].name.contains(".1000."));
     }
     #[cfg(feature = "device-hwtc")]
     #[test]

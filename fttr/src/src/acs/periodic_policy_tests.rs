@@ -87,8 +87,39 @@ fn probe(fixture: &Fixture, root: &str) -> ConnectionRequest {
 }
 
 fn values(fixture: &Fixture, root: &str, enabled: bool, interval: u32) {
+    values_raw(fixture, root, &enabled.to_string(), interval);
+}
+
+fn values_raw(fixture: &Fixture, root: &str, enabled: &str, interval: u32) {
     let request = dispatch(fixture, "GetParameterValues");
     respond(fixture, &request, &format!("<cwmp:GetParameterValuesResponse><ParameterList><ParameterValueStruct><Name>{root}.ManagementServer.PeriodicInformEnable</Name><Value>{enabled}</Value></ParameterValueStruct><ParameterValueStruct><Name>{root}.ManagementServer.PeriodicInformInterval</Name><Value>{interval}</Value></ParameterValueStruct></ParameterList></cwmp:GetParameterValuesResponse>"));
+}
+
+#[test]
+fn periodic_policy_accepts_device_uppercase_boolean_without_writing() {
+    for (enabled, state) in [
+        ("TRUE", "verified"),
+        ("FALSE", "manual_required"),
+        ("invalid", "unsupported"),
+    ] {
+        let fixture = fixture("InternetGatewayDevice");
+        let config = ConnectionRequest {
+            enabled: false,
+            ..Default::default()
+        };
+        poll(&fixture, &config);
+        values_raw(&fixture, "InternetGatewayDevice", enabled, 180);
+        let result = poll(&fixture, &config);
+        assert_eq!(result["state"], state);
+        assert!(fixture
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .values()
+            .all(|task| task.method != "SetParameterValues"));
+    }
 }
 
 fn capability(fixture: &Fixture, root: &str, writable: bool) {

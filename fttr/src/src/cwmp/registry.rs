@@ -43,6 +43,13 @@ mod tests {
             let candidate = candidate.unwrap();
             assert!(!candidate.writes_verified);
             assert!(candidate.requirements.explicit_owned_wan);
+            assert!(!candidate.requirements.exclusive_wan_parent);
+            assert!(candidate.requirements.parent_add_reuses_existing);
+            assert_eq!(candidate.wan.binding.unwrap().name, "X_CMCC_LanInterface");
+            assert!(matches!(
+                candidate.references,
+                Some(super::super::contract::ReferenceEncoding::FullPathsComma)
+            ));
             assert_eq!(
                 candidate.capability_groups.wan,
                 super::super::contract::Support::Supported
@@ -53,7 +60,7 @@ mod tests {
             );
             assert_eq!(
                 candidate.capability_groups.binding,
-                super::super::contract::Support::Unverified
+                super::super::contract::Support::Supported
             );
         } else {
             assert!(candidate.is_err());

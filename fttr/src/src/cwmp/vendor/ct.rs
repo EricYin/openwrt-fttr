@@ -22,6 +22,8 @@ pub const BASE: Contract = Contract {
     references: None,
     requirements: OperationRequirements {
         explicit_owned_wan: false,
+        exclusive_wan_parent: false,
+        parent_add_reuses_existing: false,
         disable_wan_before_write: true,
         settle_seconds: 0,
     },

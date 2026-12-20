@@ -53,6 +53,8 @@ pub const CONTRACT: Contract = Contract {
     },
     requirements: OperationRequirements {
         explicit_owned_wan: false,
+        exclusive_wan_parent: false,
+        parent_add_reuses_existing: false,
         // The management TR069 connection and the business connections share
         // WANConnectionDevice.1; never disable the device as a whole.
         disable_wan_before_write: false,

@@ -571,6 +571,32 @@ mod tests {
             ])
         );
     }
+    #[cfg(feature = "device-cmiot")]
+    #[test]
+    fn p2ng_binding_encoding_uses_full_lan_paths() {
+        use crate::provisioning::model::EndpointRef;
+        let c = super::super::registry::lookup("cmiot-p2ng-cin").unwrap();
+        let objects = WanObjects {
+            parent: 2,
+            connection: 3,
+            kind: ConnectionKind::Ip,
+        };
+        let binding = BindingIntent {
+            endpoints: vec![EndpointRef::Lan(1)],
+        };
+        let mut map = EndpointMap::default();
+        map.0.insert(
+            EndpointRef::Lan(1),
+            "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1".into(),
+        );
+        let plan = compile_binding(&binding, c, &objects, &map).unwrap();
+        assert_eq!(plan.parameters[0].name, "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANIPConnection.3.X_CMCC_LanInterface");
+        assert_eq!(
+            plan.parameters[0].value,
+            "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1"
+        );
+        assert!(compile_binding(&binding, c, &objects, &EndpointMap::default()).is_err());
+    }
     #[cfg(feature = "device-hwtc")]
     #[test]
     fn v152_binding_switches_use_actual_instances_and_clear_unselected_ports() {

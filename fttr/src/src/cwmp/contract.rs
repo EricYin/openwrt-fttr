@@ -62,6 +62,11 @@ pub struct OperationRequirements {
     pub settle_seconds: u64,
     /// Allow explicit provisioning of owned WANs, but never automatic writes.
     pub explicit_owned_wan: bool,
+    /// Connection-local writes also mutate parent-wide settings on this model.
+    pub exclusive_wan_parent: bool,
+    /// AddObject on WANConnectionDevice is a no-op and may return an existing
+    /// parent; the following WANIPConnection AddObject allocates the new slot.
+    pub parent_add_reuses_existing: bool,
 }
 impl Field {
     pub fn path(self, parent: &str, connection: &str) -> String {

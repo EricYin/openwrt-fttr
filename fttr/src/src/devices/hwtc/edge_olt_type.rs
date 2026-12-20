@@ -97,9 +97,7 @@ fn parse_readback(payload: &[u8]) -> io::Result<(u8, u32)> {
 mod tests {
     use super::*;
     use crate::pon_engine::omci::{
-        messages::RequestBody,
-        session::OmciTransport,
-        wire::BaselineFrame,
+        messages::RequestBody, session::OmciTransport, wire::BaselineFrame,
     };
     use std::collections::VecDeque;
 
