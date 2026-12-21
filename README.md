@@ -6,7 +6,6 @@
 ## 仓库结构
 
 - `h3c-fmcs/`：内核驱动、FPGA 初始化、PLOAM/OMCI/GEM 通道及驱动测试。
-- `h3c-fmcs-firmware/`：H3C HM2004-DU Micro-OLT FPGA 固件包（`FTTR_TOP.sbit`）。
 - `fiberhome-fsl/`：FiberHome AN4475-G2 FSL 内核驱动，经独占 SPI 通道提供有界收发（FSL 协议与光控策略在 `fttr/` 用户态实现）。
 - `tyfza1-cane-fpga/`：Tianyi TYFZA1 Cane 2.5G FTTR FPGA 内核驱动（MDIO Clause-22 寄存器透传、DW-SPI0 bitstream 加载、GPIO reset/状态控制、nvmem 校表回读），依赖 `TARGET_rtl9617c`；GPON/SerDes/光控策略全部在 `fttr/` 用户态实现。
 - `fttr/`：Rust FTTR 控制器 `fttrd`、CLI 工具 `fttrctl`、多厂商设备适配与可裁剪 ACS（用户态源码位于 `fttr/src/src/`）。
@@ -36,6 +35,8 @@ make package/feeds/fttr/openwrt-fttr/compile V=s
 ```
 
 默认配置随目标平台自动选择：`TARGET_rtl9617c` 默认选 TYFZA1；`TARGET_airoha_an7581` 按设备 profile（`TARGET_DEVICE_*` 符号）在 H3C 与 FiberHome 之间二选一。三个后端由 `choice` 互斥，`make menuconfig` 中表现为一个 `=y`、其余 `=n`：
+
+HM2004-DU 运行时需要自行合法获取 FPGA 固件，并将其放置于设备的 `/lib/firmware/FTTR_TOP.sbit`；本仓库不提供该固件。
 
 ``` sh
 # TYFZA1 目标（rtl9617c）
