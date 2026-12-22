@@ -41,7 +41,7 @@ pub(super) fn get() -> io::Result<CalibrationInfo> {
     let source = candidate
         .as_ref()
         .map(|s| s.version.source)
-        .unwrap_or(CalibrationSource::Builtin);
+        .unwrap_or(CalibrationSource::Firmware);
     let bytes = candidate
         .as_ref()
         .map(|s| s.bytes.as_slice())
@@ -49,7 +49,6 @@ pub(super) fn get() -> io::Result<CalibrationInfo> {
     let path = match source {
         CalibrationSource::Factory => "Factory partition (offset 0x2200)",
         CalibrationSource::Firmware => PATH,
-        CalibrationSource::Builtin => "Builtin historical fallback",
     };
     Ok(CalibrationInfo {
         state: Some(state),
@@ -91,10 +90,8 @@ fn save_at(data: &str, path: &std::path::Path) -> io::Result<CalibrationSaved> {
         return Err(io::Error::other("Invalid calibration length"));
     }
     let bytes = STANDARD.decode(data).map_err(io::Error::other)?;
-    if !matches!(bytes.len(), 56 | 288) {
-        return Err(io::Error::other(
-            "Calibration payload must be 56 or 288 bytes",
-        ));
+    if bytes.len() != 288 {
+        return Err(io::Error::other("Calibration payload must be 288 bytes"));
     }
     optical_calibration::Snapshot::parse(&bytes, CalibrationSource::Firmware)?;
     let parent = path
@@ -135,8 +132,10 @@ mod tests {
             std::env::temp_dir().join(format!("fttr-calibration-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("calibration.bin");
-        for length in [56, 288] {
-            let bytes = bosa::DEFAULT_UX3326_CALIBRATION_DATA[..length].to_vec();
+        let mut sample = [0u8; 288];
+        sample[0] = 1;
+        for length in [288] {
+            let bytes = sample[..length].to_vec();
             let reply = save_at(&STANDARD.encode(&bytes), &path).unwrap();
             assert_eq!(reply.sha256, hash(&bytes));
             assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -145,6 +144,7 @@ mod tests {
         for input in [
             "invalid-base64".to_owned(),
             STANDARD.encode([0; 57]),
+            STANDARD.encode([1; 56]),
             STANDARD.encode([0; 289]),
         ] {
             assert!(save_at(&input, &path).is_err());
@@ -152,21 +152,13 @@ mod tests {
         }
         let temporary = directory.join(format!("calibration.bin.{}.tmp", std::process::id()));
         fs::write(&temporary, b"existing temporary data").unwrap();
-        assert!(save_at(
-            &STANDARD.encode(bosa::DEFAULT_UX3326_CALIBRATION_DATA),
-            &path
-        )
-        .is_err());
+        assert!(save_at(&STANDARD.encode(sample), &path).is_err());
         assert_eq!(fs::read(&temporary).unwrap(), b"existing temporary data");
         assert_eq!(fs::read(&path).unwrap(), expected);
         fs::remove_file(&temporary).unwrap();
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(save_at(
-            &STANDARD.encode(bosa::DEFAULT_UX3326_CALIBRATION_DATA),
-            &path
-        )
-        .is_err());
+        assert!(save_at(&STANDARD.encode(sample), &path).is_err());
         assert!(!temporary.exists());
         assert!(path.is_dir());
         fs::remove_dir_all(directory).unwrap();

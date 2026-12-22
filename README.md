@@ -76,7 +76,7 @@ make package/luci-app-fttr/compile V=s
 
 - **HM2004-DU**：使用 [AN75XX-factory](https://github.com/qwe-qaq/AN75XX-factory) 从原厂备份导入后导出 1MB `factory` 分区刷入，或导出校准数据后在本插件校准页上传应用。
 - **AN4475-G2**：使用 [AN75XX-factory](https://github.com/qwe-qaq/AN75XX-factory) 从原厂备份导入后导出 2MB `factory` 分区刷入。
-- **TYFZA1**：校表来自 DTS nvmem cell `bosa_olt_calibration`（`ubi_factory+0x4800`），用户态按 XOR 校验格式自动加载；支持 `UX3326S` / `GN25L99` / `TSO40201` 三种 BOSA 芯片。校表缺失时回退到内置 UX3326S 默认表（强制 `reg 0x04 = 0`）。
+- **TYFZA1**：校表来自 DTS nvmem cell `bosa_olt_calibration`（`ubi_factory+0x4800`），用户态按 XOR 校验格式自动加载；支持 `UX3326S` / `GN25L99` / `TSO40201` 三种 BOSA 芯片。校表缺失时报告错误，不使用内置默认表。
 
 ---
 

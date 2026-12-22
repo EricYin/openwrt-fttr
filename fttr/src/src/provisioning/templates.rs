@@ -1493,7 +1493,7 @@ mod tests {
             super::compile("config optical 'optical'\n option fec_enabled '0'\n").unwrap();
         let enabled = super::compile("config optical 'optical'\n option fec_enabled '1'\n option downstream_tx_enabled '0'\n").unwrap();
         assert_eq!(disabled.revision, enabled.revision);
-        for source in ["auto", "factory", "firmware", "builtin"] {
+        for source in ["auto", "factory", "firmware"] {
             let selected = super::compile(&format!(
                 "config calibration 'calibration'\n option source '{source}'\n"
             ))

@@ -1,5 +1,5 @@
 //! HM2004-DU UX3326 calibration snapshots. See EVIDENCE/HM2004-DU-STOCK-TX-CONTROL.md.
-use super::fmcs::{self as bosa, BosaCalibration, DEFAULT_UX3326_CALIBRATION_DATA};
+use super::fmcs::{self as bosa, BosaCalibration};
 use fttr_api::{
     CalibrationMode, CalibrationSource, CalibrationState, CalibrationVersion,
     TemperatureCompensationStatus,
@@ -25,22 +25,13 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn parse(bytes: &[u8], source: CalibrationSource) -> io::Result<Self> {
-        if !matches!(bytes.len(), 56 | 288)
-            || bytes.iter().all(|&v| v == 0)
-            || bytes.iter().all(|&v| v == 255)
-        {
+        if bytes.len() != 288 || bytes.iter().all(|&v| v == 0) || bytes.iter().all(|&v| v == 255) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "calibration must contain non-blank 56 or 288 byte data",
+                "calibration must contain non-blank 288 byte data",
             ));
         }
-        let supplemented = bytes.len() == 56;
-        let mut effective = DEFAULT_UX3326_CALIBRATION_DATA;
-        effective[..bytes.len()].copy_from_slice(bytes);
-        // A register-only file cannot authorize a historical temperature table.
-        if supplemented {
-            effective[0x60] = 0;
-        }
+        let effective: [u8; 288] = bytes.try_into().unwrap();
         if effective[0x60] > 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -65,7 +56,6 @@ impl Snapshot {
                 raw_sha256: hash(bytes),
                 effective_sha256: hash(&effective),
                 size: bytes.len() as u32,
-                supplemented,
                 temperature_compensation_enabled: effective[0x60] == 1,
             },
         })
@@ -123,15 +113,13 @@ pub fn select(
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Factory calibration not found"))
             .and_then(|b| Snapshot::parse(b, source)),
         CalibrationSource::Firmware => Snapshot::parse(firmware, source),
-        CalibrationSource::Builtin => Snapshot::parse(&DEFAULT_UX3326_CALIBRATION_DATA, source),
     };
     match mode {
         CalibrationMode::Factory => parse(CalibrationSource::Factory),
         CalibrationMode::Firmware => parse(CalibrationSource::Firmware),
-        CalibrationMode::Builtin => parse(CalibrationSource::Builtin),
-        CalibrationMode::Auto => parse(CalibrationSource::Factory)
-            .or_else(|_| parse(CalibrationSource::Firmware))
-            .or_else(|_| parse(CalibrationSource::Builtin)),
+        CalibrationMode::Auto => {
+            parse(CalibrationSource::Factory).or_else(|_| parse(CalibrationSource::Firmware))
+        }
     }
 }
 
@@ -173,9 +161,7 @@ impl Runtime {
                 if let Some(candidate) = candidate {
                     self.compensation = TemperatureCompensationStatus {
                         enabled: candidate.version.temperature_compensation_enabled,
-                        reason: if candidate.version.supplemented {
-                            "partial_calibration"
-                        } else if !candidate.version.temperature_compensation_enabled {
+                        reason: if !candidate.version.temperature_compensation_enabled {
                             "table_disabled"
                         } else {
                             "awaiting_first_check"
@@ -422,8 +408,20 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    fn test_bytes() -> [u8; 288] {
+        let mut bytes = [0; 288];
+        for offset in [0x40, 0x42, 0x46, 0x48, 0x4c, 0x4e, 0x52, 0x54, 0x58, 0x5a] {
+            bytes[offset..offset + 2].copy_from_slice(&256u16.to_be_bytes());
+        }
+        bytes[0x44..0x46].copy_from_slice(&(-7680i16).to_be_bytes());
+        bytes[0x60] = 1;
+        for pair in bytes[0x70..0x118].chunks_exact_mut(2) {
+            pair.copy_from_slice(&266u16.to_be_bytes());
+        }
+        bytes
+    }
     fn stock() -> Snapshot {
-        Snapshot::parse(&DEFAULT_UX3326_CALIBRATION_DATA, CalibrationSource::Builtin).unwrap()
+        Snapshot::parse(&test_bytes(), CalibrationSource::Firmware).unwrap()
     }
     #[derive(Default)]
     struct FakeIo {
@@ -537,11 +535,7 @@ mod tests {
         task.poll_runtime(&mut runtime, now + Duration::from_secs(121), true, &mut hw)
             .unwrap();
         assert_eq!(hw.reads, reads);
-        let partial = Snapshot::parse(&stock().bytes[..56], CalibrationSource::Firmware).unwrap();
-        runtime.transition(Some(partial), |_| Ok(())).unwrap();
-        task.poll_runtime(&mut runtime, now, true, &mut hw).unwrap();
-        assert_eq!(hw.reads, reads);
-        assert_eq!(runtime.compensation.reason, "partial_calibration");
+        assert!(Snapshot::parse(&stock().bytes[..56], CalibrationSource::Firmware).is_err());
     }
     #[test]
     fn read_failures_and_out_of_range_skip_but_partial_writes_require_reset() {
@@ -552,8 +546,8 @@ mod tests {
             let mut hw = FakeIo::warm();
             hw.fail_read = failure;
             if failure.is_none() {
-                hw.registers.insert(0x2e, 0);
-                hw.registers.insert(0x2f, 0);
+                hw.registers.insert(0x2e, 0xff);
+                hw.registers.insert(0x2f, 0xff);
             }
             task.poll_runtime(&mut runtime, Instant::now(), true, &mut hw)
                 .unwrap();
@@ -606,7 +600,7 @@ mod tests {
     }
     #[test]
     fn explicit_source_does_not_fall_back_and_auto_preserves_priority() {
-        let stock = DEFAULT_UX3326_CALIBRATION_DATA;
+        let stock = test_bytes();
         let mut upload = stock;
         upload[6] += 1;
         assert_eq!(
@@ -624,17 +618,14 @@ mod tests {
         );
         assert!(select(CalibrationMode::Factory, None, &upload).is_err());
         assert!(select(CalibrationMode::Firmware, Some(&stock), &[0; 288]).is_err());
-        let partial = select(CalibrationMode::Firmware, None, &stock[..56]).unwrap();
-        assert!(partial.version.supplemented);
-        assert!(!partial.version.temperature_compensation_enabled);
-        assert_ne!(partial.version.raw_sha256, partial.version.effective_sha256);
+        assert!(select(CalibrationMode::Firmware, None, &stock[..56]).is_err());
+        assert!(select(CalibrationMode::Auto, None, &[]).is_err());
     }
     #[test]
     fn stock_temperature_target_and_invalid_tables() {
-        let stock =
-            Snapshot::parse(&DEFAULT_UX3326_CALIBRATION_DATA, CalibrationSource::Builtin).unwrap();
+        let stock = stock();
         assert_eq!(stock.target(0x5980).unwrap(), Some((49, 266)));
-        assert_eq!(stock.target(0).unwrap(), None);
+        assert_eq!(stock.target(0).unwrap(), Some((5, 266)));
         let mut invalid = stock.bytes;
         invalid[0x70] = 4;
         assert!(Snapshot::parse(&invalid, CalibrationSource::Firmware).is_err());

@@ -274,15 +274,17 @@ mod tests {
             super::parse_calibration_mode("").unwrap(),
             CalibrationMode::Auto
         );
-        for source in ["auto", "factory", "firmware", "builtin"] {
+        for source in ["auto", "factory", "firmware"] {
             let text = format!("config calibration 'calibration'\n option source '{source}'\nconfig optical 'optical'\n option enabled '0'\n");
             assert!(super::parse_calibration_mode(&text).is_ok());
             assert!(!super::parse_settings(&text).unwrap().enabled);
         }
-        assert!(super::parse_calibration_mode(
-            "config calibration 'calibration'\n option source 'other'"
-        )
-        .is_err());
+        for source in ["builtin", "other"] {
+            assert!(super::parse_calibration_mode(&format!(
+                "config calibration 'calibration'\n option source '{source}'"
+            ))
+            .is_err());
+        }
         assert!(super::parse_calibration_mode(
             "config calibration 'calibration'\n option source 'auto'\n option source 'factory'"
         )

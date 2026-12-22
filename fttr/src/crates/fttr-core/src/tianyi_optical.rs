@@ -64,9 +64,6 @@ const CAL_FILE_CANDIDATES: &[&str] = &[
     "/tmp/rtkoltbosa_k.bin",
 ];
 
-// Verified 56-byte UX3326S fallback calibration table (regs 0x00..=0x37).
-compile_error!("Historical calibration data removed; use a current revision with operator-provided calibration");
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Ux3326sRawDdm {
     pub bias_raw: u16,
@@ -173,7 +170,6 @@ pub struct CalibrationBlob {
     pub i2c_addr: u8,
     pub registers: Vec<u8>,
     pub ddm_cal: Option<DdmCalibration>,
-    pub is_fallback: bool,
 }
 
 impl CalibrationBlob {
@@ -368,7 +364,6 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
                     i2c_addr,
                     registers,
                     ddm_cal,
-                    is_fallback: false,
                 });
             }
         }
@@ -385,23 +380,14 @@ pub fn load_factory_calibration() -> io::Result<CalibrationBlob> {
                     i2c_addr,
                     registers,
                     ddm_cal,
-                    is_fallback: false,
                 });
             }
         }
     }
-    // 3. Verified built-in default calibration registers (forces reg 0x04 = 0).
-    let mut registers = UX3326S_DEFAULT_CAL;
-    registers[0x04] = 0x00;
-    Ok(CalibrationBlob {
-        source: "builtin:ux3326s-default".into(),
-        raw: registers.to_vec(),
-        chip_type: CHIP_TYPE_UX3326,
-        i2c_addr: UX3326S_ADDR_WRITE as u8,
-        registers: registers.to_vec(),
-        ddm_cal: None,
-        is_fallback: true,
-    })
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no valid OLT BOSA calibration found",
+    ))
 }
 
 pub fn load_calibration_file(path: &Path, offset: u64) -> io::Result<CalibrationBlob> {
@@ -419,7 +405,6 @@ pub fn load_calibration_file(path: &Path, offset: u64) -> io::Result<Calibration
         i2c_addr,
         registers,
         ddm_cal,
-        is_fallback: false,
     })
 }
 
@@ -614,12 +599,7 @@ pub fn write_calibration_register<B: CaneBus>(
     idx: usize,
     byte: u8,
 ) -> io::Result<()> {
-    let val = if blob.is_fallback && idx == 0x04 {
-        0x00
-    } else {
-        byte
-    };
-    bosa_write_reg_at(olt, blob.i2c_addr, idx as u8, val)
+    bosa_write_reg_at(olt, blob.i2c_addr, idx as u8, byte)
 }
 
 pub fn record_calibration_applied(blob: &CalibrationBlob) -> NativeCalibrationApplication {
@@ -645,7 +625,7 @@ pub fn record_calibration_applied(blob: &CalibrationBlob) -> NativeCalibrationAp
                 .min(u32::MAX as u64) as u32,
         ),
         register_writes: blob.registers.len() as u32,
-        live_signature_verified: !blob.is_fallback,
+        live_signature_verified: true,
         error: None,
     };
     if let Ok(mut state) = application_state().lock() {
@@ -666,7 +646,7 @@ pub fn record_calibration_error(error: &io::Error) {
 /// Programs a validated calibration register slice into the OLT BOSA driver IC:
 /// - `GN25L99` (`0x0a`): direct 128-byte write (`0x00..=0x7f`), no UX3326 unlock.
 /// - `TSO40201` (`0x14`): direct 96-byte write (`0x00..=0x5f`), no UX3326 unlock.
-/// - `UX3326`/`UX3326S` (`0x01`/fallback): password unlock + page 0 + 56-byte write.
+/// - `UX3326`/`UX3326S` (`0x01`): password unlock + page 0 + 56-byte write.
 pub fn program_calibration<B: CaneBus>(
     olt: &mut CaneOlt<B>,
     blob: &CalibrationBlob,
@@ -734,11 +714,7 @@ pub fn info() -> NativeCalibrationInfo {
     let factory_table = match &factory {
         Ok(blob) => NativeCalibrationTable {
             source: blob.source.clone(),
-            offset: if blob.is_fallback {
-                0
-            } else {
-                CAL_REG_OFFSET as u32
-            },
+            offset: CAL_REG_OFFSET as u32,
             size: blob.raw.len() as u32,
             payload_bytes: blob.registers.len() as u32,
             chip_id: Some(blob.chip_type),
@@ -1102,11 +1078,11 @@ mod tests {
     #[test]
     fn calibration_blob_xor_checksum_validates_and_rejects_corruption() {
         let mut blob = vec![0u8; CAL_GN25L99_BLOB_BYTES];
-        blob[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].copy_from_slice(&UX3326S_DEFAULT_CAL);
+        blob[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].fill(0x12);
         sign_blob(&mut blob);
 
         let parsed = validate_calibration_blob(&blob).unwrap();
-        assert_eq!(parsed, UX3326S_DEFAULT_CAL);
+        assert_eq!(parsed, [0x12; CAL_REG_COUNT]);
 
         blob[CAL_REG_OFFSET + 5] ^= 0x01;
         assert!(validate_calibration_blob(&blob).is_err());
@@ -1118,18 +1094,29 @@ mod tests {
     #[test]
     fn ux3326_588_byte_and_factory_ff_padded_blobs_validate_and_program_at_0xc6() {
         let _guard = lock_global_bosa_test();
-        let cal = DdmCalibration::default();
+        let cal = DdmCalibration {
+            tx_slope: 0x0123,
+            tx_offset: 0,
+            rx_slope: 0x0100,
+            rx_offset: 0,
+            temp_slope: 0x0124,
+            temp_offset: -1000,
+            bias_slope: 0x0125,
+            bias_offset: 0,
+            vcc_slope: 0x0126,
+            vcc_offset: 0,
+        };
         let mut raw = make_signed_blob(CHIP_TYPE_UX3326, 0xc6, cal);
         assert_eq!(raw.len(), 588);
         assert_eq!(&raw[0..2], &[0x02, 0x4c]);
-        raw[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].copy_from_slice(&UX3326S_DEFAULT_CAL);
+        raw[CAL_REG_OFFSET..CAL_REG_OFFSET + CAL_REG_COUNT].fill(0x12);
         sign_blob(&mut raw);
 
         // Standalone 588-byte /var/config/rtkoltbosa_k.bin validates cleanly.
         let (chip_type, i2c_addr, regs) = validate_calibration_blob_full(&raw).unwrap();
         assert_eq!(chip_type, CHIP_TYPE_UX3326);
         assert_eq!(i2c_addr, 0xc6);
-        assert_eq!(regs, UX3326S_DEFAULT_CAL);
+        assert_eq!(regs, [0x12; CAL_REG_COUNT]);
 
         // 1024-byte factory@0x4800 cell with 436 trailing 0xff padding bytes also validates
         // (regression check: fixed 661-byte XOR previously included 73 odd 0xff bytes).
@@ -1139,7 +1126,7 @@ mod tests {
             validate_calibration_blob_full(&factory_cell).unwrap();
         assert_eq!(padded_chip, CHIP_TYPE_UX3326);
         assert_eq!(padded_addr, 0xc6);
-        assert_eq!(padded_regs, UX3326S_DEFAULT_CAL);
+        assert_eq!(padded_regs, [0x12; CAL_REG_COUNT]);
 
         // Truncated 587-byte file must be rejected.
         assert!(validate_calibration_blob_full(&raw[..587]).is_err());
@@ -1153,13 +1140,12 @@ mod tests {
             i2c_addr: padded_addr,
             registers: padded_regs,
             ddm_cal: Some(cal),
-            is_fallback: false,
         };
         let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
         assert_eq!(receipt.register_writes, 56);
         assert_eq!(olt.bus().i2c_regs[0x7b], 0x66);
-        assert_eq!(olt.bus().i2c_regs[0x00], UX3326S_DEFAULT_CAL[0]);
-        assert_eq!(olt.bus().i2c_regs[0x37], UX3326S_DEFAULT_CAL[55]);
+        assert_eq!(olt.bus().i2c_regs[0x00], 0x12);
+        assert_eq!(olt.bus().i2c_regs[0x37], 0x12);
     }
 
     #[test]
@@ -1204,31 +1190,30 @@ mod tests {
         let mut olt = CaneOlt::new(I2cMock::new());
         let blob = CalibrationBlob {
             source: "test".into(),
-            raw: UX3326S_DEFAULT_CAL.to_vec(),
+            raw: vec![0x12; CAL_REG_COUNT],
             chip_type: CHIP_TYPE_UX3326,
             i2c_addr: UX3326S_ADDR_WRITE as u8,
-            registers: UX3326S_DEFAULT_CAL.to_vec(),
+            registers: vec![0x12; CAL_REG_COUNT],
             ddm_cal: None,
-            is_fallback: true,
         };
         let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
         assert!(receipt.applied);
         assert_eq!(receipt.register_writes, 56);
         assert_eq!(olt.bus().i2c_regs[0x7b], 0x66);
         assert_eq!(olt.bus().i2c_regs[0x7e], 0xaa);
-        assert_eq!(olt.bus().i2c_regs[0x00], 0x0d);
-        assert_eq!(olt.bus().i2c_regs[0x37], 0x20);
+        assert_eq!(olt.bus().i2c_regs[0x00], 0x12);
+        assert_eq!(olt.bus().i2c_regs[0x37], 0x12);
 
         // UX3326S ADC register map: 0x2e=temp, 0x30=vcc, 0x32=bias, 0x34=tx_power.
         olt.bus_mut().i2c_regs[0x2e] = 0x26;
         olt.bus_mut().i2c_regs[0x2f] = 0x80;
         let ddm = read_raw_ddm(&mut olt).unwrap();
         assert_eq!(ddm.temp_raw, 0x2680);
-        assert_eq!(ddm.vcc_raw, 0x2401);
-        assert_eq!(ddm.bias_raw, 0x0299);
-        assert_eq!(ddm.tx_power_raw, 0x0372);
+        assert_eq!(ddm.vcc_raw, 0x1212);
+        assert_eq!(ddm.bias_raw, 0x1212);
+        assert_eq!(ddm.tx_power_raw, 0x1212);
 
-        // Fallback calibration has no DDMI header, so floats stay None honestly.
+        // This synthetic calibration has no DDMI header, so floats stay unavailable.
         let (values, ev) = snapshot_ddm_evidence();
         assert_eq!(values, [None, None, None, None]);
         assert_eq!(
@@ -1274,7 +1259,6 @@ mod tests {
             i2c_addr,
             registers: regs,
             ddm_cal: Some(parsed_cal),
-            is_fallback: false,
         };
         let receipt = program_calibration(&mut olt, &blob, || Ok(())).unwrap();
         assert_eq!(receipt.register_writes, 128);
@@ -1457,7 +1441,6 @@ mod tests {
             i2c_addr: 0xd0,
             registers: vec![0u8; GN25L99_REG_COUNT],
             ddm_cal: None,
-            is_fallback: false,
         };
         let _ = record_calibration_applied(&gn_blob);
         assert_eq!(
@@ -1472,7 +1455,6 @@ mod tests {
             i2c_addr: 0xc6,
             registers: vec![0u8; CAL_REG_COUNT],
             ddm_cal: None,
-            is_fallback: false,
         };
         let _ = record_calibration_applied(&ux_blob);
         assert_eq!(
