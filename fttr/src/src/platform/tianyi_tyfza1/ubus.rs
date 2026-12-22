@@ -68,6 +68,15 @@ impl Handlers {
         Ok(self.optics.platform.info())
     }
 
+    fn get_fpga_firmware(&self, _: EmptyRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn select_fpga_firmware(&self, _: FpgaFirmwareSelectRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn apply_fpga_firmware(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        Err(4)
+    }
     fn fpga_diagnostic(&self, request: FpgaDiagnosticRequest) -> Result<FpgaDiagnosticReply, i32> {
         match runtime::fpga_diagnostic_snapshot(
             &request,

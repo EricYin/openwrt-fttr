@@ -7,7 +7,6 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/platform_device.h>
-#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/machine.h>
 #include <linux/delay.h>
@@ -15,6 +14,7 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/io.h>
+#include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/mod_devicetable.h>
@@ -148,8 +148,40 @@ static int fmcs_dev_open(struct inode *inode, struct file *file)
 	return file->private_data ? 0 : -ENODEV;
 }
 
+static void fmcs_fpga_fail(struct fmcs_priv *priv, int ret)
+{
+	if (priv->gpiod_enable)
+		gpiod_set_value_cansleep(priv->gpiod_enable, 0);
+	priv->fpga_error = ret;
+	priv->fpga_sha256_valid = false;
+	memset(priv->fpga_sha256, 0, sizeof(priv->fpga_sha256));
+	atomic_set(&priv->fpga_source, FMCS_FPGA_SOURCE_NONE);
+	atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_FAILED);
+}
+
+static void fmcs_fpga_stream_release_locked(struct fmcs_priv *priv)
+{
+	kfree(priv->fpga_stream_buf);
+	priv->fpga_stream_buf = NULL;
+	priv->fpga_stream_owner = NULL;
+	priv->fpga_stream_source = FMCS_FPGA_SOURCE_NONE;
+	priv->fpga_stream_bytes = 0;
+}
+
 static int fmcs_dev_release(struct inode *inode, struct file *file)
 {
+	struct fmcs_priv *priv = file->private_data;
+
+	if (!priv)
+		return 0;
+
+	mutex_lock(&priv->lock);
+	if (priv->fpga_stream_owner == file) {
+		dev_warn(priv->dev, "FPGA bitstream stream owner closed before finish; aborting\n");
+		fmcs_fpga_fail(priv, -ECONNABORTED);
+		fmcs_fpga_stream_release_locked(priv);
+	}
+	mutex_unlock(&priv->lock);
 	return 0;
 }
 
@@ -164,7 +196,9 @@ static long fmcs_dev_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	if (!priv)
 		return -ENODEV;
 
-	if (cmd != FMCS_IOC_GET_FPGA_STATUS && cmd != FMCS_IOC_SET_CARRIER) {
+	if (cmd != FMCS_IOC_GET_FPGA_STATUS && cmd != FMCS_IOC_SET_CARRIER &&
+	    cmd != FMCS_IOC_FPGA_BEGIN && cmd != FMCS_IOC_FPGA_WRITE &&
+	    cmd != FMCS_IOC_FPGA_FINISH && cmd != FMCS_IOC_FPGA_ABORT) {
 		int st = atomic_read(&priv->fpga_status);
 		if (st != FMCS_FPGA_STATUS_READY && st != FMCS_FPGA_STATUS_FAILED)
 			return -EBUSY;
@@ -259,6 +293,36 @@ static long fmcs_dev_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		ret = fmcs_spi_send_ploam(priv, msg.data, msg.len);
 		break;
 	}
+	case FMCS_IOC_FPGA_BEGIN: {
+		struct fmcs_fpga_stream_begin req;
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = fmcs_fpga_stream_begin(priv, file, req.source);
+		break;
+	}
+	case FMCS_IOC_FPGA_WRITE: {
+		struct fmcs_fpga_stream_write req;
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = fmcs_fpga_stream_write(priv, file, &req);
+		break;
+	}
+	case FMCS_IOC_FPGA_FINISH: {
+		struct fmcs_fpga_stream_finish req;
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = fmcs_fpga_stream_finish(priv, file, req.sha256);
+		break;
+	}
+	case FMCS_IOC_FPGA_ABORT:
+		ret = fmcs_fpga_stream_abort(priv, file);
+		break;
 	case FMCS_IOC_SET_CARRIER: {
 		struct fmcs_carrier_req req;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
@@ -310,45 +374,15 @@ static struct gpiod_lookup_table hm2004_fpga_gpios = {
 	},
 };
 
-static int fmcs_load_fpga_bitstream(struct fmcs_priv *priv, const char *fw_name)
+static bool fmcs_fpga_gpios_valid(struct fmcs_priv *priv)
 {
-	const struct firmware *fw;
-	size_t i;
-	int bit;
+	return priv->gpiod_clk && priv->gpiod_data && priv->gpiod_config &&
+	       priv->gpiod_enable && priv->gpiod_init && priv->gpiod_done;
+}
+
+static int fmcs_fpga_reset_and_init(struct fmcs_priv *priv)
+{
 	int ret;
-
-	if (!priv->gpiod_clk || !priv->gpiod_data || !priv->gpiod_config ||
-	    !priv->gpiod_enable || !priv->gpiod_init || !priv->gpiod_done) {
-		dev_warn(priv->dev, "FPGA programming GPIOs not configured\n");
-		atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_FAILED);
-		priv->fpga_error = -ENODEV;
-		return -ENODEV;
-	}
-
-	/* Serialize the transition with all existing SPI operations. */
-	mutex_lock(&priv->ploam_rx_lock);
-	mutex_lock(&priv->lock);
-	if (atomic_xchg(&priv->fpga_status, FMCS_FPGA_STATUS_PROGRAMMING) == FMCS_FPGA_STATUS_PROGRAMMING) {
-		mutex_unlock(&priv->lock);
-		mutex_unlock(&priv->ploam_rx_lock);
-		dev_warn(priv->dev, "FPGA bitstream programming already in progress, ignoring duplicate request\n");
-		return -EBUSY;
-	}
-
-	mutex_unlock(&priv->lock);
-	fmcs_ploam_flush_locked(priv);
-	mutex_unlock(&priv->ploam_rx_lock);
-	priv->fpga_error = 0;
-
-	ret = request_firmware(&fw, fw_name, priv->dev);
-	if (ret) {
-		dev_warn(priv->dev, "FPGA bitstream %s not found (%d)\n", fw_name, ret);
-		atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_FAILED);
-		priv->fpga_error = ret;
-		return ret;
-	}
-
-	dev_info(priv->dev, "Programming FPGA bitstream %s (%zu bytes) in background...\n", fw_name, fw->size);
 
 	gpiod_direction_output(priv->gpiod_clk, 0);
 	gpiod_direction_output(priv->gpiod_data, 0);
@@ -359,14 +393,21 @@ static int fmcs_load_fpga_bitstream(struct fmcs_priv *priv, const char *fw_name)
 	gpiod_set_value_cansleep(priv->gpiod_config, 1);
 	msleep(5);
 	ret = gpiod_get_value_cansleep(priv->gpiod_init);
-	if (ret <= 0) {
-		ret = ret < 0 ? ret : -EIO;
-		goto failed;
-	}
+	if (ret <= 0)
+		return ret < 0 ? ret : -EIO;
 	udelay(300);
+	return 0;
+}
 
-	for (i = 0; i < fw->size; i++) {
-		u8 b = fw->data[i];
+static void fmcs_fpga_clock_bytes(struct fmcs_priv *priv, const u8 *buf,
+				  size_t len, size_t *offset)
+{
+	size_t i;
+	int bit;
+
+	for (i = 0; i < len; i++) {
+		u8 b = buf[i];
+
 		for (bit = 7; bit >= 0; bit--) {
 			gpiod_set_value(priv->gpiod_data, (b >> bit) & 1);
 			gpiod_set_value(priv->gpiod_clk, 1);
@@ -374,35 +415,195 @@ static int fmcs_load_fpga_bitstream(struct fmcs_priv *priv, const char *fw_name)
 			gpiod_set_value(priv->gpiod_clk, 0);
 			ndelay(50);
 		}
-		if ((i & 0x7FFF) == 0)
+		if (((*offset)++ & 0x7FFF) == 0)
 			cond_resched();
 	}
+}
 
-	ret = gpiod_get_value_cansleep(priv->gpiod_done);
-	if (ret <= 0) {
-		ret = ret < 0 ? ret : -EIO;
-		goto failed;
-	}
+static int fmcs_fpga_finish_handshake(struct fmcs_priv *priv, u32 source,
+				      const u8 sha256[32])
+{
+	int ret = gpiod_get_value_cansleep(priv->gpiod_done);
+
+	if (ret <= 0)
+		return ret < 0 ? ret : -EIO;
 	msleep(1);
 	gpiod_set_value_cansleep(priv->gpiod_enable, 1);
+	memcpy(priv->fpga_sha256, sha256, sizeof(priv->fpga_sha256));
+	priv->fpga_sha256_valid = true;
+	atomic_set(&priv->fpga_source, source);
 	atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_READY);
 	priv->fpga_error = 0;
-	dev_info(priv->dev, "FPGA bitstream programmed successfully! Micro-OLT active.\n");
-	release_firmware(fw);
 	return 0;
-failed:
-	priv->fpga_error = ret;
-	atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_FAILED);
-	dev_err(priv->dev, "FPGA configuration handshake failed (%d); Micro-OLT disabled\n", ret);
-	release_firmware(fw);
+}
+
+static int fmcs_fpga_stream_begin(struct fmcs_priv *priv, struct file *file,
+				  u32 source)
+{
+	u8 *buf;
+	int ret;
+
+	if (source != FMCS_FPGA_SOURCE_FILE && source != FMCS_FPGA_SOURCE_FACTORY)
+		return -EINVAL;
+	if (!fmcs_fpga_gpios_valid(priv)) {
+		dev_warn(priv->dev, "FPGA programming GPIOs not configured\n");
+		return -ENODEV;
+	}
+
+	buf = kmalloc(FMCS_FPGA_STREAM_BUF_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	mutex_lock(&priv->lock);
+	if (atomic_read(&priv->fpga_status) == FMCS_FPGA_STATUS_PROGRAMMING ||
+	    priv->fpga_stream_owner) {
+		mutex_unlock(&priv->lock);
+		kfree(buf);
+		return -EBUSY;
+	}
+	priv->fpga_stream_owner = file;
+	priv->fpga_stream_buf = buf;
+	priv->fpga_stream_source = source;
+	priv->fpga_stream_bytes = 0;
+	priv->fpga_error = 0;
+	priv->fpga_sha256_valid = false;
+	memset(priv->fpga_sha256, 0, sizeof(priv->fpga_sha256));
+	atomic_set(&priv->fpga_source, FMCS_FPGA_SOURCE_NONE);
+	atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_PROGRAMMING);
+	mutex_unlock(&priv->lock);
+
+	mutex_lock(&priv->ploam_rx_lock);
+	fmcs_ploam_flush_locked(priv);
+	mutex_unlock(&priv->ploam_rx_lock);
+
+	ret = fmcs_fpga_reset_and_init(priv);
+	if (ret) {
+		mutex_lock(&priv->lock);
+		fmcs_fpga_fail(priv, ret);
+		fmcs_fpga_stream_release_locked(priv);
+		mutex_unlock(&priv->lock);
+		dev_err(priv->dev, "FPGA stream init handshake failed (%d); Micro-OLT disabled\n", ret);
+	}
 	return ret;
 }
 
-static void fmcs_fpga_work_fn(struct work_struct *work)
+static int fmcs_fpga_stream_write(struct fmcs_priv *priv, struct file *file,
+				  const struct fmcs_fpga_stream_write *req)
 {
-	struct fmcs_priv *priv = container_of(work, struct fmcs_priv, fpga_work);
-	fmcs_load_fpga_bitstream(priv, "FTTR_TOP.sbit");
+	const u8 __user *uptr = u64_to_user_ptr(req->data);
+	size_t done = 0;
+
+	if (!req->len || req->len > FMCS_FPGA_STREAM_MAX_WRITE || !req->data || req->pad)
+		return -EINVAL;
+
+	mutex_lock(&priv->lock);
+	if (priv->fpga_stream_owner != file ||
+	    atomic_read(&priv->fpga_status) != FMCS_FPGA_STATUS_PROGRAMMING) {
+		mutex_unlock(&priv->lock);
+		return -EBUSY;
+	}
+	while (done < req->len) {
+		size_t chunk = min_t(size_t, req->len - done, FMCS_FPGA_STREAM_BUF_SIZE);
+
+		if (copy_from_user(priv->fpga_stream_buf, uptr + done, chunk)) {
+			fmcs_fpga_fail(priv, -EFAULT);
+			fmcs_fpga_stream_release_locked(priv);
+			mutex_unlock(&priv->lock);
+			return -EFAULT;
+		}
+		fmcs_fpga_clock_bytes(priv, priv->fpga_stream_buf, chunk,
+				      &priv->fpga_stream_bytes);
+		done += chunk;
+	}
+	mutex_unlock(&priv->lock);
+	return 0;
 }
+
+static int fmcs_fpga_stream_finish(struct fmcs_priv *priv, struct file *file,
+				   const u8 sha256[32])
+{
+	int ret;
+
+	mutex_lock(&priv->lock);
+	if (priv->fpga_stream_owner != file ||
+	    atomic_read(&priv->fpga_status) != FMCS_FPGA_STATUS_PROGRAMMING) {
+		mutex_unlock(&priv->lock);
+		return -EBUSY;
+	}
+	if (!priv->fpga_stream_bytes) {
+		fmcs_fpga_fail(priv, -EINVAL);
+		fmcs_fpga_stream_release_locked(priv);
+		mutex_unlock(&priv->lock);
+		return -EINVAL;
+	}
+	ret = fmcs_fpga_finish_handshake(priv, priv->fpga_stream_source, sha256);
+	if (ret) {
+		fmcs_fpga_fail(priv, ret);
+		dev_err(priv->dev, "FPGA stream completion handshake failed (%d); Micro-OLT disabled\n", ret);
+	} else {
+		dev_info(priv->dev, "FPGA bitstream streamed successfully (%zu bytes); Micro-OLT active.\n",
+			 priv->fpga_stream_bytes);
+	}
+	fmcs_fpga_stream_release_locked(priv);
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
+static int fmcs_fpga_stream_abort(struct fmcs_priv *priv, struct file *file)
+{
+	mutex_lock(&priv->lock);
+	if (priv->fpga_stream_owner != file) {
+		mutex_unlock(&priv->lock);
+		return -EBUSY;
+	}
+	fmcs_fpga_fail(priv, -ECANCELED);
+	fmcs_fpga_stream_release_locked(priv);
+	mutex_unlock(&priv->lock);
+	return 0;
+}
+
+static ssize_t fpga_source_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct fmcs_priv *priv = dev_get_drvdata(dev);
+	int src;
+
+	if (!priv)
+		return sysfs_emit(buf, "none\n");
+
+	src = atomic_read(&priv->fpga_source);
+	switch (src) {
+	case FMCS_FPGA_SOURCE_FACTORY:
+		return sysfs_emit(buf, "factory\n");
+	case FMCS_FPGA_SOURCE_FILE:
+		return sysfs_emit(buf, "file\n");
+	case FMCS_FPGA_SOURCE_NONE:
+	default:
+		return sysfs_emit(buf, "none\n");
+	}
+}
+static DEVICE_ATTR_RO(fpga_source);
+
+static ssize_t fpga_sha256_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct fmcs_priv *priv = dev_get_drvdata(dev);
+	u8 digest[32];
+	bool valid;
+
+	if (!priv)
+		return sysfs_emit(buf, "none\n");
+
+	mutex_lock(&priv->lock);
+	valid = priv->fpga_sha256_valid &&
+		atomic_read(&priv->fpga_status) == FMCS_FPGA_STATUS_READY;
+	if (valid)
+		memcpy(digest, priv->fpga_sha256, sizeof(digest));
+	mutex_unlock(&priv->lock);
+
+	if (!valid)
+		return sysfs_emit(buf, "none\n");
+	return sysfs_emit(buf, "%*phN\n", 32, digest);
+}
+static DEVICE_ATTR_RO(fpga_sha256);
 
 static ssize_t fpga_status_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -427,27 +628,10 @@ static ssize_t fpga_status_show(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_RO(fpga_status);
 
-static ssize_t reload_fpga_store(struct device *dev, struct device_attribute *attr,
-				  const char *buf, size_t count)
-{
-	struct fmcs_priv *priv = dev_get_drvdata(dev);
-
-	if (!priv)
-		return -ENODEV;
-
-	if (atomic_read(&priv->fpga_status) == FMCS_FPGA_STATUS_PROGRAMMING) {
-		dev_warn(dev, "FPGA bitstream programming already running\n");
-		return -EBUSY;
-	}
-	schedule_work(&priv->fpga_work);
-
-	return count;
-}
-static DEVICE_ATTR_WO(reload_fpga);
-
 static struct attribute *fmcs_attrs[] = {
-	&dev_attr_reload_fpga.attr,
 	&dev_attr_fpga_status.attr,
+	&dev_attr_fpga_source.attr,
+	&dev_attr_fpga_sha256.attr,
 	&dev_attr_ploam_rx_stats.attr,
 	NULL,
 };
@@ -490,7 +674,7 @@ static int fmcs_probe(struct platform_device *pdev)
 	mutex_init(&priv->ploam_rx_lock);
 	INIT_DELAYED_WORK(&priv->ploam_rx_work, fmcs_ploam_rx_work);
 	atomic_set(&priv->fpga_status, FMCS_FPGA_STATUS_NOT_STARTED);
-	INIT_WORK(&priv->fpga_work, fmcs_fpga_work_fn);
+	atomic_set(&priv->fpga_source, FMCS_FPGA_SOURCE_NONE);
 
 	/* Map AN7581 SNFI/SPI and NFI MMIO Registers */
 	priv->spi_base = ioremap(AN7581_SPI_BASE_PHYS, AN7581_SPI_SIZE);
@@ -619,11 +803,10 @@ static int fmcs_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* Initialize FPGA async loader and PLOAM RX poller. Sysfs attributes are
-	 * registered atomically by the driver core via fmcs_driver.driver.dev_groups.
+	/* FPGA programming is requested explicitly after userspace selects firmware.
+	 * Sysfs attributes are registered by the driver core via dev_groups.
 	 */
 	priv->fpga_error = 0;
-	schedule_work(&priv->fpga_work);
 	schedule_delayed_work(&priv->ploam_rx_work, msecs_to_jiffies(10));
 
 	dev_info(dev, "H3C Micro-OLT FPGA Management Driver (FMCS) initialized successfully.\n");
@@ -656,7 +839,9 @@ static void fmcs_remove(struct platform_device *pdev)
 	if (priv->irq > 0)
 		devm_free_irq(priv->dev, priv->irq, priv);
 	cancel_delayed_work_sync(&priv->ploam_rx_work);
-	cancel_work_sync(&priv->fpga_work);
+	mutex_lock(&priv->lock);
+	fmcs_fpga_stream_release_locked(priv);
+	mutex_unlock(&priv->lock);
 	fmcs_netdevs_exit(priv);
 	device_destroy(priv->class, priv->devno);
 	class_destroy(priv->class);
@@ -700,4 +885,3 @@ MODULE_INFO(description, "H3C HM2004-DU Micro-OLT FPGA Management Driver");
 MODULE_DESCRIPTION("H3C HM2004-DU Micro-OLT FPGA Management Driver");
 #endif
 MODULE_LICENSE("GPL");
-MODULE_FIRMWARE("FTTR_TOP.sbit");

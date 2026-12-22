@@ -539,6 +539,7 @@ dependencies = [
 name = "fttr-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "fttr-api",
  "libc",
  "openwrt-uci",

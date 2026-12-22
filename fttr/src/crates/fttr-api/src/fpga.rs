@@ -1,6 +1,66 @@
 //! HM2004 observed register diagnostics; counters are not standard ONU FEC PM.
+use crate::CommandError;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum FpgaFirmwareSource {
+    #[default]
+    Auto,
+    File,
+    Factory,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct FpgaFirmwareSelectRequest {
+    pub source: FpgaFirmwareSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct FpgaFirmwareInfo {
+    pub configured_source: FpgaFirmwareSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub selected_source: Option<FpgaFirmwareSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub selected_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub active_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub candidate_sha256: Option<String>,
+    pub factory_available: bool,
+    pub file_available: bool,
+    pub fpga_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FpgaFirmwareReply {
+    Info { info: FpgaFirmwareInfo },
+    Error { error: CommandError },
+}
+
+/// Final result of an explicit HM2004 FPGA firmware apply job.
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct FpgaFirmwareApplied {
+    pub success: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]

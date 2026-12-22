@@ -57,6 +57,16 @@ pub fn settings_from_view(view: &View) -> io::Result<fttr_api::OpticalSettings> 
             }
             if section.kind == "optical" {
                 let key = option.key.as_str();
+                if key == "fpga_firmware_source" {
+                    if option.is_list
+                        || !matches!(option.value.as_str(), "auto" | "file" | "factory")
+                    {
+                        return Err(io::Error::other(
+                            "fttr.optical.fpga_firmware_source must be auto, file, or factory",
+                        ));
+                    }
+                    continue;
+                }
                 if key == "fpga_ciphertext" {
                     if option.is_list {
                         return Err(io::Error::other(

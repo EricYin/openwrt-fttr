@@ -64,6 +64,34 @@ struct fmcs_carrier_req {
  */
 #define FMCS_IOC_OMCI_CHANNEL _IOWR(FMCS_IOC_MAGIC, 9, struct fmcs_reg_op)
 
+enum fmcs_fpga_source {
+	FMCS_FPGA_SOURCE_NONE    = 0,
+	FMCS_FPGA_SOURCE_FILE    = 1,
+	FMCS_FPGA_SOURCE_FACTORY = 2,
+};
+
+struct fmcs_fpga_stream_begin {
+	__u32 source; /* enum fmcs_fpga_source */
+};
+
+struct fmcs_fpga_stream_write {
+	__u64 data; /* userspace pointer */
+	__u32 len;  /* 1..=FMCS_FPGA_STREAM_MAX_WRITE */
+	__u32 pad;
+};
+
+struct fmcs_fpga_stream_finish {
+	__u8 sha256[32];
+};
+
+#define FMCS_FPGA_STREAM_BUF_SIZE  4096U
+#define FMCS_FPGA_STREAM_MAX_WRITE (64U * 1024U)
+
+#define FMCS_IOC_FPGA_BEGIN  _IOW(FMCS_IOC_MAGIC, 10, struct fmcs_fpga_stream_begin)
+#define FMCS_IOC_FPGA_WRITE  _IOW(FMCS_IOC_MAGIC, 11, struct fmcs_fpga_stream_write)
+#define FMCS_IOC_FPGA_FINISH _IOW(FMCS_IOC_MAGIC, 12, struct fmcs_fpga_stream_finish)
+#define FMCS_IOC_FPGA_ABORT  _IO(FMCS_IOC_MAGIC, 13)
+
 enum fmcs_fpga_status {
 	FMCS_FPGA_STATUS_NOT_STARTED = 0,
 	FMCS_FPGA_STATUS_PROGRAMMING = 1,
@@ -166,9 +194,15 @@ struct fmcs_priv {
 	u64 rx_empty, rx_errors, rx_copy_faults, rx_budget_hits, rx_irqs;
 	u32 rx_last_events;
 
-	/* Asynchronous FPGA Bitstream Loader & Status */
-	struct work_struct fpga_work;
+	/* Streaming FPGA Bitstream Loader & Status */
 	atomic_t fpga_status;
+	atomic_t fpga_source;
+	u8 fpga_sha256[32];
+	bool fpga_sha256_valid;
+	struct file *fpga_stream_owner;
+	u8 *fpga_stream_buf;
+	u32 fpga_stream_source;
+	size_t fpga_stream_bytes;
 	int fpga_error;
 
 	/* Deferred PLOAM transmission */

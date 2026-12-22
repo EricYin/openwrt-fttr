@@ -601,8 +601,12 @@ fn optical_quiesce_cancels_ranging_and_live_onus_even_when_carrier_fails() {
         states.clone(),
     );
     let engine = Mutex::new(crate::pon_engine::test_engine());
+    let stopping = AtomicBool::new(false);
+    let hardware_ready = AtomicBool::new(true);
     let mut backend = RuntimeOptics {
         ready: true,
+        hardware_ready: &hardware_ready,
+        stopping: &stopping,
         ranging: &mut ranging,
         online: &mut online,
         pending_cleanup: &mut pending_cleanup,

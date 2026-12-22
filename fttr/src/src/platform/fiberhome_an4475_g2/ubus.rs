@@ -70,6 +70,15 @@ impl Handlers {
     fn get_platform_info(&self, _: EmptyRequest) -> Result<PlatformInfoReply, i32> {
         Ok(self.optics.platform.info())
     }
+    fn get_fpga_firmware(&self, _: EmptyRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn select_fpga_firmware(&self, _: FpgaFirmwareSelectRequest) -> Result<FpgaFirmwareReply, i32> {
+        Err(4)
+    }
+    fn apply_fpga_firmware(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        Err(4)
+    }
     fn fpga_diagnostic(&self, _: FpgaDiagnosticRequest) -> Result<FpgaDiagnosticReply, i32> {
         Ok(FpgaDiagnosticReply::Error {
             error: "FPGA diagnostic unsupported on AN4475-G2".into(),

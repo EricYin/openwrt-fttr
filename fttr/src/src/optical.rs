@@ -150,6 +150,87 @@ pub(crate) fn calibration_from_view(
     Ok(mode)
 }
 
+pub fn fpga_firmware_source_from_view(
+    view: &crate::config::View,
+) -> io::Result<fttr_api::FpgaFirmwareSource> {
+    let mut section_seen = false;
+    let mut source = None;
+    for section in &view.sections {
+        if section.kind == "optical" {
+            if section_seen || section.name.as_deref() != Some("optical") {
+                return Err(io::Error::other(
+                    "expected one named config optical 'optical' section",
+                ));
+            }
+            section_seen = true;
+        } else if section.name.as_deref() == Some("optical") {
+            return Err(io::Error::other("fttr.optical has the wrong section type"));
+        }
+        if section.kind == "optical" {
+            for option in &section.options {
+                if option.key == "fpga_firmware_source" {
+                    if source.is_some() || option.is_list {
+                        return Err(io::Error::other(
+                            "fpga_firmware_source must be one scalar option",
+                        ));
+                    }
+                    source = Some(
+                        serde_json::from_value(serde_json::Value::String(option.value.clone()))
+                            .map_err(io::Error::other)?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(source.unwrap_or_default())
+}
+
+pub fn load_fpga_firmware_source() -> io::Result<fttr_api::FpgaFirmwareSource> {
+    let config = std::path::Path::new(CONFIG);
+    if !config.exists() {
+        return Ok(fttr_api::FpgaFirmwareSource::default());
+    }
+    let view = crate::config::committed(config).map_err(io::Error::other)?;
+    fpga_firmware_source_from_view(&view)
+}
+
+pub fn save_fpga_firmware_source(source: fttr_api::FpgaFirmwareSource) -> io::Result<()> {
+    let config = std::path::Path::new(CONFIG);
+    let locked = OpenOptions::new().read(true).write(true).open(config)?;
+    if unsafe { libc::flock(locked.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "FTTR configuration is being edited; retry",
+        ));
+    }
+    let mut session = UciSession::new(config)?;
+    session
+        .uci
+        .ensure_section(&session.package, "optical", "optical")
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let value = serde_json::to_value(source).map_err(io::Error::other)?;
+    session
+        .uci
+        .set(
+            &session.package,
+            "optical",
+            "fpga_firmware_source",
+            value.as_str().unwrap(),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    session
+        .uci
+        .commit(&session.package)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let bytes = fs::read(session.conf_dir.join(&session.package))?;
+    let view = crate::config::committed(&session.conf_dir.join(&session.package))
+        .map_err(io::Error::other)?;
+    if fpga_firmware_source_from_view(&view)? != source {
+        return Err(io::Error::other("FPGA firmware source readback mismatch"));
+    }
+    replace_config(config, &locked, &session.original, &bytes, &session.package)
+}
+
 pub fn save_calibration_mode(mode: fttr_api::CalibrationMode) -> io::Result<()> {
     let config = std::path::Path::new(CONFIG);
     let source = OpenOptions::new().read(true).write(true).open(config)?;

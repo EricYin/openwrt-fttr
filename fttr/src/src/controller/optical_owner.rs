@@ -20,6 +20,7 @@ pub(crate) enum OpticalCommand {
     Status,
     Reload,
     Reinitialize,
+    ApplyFpgaFirmware,
     Shutdown,
 }
 impl OpticalCommand {
@@ -30,6 +31,7 @@ impl OpticalCommand {
             Self::Off => OpticalAction::OpticalOff,
             Self::Status => OpticalAction::OpticalStatus,
             Self::Reinitialize => OpticalAction::OpticalReinitialize,
+            Self::ApplyFpgaFirmware => OpticalAction::OpticalReinitialize,
             Self::Shutdown => OpticalAction::OpticalShutdown,
         }
     }
@@ -89,7 +91,7 @@ impl OpticalClient {
             if sent.is_ok() {
                 self.stopping.store(true, Ordering::Release);
             }
-            return self.await_reply(sent);
+            return self.await_reply(command, sent);
         }
         if self.stopping.load(Ordering::Acquire) && !matches!(command, OpticalCommand::Status) {
             return Err(io::Error::new(
@@ -97,22 +99,29 @@ impl OpticalClient {
                 "controller is stopping",
             ));
         }
-        if !self.hardware_ready.load(Ordering::Acquire) {
+        if !self.hardware_ready.load(Ordering::Acquire)
+            && !matches!(command, OpticalCommand::ApplyFpgaFirmware)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "hardware initialization incomplete",
             ));
         }
-        self.await_reply(self.enqueue(command))
+        self.await_reply(command, self.enqueue(command))
     }
 
     fn enqueue(&self, command: OpticalCommand) -> io::Result<mpsc::Receiver<Value>> {
         let (reply, response) = mpsc::sync_channel(1);
+        let timeout = if matches!(command, OpticalCommand::ApplyFpgaFirmware) {
+            Duration::from_secs(100)
+        } else {
+            Duration::from_secs(12)
+        };
         self.requests
             .try_send(OpticalRequest {
                 command,
                 reply,
-                deadline: Instant::now() + Duration::from_secs(12),
+                deadline: Instant::now() + timeout,
             })
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => {
@@ -125,15 +134,22 @@ impl OpticalClient {
         Ok(response)
     }
 
-    fn await_reply(&self, response: io::Result<mpsc::Receiver<Value>>) -> io::Result<Value> {
-        response?
-            .recv_timeout(Duration::from_secs(15))
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{error}; optical operation outcome unknown; query status"),
-                )
-            })
+    fn await_reply(
+        &self,
+        command: OpticalCommand,
+        response: io::Result<mpsc::Receiver<Value>>,
+    ) -> io::Result<Value> {
+        let timeout = if matches!(command, OpticalCommand::ApplyFpgaFirmware) {
+            Duration::from_secs(105)
+        } else {
+            Duration::from_secs(15)
+        };
+        response?.recv_timeout(timeout).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{error}; optical operation outcome unknown; query status"),
+            )
+        })
     }
 }
 /// Owner policy hooks, distinct from the platform transport/resource contracts.
@@ -141,10 +157,19 @@ pub(crate) trait OpticalBackend {
     fn validate_calibration(&self) -> io::Result<()> {
         Ok(())
     }
+    fn validate_fpga_firmware(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// Platform-specific programming after quiescing and disabling transmission.
     /// HM2004 restores its calibration as part of set_tx; FSL needs a separate recipe.
     fn apply_calibration(&mut self) -> io::Result<()> {
         Ok(())
+    }
+    fn apply_fpga_firmware(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "FPGA firmware apply is unsupported",
+        ))
     }
     fn calibration_requires_disabled_tx(&self) -> bool {
         false
@@ -263,7 +288,11 @@ impl OpticalActor {
         let mut quiesce_attempted = false;
         let desired = backend.desired();
         let mut desired_enabled = desired.as_ref().ok().copied();
-        let result = if !backend.ready() && !matches!(command, OpticalCommand::Shutdown) {
+        let result = if !backend.ready()
+            && !matches!(
+                command,
+                OpticalCommand::Shutdown | OpticalCommand::ApplyFpgaFirmware
+            ) {
             Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "hardware initialization incomplete",
@@ -283,6 +312,7 @@ impl OpticalActor {
                 | OpticalCommand::Off
                 | OpticalCommand::Reload
                 | OpticalCommand::Reinitialize
+                | OpticalCommand::ApplyFpgaFirmware
                 | OpticalCommand::Shutdown => {
                     let target = match command {
                         OpticalCommand::On | OpticalCommand::Off => {
@@ -303,13 +333,23 @@ impl OpticalActor {
                         }
                         OpticalCommand::Shutdown => Ok(false),
                         OpticalCommand::Reinitialize => backend.validate_calibration().and(desired),
+                        OpticalCommand::ApplyFpgaFirmware => {
+                            if let Err(error) = backend.validate_fpga_firmware() {
+                                let mut reply = self.handle(OpticalCommand::Status, backend);
+                                reply["status"] = "error".into();
+                                reply["action"] = serde_json::to_value(command.action()).unwrap();
+                                reply["error"] = serde_json::json!({"code": format!("{:?}", error.kind()), "message": error.to_string()});
+                                return reply;
+                            }
+                            desired
+                        }
                         _ => desired,
                     };
                     // Persist first; failures must not falsely report a saved setting.
                     if let Err(error) = target {
                         let mut reply = if matches!(
                             command,
-                            OpticalCommand::Reload | OpticalCommand::Reinitialize
+                            OpticalCommand::Reload | OpticalCommand::Reinitialize | OpticalCommand::ApplyFpgaFirmware
                         ) {
                             self.handle(OpticalCommand::Shutdown, backend)
                         } else {
@@ -336,9 +376,15 @@ impl OpticalActor {
                     }
                     let was_enabled = self.state != OpticalState::Disabled;
                     self.state = OpticalState::Unknown;
-                    let quiesced = if enabled
+                    let recovering_without_fpga =
+                        matches!(command, OpticalCommand::ApplyFpgaFirmware) && !backend.ready();
+                    let quiesced = if recovering_without_fpga {
+                        // The driver holds the FPGA-enable gate low while the FPGA is not ready.
+                        // FMCS quiesce operations require a programmed FPGA and cannot run yet.
+                        Ok(())
+                    } else if enabled
                         && !was_enabled
-                        && !matches!(command, OpticalCommand::Reinitialize)
+                        && !matches!(command, OpticalCommand::Reinitialize | OpticalCommand::ApplyFpgaFirmware)
                     {
                         Ok(())
                     } else {
@@ -349,6 +395,15 @@ impl OpticalActor {
                     let target_tx = enabled && quiesced.is_ok();
                     let preparation = if quiesced.is_err() {
                         Err(io::Error::other("optical users could not be quiesced"))
+                    } else if matches!(command, OpticalCommand::ApplyFpgaFirmware) {
+                        let disabled = if backend.ready() {
+                            backend.set_tx(false)
+                        } else {
+                            // Before programming, the driver's fpga-enable gate is low;
+                            // SPI TX writes are unavailable until programming succeeds.
+                            Ok(())
+                        };
+                        disabled.and_then(|()| backend.apply_fpga_firmware())
                     } else if matches!(command, OpticalCommand::Reinitialize) {
                         let disabled = if backend.calibration_requires_disabled_tx() {
                             backend.set_tx(false)
@@ -689,6 +744,127 @@ mod tests {
         backend.fail = true;
         let response = actor.handle(OpticalCommand::Reload, &mut backend);
         assert_eq!(response["status"], "error");
+        assert!(actor.state == OpticalState::Unknown);
+    }
+
+    #[test]
+    fn apply_fpga_firmware_validation_failure_keeps_running_optical_link_intact() {
+        struct ReadyBackend {
+            tx: bool,
+            quiesce_calls: usize,
+            apply_calls: usize,
+        }
+        impl OpticalBackend for ReadyBackend {
+            fn ready(&self) -> bool {
+                true
+            }
+            fn cleanup_pending(&self) -> bool {
+                false
+            }
+            fn validate_fpga_firmware(&self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt factory image",
+                ))
+            }
+            fn quiesce(&mut self) -> io::Result<()> {
+                self.quiesce_calls += 1;
+                Ok(())
+            }
+            fn set_tx(&mut self, enabled: bool) -> io::Result<()> {
+                self.tx = enabled;
+                Ok(())
+            }
+            fn read_tx(&mut self) -> io::Result<bool> {
+                Ok(self.tx)
+            }
+            fn desired(&self) -> io::Result<bool> {
+                Ok(true)
+            }
+            fn save(&mut self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn apply_fpga_firmware(&mut self) -> io::Result<()> {
+                self.apply_calls += 1;
+                Ok(())
+            }
+        }
+
+        let mut backend = ReadyBackend {
+            tx: true,
+            quiesce_calls: 0,
+            apply_calls: 0,
+        };
+        let mut actor = OpticalActor {
+            state: OpticalState::Enabled,
+        };
+        let reply = actor.handle(OpticalCommand::ApplyFpgaFirmware, &mut backend);
+        assert_eq!(reply["status"], "error");
+        assert_eq!(reply["error"]["message"], "corrupt factory image");
+        assert_eq!(backend.quiesce_calls, 0);
+        assert_eq!(backend.apply_calls, 0);
+        assert!(backend.tx);
+        assert!(actor.state == OpticalState::Enabled);
+    }
+
+    #[test]
+    fn not_ready_firmware_apply_reaches_backend_without_enabling_tx_on_failure() {
+        struct NotReadyBackend {
+            tx: bool,
+            apply_calls: usize,
+            tx_writes: Vec<bool>,
+        }
+        impl OpticalBackend for NotReadyBackend {
+            fn ready(&self) -> bool {
+                false
+            }
+            fn cleanup_pending(&self) -> bool {
+                false
+            }
+            fn quiesce(&mut self) -> io::Result<()> {
+                panic!("FMCS quiesce must not run before FPGA recovery")
+            }
+            fn set_tx(&mut self, enabled: bool) -> io::Result<()> {
+                self.tx_writes.push(enabled);
+                self.tx = enabled;
+                Ok(())
+            }
+            fn read_tx(&mut self) -> io::Result<bool> {
+                Ok(self.tx)
+            }
+            fn desired(&self) -> io::Result<bool> {
+                Ok(true)
+            }
+            fn save(&mut self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn apply_fpga_firmware(&mut self) -> io::Result<()> {
+                self.apply_calls += 1;
+                Err(io::Error::other("synthetic programming failure"))
+            }
+        }
+
+        let mut backend = NotReadyBackend {
+            tx: false,
+            apply_calls: 0,
+            tx_writes: Vec::new(),
+        };
+        let mut actor = OpticalActor {
+            state: OpticalState::Unknown,
+        };
+        let reply = actor.handle(OpticalCommand::ApplyFpgaFirmware, &mut backend);
+
+        assert_eq!(reply["status"], "error");
+        assert_eq!(reply["error"]["message"], "synthetic programming failure");
+        assert_eq!(
+            backend.apply_calls, 1,
+            "apply must reach the backend without FPGA readiness"
+        );
+        assert!(
+            backend.tx_writes.is_empty(),
+            "failure must not attempt to enable TX"
+        );
+        assert!(!backend.tx);
         assert!(actor.state == OpticalState::Unknown);
     }
 

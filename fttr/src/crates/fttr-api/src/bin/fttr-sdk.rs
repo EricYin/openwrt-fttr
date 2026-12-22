@@ -61,6 +61,7 @@ fn render() -> BTreeMap<&'static str, String> {
     fttr_methods!(generate);
     // Async envelopes contain serialized JSON; register their final payloads too.
     add::<CalibrationApplied>(&mut types);
+    add::<FpgaFirmwareApplied>(&mut types);
     add::<MibSnapshot>(&mut types);
     add::<OnuRebootReply>(&mut types);
     add::<HlReportReply>(&mut types);

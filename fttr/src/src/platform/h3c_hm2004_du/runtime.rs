@@ -32,6 +32,8 @@ use fttr_api::{OpticalReply, OpticalState};
 
 pub(crate) struct RuntimeOptics<'a> {
     pub ready: bool,
+    pub hardware_ready: &'a AtomicBool,
+    pub stopping: &'a AtomicBool,
     pub ranging: &'a mut Option<RangingSession>,
     pub online: &'a mut BTreeMap<u8, RangingSession>,
     pub pending_cleanup: &'a mut BTreeSet<u8>,
@@ -71,6 +73,24 @@ impl RuntimeOptics<'_> {
 impl OpticalBackend for RuntimeOptics<'_> {
     fn validate_calibration(&self) -> io::Result<()> {
         optical_calibration::resolve().map(|_| ())
+    }
+    fn validate_fpga_firmware(&self) -> io::Result<()> {
+        let configured = crate::optical::load_fpga_firmware_source()?;
+        fttr_core::h3c_firmware_source::inspect(configured)?;
+        fttr_core::h3c_firmware::wait_for_driver(Duration::from_secs(5))
+    }
+    fn apply_fpga_firmware(&mut self) -> io::Result<()> {
+        let hardware_ready = self.hardware_ready;
+        initialize_fpga(self.stopping, true, || {
+            self.ready = false;
+            hardware_ready.store(false, Ordering::Release);
+        })?;
+        bosa::set_optical_tx_enable(false)?;
+        initialize_runtime_services()?;
+        // Allow OpticalActor to complete set_tx/reconcile/readback verification.
+        // Shared hardware_ready stays false until OpticalActor returns success.
+        self.ready = true;
+        Ok(())
     }
     fn save_settings(&mut self, settings: fttr_api::OpticalSettings) -> io::Result<()> {
         crate::optical::save(settings)
@@ -497,60 +517,251 @@ fn restore_optical_state(
     }
 }
 
-fn initialize_hardware(stopping: &AtomicBool) -> io::Result<OpticalState> {
-    if stopping.load(Ordering::Acquire) {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "controller stopping",
-        ));
+#[derive(Clone, Debug, Default)]
+pub(super) struct FpgaFirmwareActivation {
+    active: Option<(
+        fttr_core::h3c_firmware_source::Source,
+        String,
+        Option<String>,
+    )>,
+    error: Option<String>,
+}
+
+impl FpgaFirmwareActivation {
+    fn reload_started(&mut self) {
+        self.active = None;
+        self.error = None;
     }
-    let fw_path = Path::new("/lib/firmware/FTTR_TOP.sbit");
-    if fw_path.exists() {
-        fpga::load_bitstream(fw_path)?;
+
+    fn confirmed(
+        &mut self,
+        source: fttr_core::h3c_firmware_source::Source,
+        path: &Path,
+        sha256: Option<String>,
+    ) {
+        self.active = Some((source, path.display().to_string(), sha256));
+        self.error = None;
     }
-    let start = Instant::now();
-    loop {
+
+    fn failed(&mut self, error: impl Into<String>, reload_started: bool) {
+        if reload_started {
+            self.active = None;
+        }
+        self.error = Some(error.into());
+    }
+}
+
+fn should_skip_reload(
+    status: fpga::FpgaStatus,
+    active_sha256: Option<&str>,
+    candidate_sha256: &str,
+) -> bool {
+    if status != fpga::FpgaStatus::Ready {
+        return false;
+    }
+    match active_sha256 {
+        Some(active) => active == candidate_sha256,
+        None => true,
+    }
+}
+
+static FPGA_FIRMWARE_ACTIVATION: std::sync::LazyLock<Mutex<FpgaFirmwareActivation>> =
+    std::sync::LazyLock::new(|| Mutex::new(FpgaFirmwareActivation::default()));
+
+fn fpga_firmware_activation() -> &'static Mutex<FpgaFirmwareActivation> {
+    &FPGA_FIRMWARE_ACTIVATION
+}
+
+pub(super) fn active_fpga_firmware() -> FpgaFirmwareActivation {
+    fpga_firmware_activation()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+pub(super) fn record_fpga_firmware_error(error: impl Into<String>) {
+    fpga_firmware_activation()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .failed(error, false);
+}
+
+fn record_existing_ready_source(
+    candidate: &fttr_core::h3c_firmware_source::Candidate,
+    active_sha256: Option<String>,
+) {
+    use fttr_core::h3c_firmware_source::Source;
+
+    let active_source = fttr_core::h3c_firmware::get_fpga_source();
+    let (source, path) = match active_source {
+        Some(source) if source == candidate.source => (source, candidate.path.clone()),
+        Some(Source::File) => (
+            Source::File,
+            std::path::PathBuf::from(fttr_core::h3c_firmware_source::FILE_IMAGE),
+        ),
+        Some(Source::Factory) => (Source::Factory, std::path::PathBuf::from("factory")),
+        None if active_sha256.as_deref() == Some(candidate.sha256.as_str()) => {
+            (candidate.source, candidate.path.clone())
+        }
+        None => return,
+    };
+    fpga_firmware_activation()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .confirmed(source, &path, active_sha256);
+}
+
+fn initialize_fpga(
+    stopping: &AtomicBool,
+    force_reload: bool,
+    on_before_reload: impl FnOnce(),
+) -> io::Result<()> {
+    let mut reload_started = false;
+    let result = (|| {
         if stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "controller stopping",
             ));
         }
-        match fpga::get_fpga_status() {
-            fpga::FpgaStatus::Ready => break,
-            fpga::FpgaStatus::Failed => return Err(io::Error::other("FPGA programming failed")),
-            _ if start.elapsed() >= Duration::from_secs(90) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "FPGA readiness timed out",
-                ))
+        let configured = crate::optical::load_fpga_firmware_source()?;
+        let candidate = fttr_core::h3c_firmware_source::inspect(configured)?;
+        if !force_reload {
+            let mut status = fpga::get_fpga_status();
+            // LEGACY COMPATIBILITY: wait for pre-streaming driver's probe-time auto-load.
+            if status == fpga::FpgaStatus::Programming {
+                status = fttr_core::h3c_firmware::legacy::wait_while_programming(
+                    bosa::read_fpga_reg,
+                    Duration::from_secs(90),
+                    || stopping.load(Ordering::Acquire),
+                )?;
             }
-            _ => thread::sleep(Duration::from_millis(100)),
+            let active_sha256 = fttr_core::h3c_firmware::get_fpga_sha256();
+            if should_skip_reload(status, active_sha256.as_deref(), &candidate.sha256) {
+                record_existing_ready_source(&candidate, active_sha256);
+                return Ok(());
+            }
         }
+        fttr_core::h3c_firmware::wait_for_driver(Duration::from_secs(5))?;
+        if stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "controller stopping",
+            ));
+        }
+        on_before_reload();
+        fpga_firmware_activation()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload_started();
+        reload_started = true;
+        let fmcs_source = match candidate.source {
+            fttr_core::h3c_firmware_source::Source::Factory => {
+                fttr_core::h3c_fmcs::FMCS_FPGA_SOURCE_FACTORY
+            }
+            fttr_core::h3c_firmware_source::Source::File => {
+                fttr_core::h3c_fmcs::FMCS_FPGA_SOURCE_FILE
+            }
+        };
+        let mut stream = match fttr_core::h3c_fmcs::FpgaStream::begin(fmcs_source) {
+            Ok(stream) => stream,
+            // LEGACY COMPATIBILITY: fallback for pre-streaming h3c-fmcs drivers.
+            Err(error) if fttr_core::h3c_firmware::legacy::is_unsupported_stream_ioctl(&error) => {
+                return match candidate.source {
+                    fttr_core::h3c_firmware_source::Source::File => {
+                        fttr_core::h3c_firmware::legacy::trigger_file_reload_and_wait(
+                            bosa::read_fpga_reg,
+                            Duration::from_secs(90),
+                            || stopping.load(Ordering::Acquire),
+                        )?;
+                        fpga_firmware_activation()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .confirmed(candidate.source, &candidate.path, None);
+                        Ok(())
+                    }
+                    fttr_core::h3c_firmware_source::Source::Factory => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "legacy h3c-fmcs driver does not support streaming factory FPGA images; upgrade h3c-fmcs",
+                    )),
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        let mut write_chunk = |chunk: &[u8]| {
+            if stopping.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "controller stopping",
+                ));
+            }
+            stream.write_chunk(chunk)
+        };
+        match candidate.source {
+            fttr_core::h3c_firmware_source::Source::Factory => {
+                fttr_core::h3c_firmware_source::stream_factory_path(
+                    &candidate.path,
+                    &mut write_chunk,
+                )?;
+            }
+            fttr_core::h3c_firmware_source::Source::File => {
+                fttr_core::h3c_firmware_source::stream_file_path(
+                    &candidate.path,
+                    &mut write_chunk,
+                )?;
+            }
+        }
+        let digest = fttr_core::h3c_firmware_source::format_sha256(stream.finish()?);
+        match fpga::get_fpga_status() {
+            fpga::FpgaStatus::Ready => {
+                fpga_firmware_activation()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .confirmed(candidate.source, &candidate.path, Some(digest));
+                Ok(())
+            }
+            fpga::FpgaStatus::Failed => Err(io::Error::other("FPGA programming failed")),
+            other => Err(io::Error::other(format!(
+                "unexpected FPGA status after streaming: {other}"
+            ))),
+        }
+    })();
+    if let Err(error) = &result {
+        fpga_firmware_activation()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed(error.to_string(), reload_started);
     }
+    result
+}
+
+fn initialize_runtime_services() -> io::Result<()> {
+    bosa::configure_discovery_timing()?;
+    let (tx, fec) = super::pon_mac::desired();
+    let applied = super::mac::set_downstream(tx, fec);
+    super::pon_mac::record(
+        applied
+            .as_ref()
+            .map(|value| *value)
+            .map_err(|error| io::Error::other(error.to_string())),
+    );
+    applied?;
+    if let Err(error) = network::prepare_management(super::active_resources()) {
+        eprintln!("[-] FTTR management interfaces: {error}");
+    }
+    for &id in crate::platform::h3c_hm2004_du::active_resources().onu_ids {
+        clear_offline_hardware(id)?;
+    }
+    Ok(())
+}
+
+fn initialize_hardware(stopping: &AtomicBool) -> io::Result<OpticalState> {
+    initialize_fpga(stopping, false, || {})?;
     // Read committed intent before any optical enable. Invalid configuration fails closed.
     restore_optical_state(
         crate::optical::load_enabled(),
         stopping,
-        || {
-            bosa::configure_discovery_timing()?;
-            let (tx, fec) = super::pon_mac::desired();
-            let applied = super::mac::set_downstream(tx, fec);
-            super::pon_mac::record(
-                applied
-                    .as_ref()
-                    .map(|value| *value)
-                    .map_err(|error| io::Error::other(error.to_string())),
-            );
-            applied?;
-            if let Err(error) = network::prepare_management(super::active_resources()) {
-                eprintln!("[-] FTTR management interfaces: {error}");
-            }
-            for &id in crate::platform::h3c_hm2004_du::active_resources().onu_ids {
-                clear_offline_hardware(id)?;
-            }
-            Ok(())
-        },
+        initialize_runtime_services,
         bosa::set_optical_tx_enable,
     )
 }
@@ -656,13 +867,11 @@ async fn run_async(platform: PlatformContext) {
                     (false, OpticalState::Unknown)
                 }
                 Err(error) => {
-                    eprintln!("[-] Hardware initialization failed; requesting supervised restart: {error}");
+                    eprintln!("[-] Hardware initialization failed; optical remains fail-closed and firmware apply can recover: {error}");
                     if let Err(reset) = bosa::set_optical_tx_enable(false) {
                         eprintln!("[-] Recovery reset failed: {reset}");
                     }
-                    // Spinning forever as a non-functional daemon has no
-                    // in-process recovery; let procd create a fresh process.
-                    std::process::exit(1);
+                    (false, OpticalState::Unknown)
                 }
             };
             hardware_ready.store(ready, Ordering::Release);
@@ -688,15 +897,32 @@ async fn run_async(platform: PlatformContext) {
             let mut recovery = RecoveryBackoff::default();
             let mut temperature_compensation = optical_calibration::Compensator::default();
             loop {
-                let ready = hardware_ready.load(Ordering::Acquire);
+                let mut ready = hardware_ready.load(Ordering::Acquire);
                 let mac_allowed = {
                     let mut backend = RuntimeOptics {
-                        ready, ranging: &mut ranging, online: &mut online,
-                        pending_cleanup: &mut pending_cleanup, services: &mut services,
+                        ready,
+                        hardware_ready: &hardware_ready,
+                        stopping: &stopping,
+                        ranging: &mut ranging,
+                        online: &mut online,
+                        pending_cleanup: &mut pending_cleanup,
+                        services: &mut services,
                         engine: &pon_engine_ploam,
                     };
                     for request in optical_receiver.try_iter().take(2) {
+                        let is_firmware_recovery =
+                            matches!(request.command, OpticalCommand::ApplyFpgaFirmware);
                         let response = optics.dispatch(&request, &mut backend, &stopping);
+                        if is_firmware_recovery {
+                            if response["status"] == "success" {
+                                ready = true;
+                                backend.ready = true;
+                                hardware_ready.store(true, Ordering::Release);
+                            } else {
+                                ready = hardware_ready.load(Ordering::Acquire);
+                                backend.ready = ready;
+                            }
+                        }
                         if let Err(error) = request.reply.send(response) {
                             eprintln!("[-] Optical reply receiver unavailable: {error}");
                         }
@@ -1220,6 +1446,77 @@ async fn run_async(platform: PlatformContext) {
 mod lifecycle_tests {
     use super::*;
     use crate::pon_engine::ploam::PloamFrame;
+    #[test]
+    fn firmware_state_changes_only_after_confirmed_load_and_clears_on_reload_failure() {
+        use fttr_core::h3c_firmware_source::Source;
+
+        let mut state = FpgaFirmwareActivation::default();
+        let file_hash = "a".repeat(64);
+        let factory_hash = "b".repeat(64);
+        state.confirmed(
+            Source::File,
+            Path::new("/lib/firmware/FTTR_TOP.sbit"),
+            Some(file_hash.clone()),
+        );
+
+        // Saving a different configured source does not change the active FPGA.
+        let mut configured_source = fttr_api::FpgaFirmwareSource::File;
+        assert_eq!(configured_source, fttr_api::FpgaFirmwareSource::File);
+        configured_source = fttr_api::FpgaFirmwareSource::Factory;
+        assert_eq!(configured_source, fttr_api::FpgaFirmwareSource::Factory);
+        assert_eq!(state.active.as_ref().unwrap().0, Source::File);
+        assert_eq!(
+            state.active.as_ref().unwrap().2.as_deref(),
+            Some(file_hash.as_str())
+        );
+
+        state.reload_started();
+        assert!(state.active.is_none());
+        state.failed("FPGA programming failed", true);
+        assert!(state.active.is_none());
+        assert_eq!(state.error.as_deref(), Some("FPGA programming failed"));
+
+        state.reload_started();
+        state.confirmed(
+            Source::Factory,
+            Path::new("/dev/ubi0_4"),
+            Some(factory_hash.clone()),
+        );
+        assert_eq!(state.active.as_ref().unwrap().0, Source::Factory);
+        assert_eq!(state.active.as_ref().unwrap().1, "/dev/ubi0_4");
+        assert_eq!(
+            state.active.as_ref().unwrap().2.as_deref(),
+            Some(factory_hash.as_str())
+        );
+        assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn restart_skips_reload_only_when_ready_and_sha256_does_not_differ() {
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        assert!(!should_skip_reload(
+            fpga::FpgaStatus::NotStarted,
+            Some(&hash_a),
+            &hash_a
+        ));
+        assert!(!should_skip_reload(
+            fpga::FpgaStatus::Failed,
+            Some(&hash_a),
+            &hash_a
+        ));
+        assert!(should_skip_reload(
+            fpga::FpgaStatus::Ready,
+            Some(&hash_a),
+            &hash_a
+        ));
+        assert!(!should_skip_reload(
+            fpga::FpgaStatus::Ready,
+            Some(&hash_a),
+            &hash_b
+        ));
+        assert!(should_skip_reload(fpga::FpgaStatus::Ready, None, &hash_a));
+    }
 
     #[test]
     fn optical_boot_restores_off_without_any_enable_and_stop_interrupts_restore() {

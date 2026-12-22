@@ -118,6 +118,154 @@ pub fn write_bosa_reg(reg: u32, val: u32) -> io::Result<()> {
     }
 }
 
+pub const FMCS_FPGA_SOURCE_NONE: u32 = 0;
+pub const FMCS_FPGA_SOURCE_FILE: u32 = 1;
+pub const FMCS_FPGA_SOURCE_FACTORY: u32 = 2;
+pub const FMCS_FPGA_STREAM_MAX_WRITE: usize = 64 * 1024;
+
+#[cfg(unix)]
+#[repr(C)]
+struct FpgaStreamBegin {
+    source: u32,
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct FpgaStreamWrite {
+    data: u64,
+    len: u32,
+    pad: u32,
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct FpgaStreamFinish {
+    sha256: [u8; 32],
+}
+
+#[cfg(unix)]
+const FMCS_IOC_FPGA_BEGIN: u64 = 0x4004_A50A;
+#[cfg(unix)]
+const FMCS_IOC_FPGA_WRITE: u64 = 0x4010_A50B;
+#[cfg(unix)]
+const FMCS_IOC_FPGA_FINISH: u64 = 0x4020_A50C;
+#[cfg(unix)]
+const FMCS_IOC_FPGA_ABORT: u64 = 0x0000_A50D;
+
+/// Dedicated `/dev/fmcs_mci` handle for streaming an FPGA bitstream without
+/// staging files on flash or buffering the full image in memory.
+pub struct FpgaStream {
+    #[cfg(unix)]
+    file: std::fs::File,
+    hasher: sha2::Sha256,
+    finished: bool,
+}
+
+impl FpgaStream {
+    pub fn begin(source: u32) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use sha2::Digest;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fmcs_mci")?;
+            let req = FpgaStreamBegin { source };
+            let ret = unsafe { ioctl(file.as_raw_fd(), FMCS_IOC_FPGA_BEGIN, &req as *const _) };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                file,
+                hasher: sha2::Sha256::new(),
+                finished: false,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = source;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FPGA stream loading requires Unix",
+            ))
+        }
+    }
+
+    pub fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use sha2::Digest;
+            for slice in data.chunks(FMCS_FPGA_STREAM_MAX_WRITE) {
+                let req = FpgaStreamWrite {
+                    data: slice.as_ptr() as u64,
+                    len: slice.len() as u32,
+                    pad: 0,
+                };
+                let ret =
+                    unsafe { ioctl(self.file.as_raw_fd(), FMCS_IOC_FPGA_WRITE, &req as *const _) };
+                if ret < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.hasher.update(slice);
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = data;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FPGA stream loading requires Unix",
+            ))
+        }
+    }
+
+    pub fn finish(mut self) -> io::Result<[u8; 32]> {
+        #[cfg(unix)]
+        {
+            use sha2::Digest;
+            let sha256: [u8; 32] = self.hasher.finalize_reset().into();
+            let req = FpgaStreamFinish { sha256 };
+            let ret = unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    FMCS_IOC_FPGA_FINISH,
+                    &req as *const _,
+                )
+            };
+            self.finished = true;
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(sha256)
+        }
+        #[cfg(not(unix))]
+        {
+            use sha2::Digest;
+            let _ = self.hasher.finalize_reset();
+            self.finished = true;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FPGA stream loading requires Unix",
+            ))
+        }
+    }
+}
+
+impl Drop for FpgaStream {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.finished {
+            unsafe {
+                let _ = ioctl(self.file.as_raw_fd(), FMCS_IOC_FPGA_ABORT);
+            }
+        }
+    }
+}
+
 pub fn read_bosa_reg(reg: u32) -> io::Result<u32> {
     #[cfg(unix)]
     {
@@ -133,6 +281,14 @@ pub fn read_bosa_reg(reg: u32) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fpga_stream_ioctl_structs_match_kernel_abi() {
+        assert_eq!(std::mem::size_of::<FpgaStreamBegin>(), 4);
+        assert_eq!(std::mem::size_of::<FpgaStreamWrite>(), 16);
+        assert_eq!(std::mem::size_of::<FpgaStreamFinish>(), 32);
+    }
 
     #[test]
     fn bosa_register_address_preserves_raw_address_boundary() {

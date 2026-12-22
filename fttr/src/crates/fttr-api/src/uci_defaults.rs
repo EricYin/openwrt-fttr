@@ -76,6 +76,7 @@ defaults! {
         SOURCE: crate::CalibrationMode = crate::CalibrationMode::Auto; install,
     }
     optical("optical") {
+        FPGA_FIRMWARE_SOURCE: &str = "auto"; install,
         ENABLED: bool = true; install,
         DOWNSTREAM_TX_ENABLED: bool = true; install,
         FEC_ENABLED: bool = false; install,

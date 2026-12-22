@@ -245,6 +245,9 @@ macro_rules! fttr_methods {
             GET_CAPABILITIES, get_capabilities, getCapabilities, EmptyRequest, Capabilities, Read, Always, [];
             GET_PLATFORM_INFO, get_platform_info, getPlatformInfo, EmptyRequest, PlatformInfoReply, Read, Always, [];
             FPGA_DIAGNOSTIC, fpga_diagnostic, fpgaDiagnostic, FpgaDiagnosticRequest, FpgaDiagnosticReply, Read, Always, [onu_id];
+            GET_FPGA_FIRMWARE, get_fpga_firmware, getFpgaFirmware, EmptyRequest, FpgaFirmwareReply, Read, Always, [];
+            SELECT_FPGA_FIRMWARE, select_fpga_firmware, selectFpgaFirmware, FpgaFirmwareSelectRequest, FpgaFirmwareReply, Write, Always, [source];
+            APPLY_FPGA_FIRMWARE, apply_fpga_firmware, applyFpgaFirmware, EmptyRequest, JobStartReply, Write, Always, [];
             OPTICAL_STATUS, optical_status, opticalStatus, EmptyRequest, OpticalReply, Read, Always, [];
             OPTICAL_SET, optical_set, opticalSet, OpticalSettings, OpticalReply, Write, Always, [enabled, downstream_tx_enabled, fec_enabled];
             GET_STATUS, get_status, getStatus, EmptyRequest, StatusReply, Read, Always, [];

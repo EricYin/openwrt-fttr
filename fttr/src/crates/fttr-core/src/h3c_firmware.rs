@@ -1,22 +1,24 @@
 //! HM2004-DU FPGA firmware lifecycle.
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+//! Userspace owns source selection and streams bitstreams through `/dev/fmcs_mci`.
+use std::io;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
-
-const SYSFS_RELOAD_PATHS: &[&str] = &[
-    "/sys/devices/platform/1fa10000.fmcs/reload_fpga",
-    "/sys/devices/platform/fmcs/reload_fpga",
-];
 
 const SYSFS_STATUS_PATHS: &[&str] = &[
     "/sys/devices/platform/1fa10000.fmcs/fpga_status",
     "/sys/devices/platform/fmcs/fpga_status",
 ];
 
-const GPIO_CLK: u32 = 29;
-const GPIO_DATA: u32 = 30;
+const SYSFS_SOURCE_PATHS: &[&str] = &[
+    "/sys/devices/platform/1fa10000.fmcs/fpga_source",
+    "/sys/devices/platform/fmcs/fpga_source",
+];
+
+const SYSFS_SHA256_PATHS: &[&str] = &[
+    "/sys/devices/platform/1fa10000.fmcs/fpga_sha256",
+    "/sys/devices/platform/fmcs/fpga_sha256",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FpgaStatus {
@@ -64,7 +66,49 @@ pub fn get_fpga_status_with(read_fpga_reg: impl Fn(u32) -> io::Result<u32>) -> F
 }
 
 pub fn is_driver_loaded() -> bool {
-    Path::new("/dev/fmcs_mci").exists() || SYSFS_RELOAD_PATHS.iter().any(|p| Path::new(p).exists())
+    Path::new("/dev/fmcs_mci").exists()
+}
+
+pub fn get_fpga_source() -> Option<crate::h3c_firmware_source::Source> {
+    for path in SYSFS_SOURCE_PATHS {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            return match content.trim() {
+                "factory" => Some(crate::h3c_firmware_source::Source::Factory),
+                "file" => Some(crate::h3c_firmware_source::Source::File),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+pub fn get_fpga_sha256() -> Option<String> {
+    for path in SYSFS_SHA256_PATHS {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let trimmed = content.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+pub fn wait_for_driver(timeout: Duration) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        if Path::new("/dev/fmcs_mci").exists() {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "h3c-fmcs device /dev/fmcs_mci is unavailable",
+            ));
+        }
+        sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn load_bitstream_with(
@@ -80,11 +124,10 @@ pub fn load_bitstream_with(
 
     let cur_status = get_fpga_status_with(&read_fpga_reg);
     if cur_status == FpgaStatus::Programming {
-        println!("[*] FPGA bitstream is already being programmed in background, please wait.");
+        println!("[*] FPGA bitstream is already being programmed, please wait.");
         return Ok(());
     }
 
-    // Fast path 1: Check if FPGA is already programmed and active
     if let Ok(ts) = read_fpga_reg(0x00000008) {
         if ts != 0 && ts != 0xFFFFFFFF {
             println!(
@@ -95,73 +138,140 @@ pub fn load_bitstream_with(
         }
     }
 
-    // Fast path 2: Trigger high-speed kernel bitstream loader via sysfs
-    for reload_path in SYSFS_RELOAD_PATHS {
-        if Path::new(reload_path).exists() {
-            println!("[+] Found active h3c-fmcs driver, triggering kernel async reload...");
-            let mut f = OpenOptions::new().write(true).open(reload_path)?;
-            f.write_all(b"1\n")?;
-            println!("[+] FPGA bitstream reload successfully triggered in background.");
-            return Ok(());
+    wait_for_driver(Duration::from_secs(5))?;
+    let mut stream = match crate::h3c_fmcs::FpgaStream::begin(
+        crate::h3c_fmcs::FMCS_FPGA_SOURCE_FILE,
+    ) {
+        Ok(stream) => stream,
+        Err(error) if legacy::is_unsupported_stream_ioctl(&error) => {
+            if path == Path::new(crate::h3c_firmware_source::FILE_IMAGE)
+                && legacy::has_reload_sysfs()
+            {
+                return legacy::trigger_file_reload_and_wait(
+                    read_fpga_reg,
+                    Duration::from_secs(90),
+                    || false,
+                );
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "legacy h3c-fmcs driver does not support streaming arbitrary FPGA paths; upgrade h3c-fmcs",
+            ));
         }
-    }
-
-    println!(
-        "[*] In-kernel loader not available; performing user-space Passive Serial programming..."
-    );
-    export_gpio(GPIO_CLK)?;
-    export_gpio(GPIO_DATA)?;
-    sleep(Duration::from_millis(50));
-
-    set_gpio_direction(GPIO_CLK, "out")?;
-    set_gpio_direction(GPIO_DATA, "out")?;
-
-    let mut clk_file = OpenOptions::new()
-        .write(true)
-        .open(format!("/sys/class/gpio/gpio{GPIO_CLK}/value"))?;
-    let mut data_file = OpenOptions::new()
-        .write(true)
-        .open(format!("/sys/class/gpio/gpio{GPIO_DATA}/value"))?;
-
-    let mut file = File::open(path)?;
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer)?;
-
-    println!(
-        "[*] Clocking {} bytes into FPGA via GPIO {}/{}...",
-        buffer.len(),
-        GPIO_CLK,
-        GPIO_DATA
-    );
-
-    for byte in buffer {
-        for bit in (0..8).rev() {
-            let bit_val = if (byte >> bit) & 1 == 1 { b"1" } else { b"0" };
-            let _ = data_file.write_all(bit_val);
-            let _ = clk_file.write_all(b"1");
-            let _ = clk_file.write_all(b"0");
-        }
-    }
-
-    println!("[+] User-space FPGA programming complete!");
-    Ok(())
+        Err(error) => return Err(error),
+    };
+    crate::h3c_firmware_source::stream_file_path(path, |chunk| stream.write_chunk(chunk))?;
+    stream.finish().map(|_| ())
 }
 
-fn export_gpio(pin: u32) -> io::Result<()> {
-    let path = format!("/sys/class/gpio/gpio{pin}");
-    if !Path::new(&path).exists() {
-        if let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .open("/sys/class/gpio/export")
+/// LEGACY COMPATIBILITY: pre-streaming `h3c-fmcs` drivers that auto-load
+/// `FTTR_TOP.sbit` via `request_firmware` and expose `reload_fpga` sysfs.
+/// Safe to delete wholesale once all deployed devices run the streaming driver.
+pub mod legacy {
+    use super::{get_fpga_status_with, FpgaStatus};
+    use std::fs::OpenOptions;
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    const SYSFS_RELOAD_PATHS: &[&str] = &[
+        "/sys/devices/platform/1fa10000.fmcs/reload_fpga",
+        "/sys/devices/platform/fmcs/reload_fpga",
+    ];
+
+    pub fn is_unsupported_stream_ioctl(error: &io::Error) -> bool {
+        #[cfg(unix)]
         {
-            let _ = f.write_all(pin.to_string().as_bytes());
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::ENOTTY)
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = error;
+            false
         }
     }
-    Ok(())
+
+    pub fn has_reload_sysfs() -> bool {
+        SYSFS_RELOAD_PATHS
+            .iter()
+            .any(|path| Path::new(path).exists())
+    }
+
+    pub fn wait_while_programming(
+        read_fpga_reg: impl Fn(u32) -> io::Result<u32>,
+        timeout: Duration,
+        mut is_stopping: impl FnMut() -> bool,
+    ) -> io::Result<FpgaStatus> {
+        let start = Instant::now();
+        loop {
+            if is_stopping() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "controller stopping",
+                ));
+            }
+            let status = get_fpga_status_with(&read_fpga_reg);
+            if status != FpgaStatus::Programming {
+                return Ok(status);
+            }
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "legacy h3c-fmcs FPGA programming timed out",
+                ));
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn trigger_file_reload_and_wait(
+        read_fpga_reg: impl Fn(u32) -> io::Result<u32>,
+        timeout: Duration,
+        mut is_stopping: impl FnMut() -> bool,
+    ) -> io::Result<()> {
+        let reload_path = SYSFS_RELOAD_PATHS
+            .iter()
+            .find(|path| Path::new(path).exists())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "legacy h3c-fmcs reload_fpga sysfs is unavailable",
+                )
+            })?;
+        let mut file = OpenOptions::new().write(true).open(reload_path)?;
+        file.write_all(b"1\n")?;
+        // Pre-fix drivers enqueue work before updating fpga_status.
+        sleep(Duration::from_millis(50));
+        match wait_while_programming(read_fpga_reg, timeout, &mut is_stopping)? {
+            FpgaStatus::Ready => Ok(()),
+            FpgaStatus::Failed => Err(io::Error::other("legacy FPGA programming failed")),
+            other => Err(io::Error::other(format!(
+                "unexpected legacy FPGA status after reload: {other}"
+            ))),
+        }
+    }
 }
 
-fn set_gpio_direction(pin: u32, dir: &str) -> io::Result<()> {
-    let path = format!("/sys/class/gpio/gpio{pin}/direction");
-    let mut f = OpenOptions::new().write(true).open(path)?;
-    f.write_all(dir.as_bytes())
+#[cfg(test)]
+mod tests {
+    use super::legacy;
+    use std::io;
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_detects_missing_stream_ioctl_errors() {
+        assert!(legacy::is_unsupported_stream_ioctl(
+            &io::Error::from_raw_os_error(libc::EINVAL)
+        ));
+        assert!(legacy::is_unsupported_stream_ioctl(
+            &io::Error::from_raw_os_error(libc::ENOTTY)
+        ));
+        assert!(!legacy::is_unsupported_stream_ioctl(
+            &io::Error::from_raw_os_error(libc::EBUSY)
+        ));
+    }
 }

@@ -12,6 +12,8 @@ pub mod h3c_diagnostics;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_firmware;
 #[cfg(feature = "platform-h3c-hm2004-du")]
+pub mod h3c_firmware_source;
+#[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_fmcs;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub mod h3c_offline;

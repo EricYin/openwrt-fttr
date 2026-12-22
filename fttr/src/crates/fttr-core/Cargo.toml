@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "Local primitives shared by fttrd and fttrctl"
 
 [features]
-platform-h3c-hm2004-du = []
+platform-h3c-hm2004-du = ["dep:flate2"]
 platform-fiberhome-an4475-g2 = []
 platform-tianyi-tyfza1 = []
 device-hl202 = []
@@ -32,3 +32,4 @@ libc = "0.2.191"
 serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = "0.11.3"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"], optional = true }
