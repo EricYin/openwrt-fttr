@@ -185,6 +185,14 @@ static int fmcs_dev_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static int fmcs_fpga_stream_begin(struct fmcs_priv *priv, struct file *file,
+				  u32 source);
+static int fmcs_fpga_stream_write(struct fmcs_priv *priv, struct file *file,
+				  const struct fmcs_fpga_stream_write *req);
+static int fmcs_fpga_stream_finish(struct fmcs_priv *priv, struct file *file,
+				   const u8 sha256[32]);
+static int fmcs_fpga_stream_abort(struct fmcs_priv *priv, struct file *file);
+
 static long fmcs_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct fmcs_priv *priv = file->private_data;
