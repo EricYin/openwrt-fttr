@@ -79,20 +79,26 @@ pub(crate) fn smartlink_upload_cert(
     }
 }
 
-/// On-demand read-only SmartLink inspection snapshot. Never cached.
-pub(crate) fn smartlink_inspect(optical_sn: &str) -> fttr_api::SubGatewaySmartLinkSnapshot {
+/// On-demand read-only SmartLink inspection snapshot with progressive updates. Never cached.
+pub(crate) fn smartlink_inspect_with_progress(
+    optical_sn: &str,
+    on_update: impl FnMut(&fttr_api::SubGatewaySmartLinkSnapshot, usize, usize),
+) -> fttr_api::SubGatewaySmartLinkSnapshot {
     #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
     {
-        super::hwtc::subgateway::inspect::query_smartlink(optical_sn)
+        super::hwtc::subgateway::inspect::query_smartlink_with_progress(optical_sn, on_update)
     }
     #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
     {
+        let _ = on_update;
         fttr_api::SubGatewaySmartLinkSnapshot {
             sampled_at: crate::net_util::now_secs(),
             optical_sn: optical_sn.to_string(),
             generation: None,
             device_info: None,
             protocol_capability: None,
+            advanced_status: None,
+            udm_telemetry: None,
             device_capability: Vec::new(),
             ethernet_ports: Vec::new(),
             wlan_slots: Vec::new(),
@@ -100,6 +106,37 @@ pub(crate) fn smartlink_inspect(optical_sn: &str) -> fttr_api::SubGatewaySmartLi
                 "SmartLink inspection unavailable: build requires device-hwtc and smartlink"
                     .to_string(),
             ],
+        }
+    }
+}
+
+pub(crate) fn smartlink_remote_access(
+    request: fttr_api::SubGatewayRemoteAccessRequest,
+) -> fttr_api::SubGatewayRemoteAccessResult {
+    #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
+    {
+        super::hwtc::set_smartlink_remote_access(request)
+    }
+    #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
+    {
+        let _ = request;
+        fttr_api::SubGatewayRemoteAccessResult::NotSent
+    }
+}
+
+pub(crate) fn smartlink_web_password(
+    request: fttr_api::SubGatewayWebPasswordRequest,
+) -> fttr_api::SubGatewayWebPasswordResult {
+    #[cfg(all(feature = "device-hwtc", feature = "smartlink"))]
+    {
+        super::hwtc::set_smartlink_web_password(request)
+    }
+    #[cfg(not(all(feature = "device-hwtc", feature = "smartlink")))]
+    {
+        let _ = request;
+        fttr_api::SubGatewayWebPasswordResult {
+            iterate_code: fttr_api::SubGatewayRemoteAccessResult::NotSent,
+            web_code: fttr_api::SubGatewayRemoteAccessResult::NotSent,
         }
     }
 }

@@ -27,6 +27,9 @@ const GET_PROTOCOL_CAPABILITY_ACTION: &str = "GetProtocolCapability";
 const GET_DEVICE_CAPABILITY_ACTION: &str = "GetDeviceCapability";
 const GET_SLAVE_ETHERNET_CONFIG_INST_ACTION: &str = "GetSlaveEthernetConfigInst";
 const GET_SLAVE_ETHERNET_CONFIG_ACTION: &str = "GetSlaveEthernetConfig";
+pub const SET_AP_TELNET_ENABLE_ACTION: &str = "SetAPTelnetEnable";
+pub const SET_WEB_CODE_ACTION: &str = "SetWEBCode";
+pub const SET_ITERATE_CODE_ACTION: &str = "SetIterateCode";
 const BBSP_GET_SLAVE_ETHERNET_CONFIG_RPC_ID: u32 = 0x4830_6831;
 const BBSP_GET_SLAVE_ETHERNET_CONFIG_INST_RPC_ID: u32 = 0x4830_6833;
 #[cfg(any(test, feature = "smartlink-diagnostics"))]
@@ -34,6 +37,8 @@ pub(super) const BBSP_SET_NATIVE_VLAN_RPC_ID: u32 = 0x4761_7047;
 #[cfg(any(test, feature = "smartlink-diagnostics"))]
 pub(super) const BBSP_SET_TEMPLATE_RPC_ID: u32 = 0x4830_7060;
 pub(crate) const UDM_RPC_ID: u32 = 0x4720_1050;
+pub(crate) const SSMP_SET_WEB_CODE_RPC_ID: u32 = 0x4760_4293;
+pub(crate) const SSMP_SET_ITERATE_CODE_RPC_ID: u32 = 0x4760_4294;
 #[cfg(test)]
 const GET_DEVICE_INFO: u32 = 0x5179_ddb4;
 
@@ -392,6 +397,498 @@ pub fn get_protocol_capability_request(
     )
 }
 
+/// Service selector for the explicitly requested remote-access control action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAccessService {
+    Telnet,
+    Ssh,
+}
+
+/// Construct the K155-tested UDM action. The caller must independently enforce
+/// target identity, session generation, authorization and at-most-once dispatch.
+pub fn set_ap_telnet_enable_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    enable: bool,
+    source_ip: std::net::Ipv4Addr,
+    service: RemoteAccessService,
+) -> io::Result<Frame> {
+    if source_ip.is_unspecified() || source_ip.is_broadcast() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid source IPv4",
+        ));
+    }
+    let cli_type = match service {
+        RemoteAccessService::Telnet => 0,
+        RemoteAccessService::Ssh => 1,
+    };
+    let xml = format!("<SetAPTelnetEnable><Enable>{}</Enable><SrcIPAddr>{source_ip}</SrcIPAddr><CliType>{cli_type}</CliType></SetAPTelnetEnable>", u8::from(enable));
+    rpc_xml_request(
+        source,
+        destination,
+        sequence,
+        caller,
+        UDM_RPC_ID,
+        7,
+        SET_AP_TELNET_ENABLE_ACTION,
+        48,
+        4096,
+        xml.as_bytes(),
+    )
+}
+
+/// The device response is only an acknowledgement, not service-state evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAccessReply {
+    Rejected {
+        return_code: i32,
+        error_code: Option<u32>,
+    },
+    AcceptedUnverified,
+    Unknown,
+}
+
+/// Classify an associated reply without retaining error descriptions or XML.
+pub fn classify_remote_access_reply(request: &Frame, response: &Frame) -> RemoteAccessReply {
+    if request.payload.len() < RPC_HEADER_LEN
+        || word(&request.payload, 8) != UDM_RPC_ID
+        || !is_wifi_action_response(request, response, SET_AP_TELNET_ENABLE_ACTION)
+    {
+        return RemoteAccessReply::Unknown;
+    }
+    let Ok((return_code, _, xml)) = response_xml_body(response) else {
+        return RemoteAccessReply::Unknown;
+    };
+    if return_code != 0 {
+        return RemoteAccessReply::Rejected {
+            return_code,
+            error_code: None,
+        };
+    }
+    let mut error_code = None;
+    let mut count = 0;
+    let root = scan_xml_tags(
+        xml,
+        |_, _, _| {},
+        |parents, tag, value| {
+            if parents.len() == 1 && tag == "ErrorCode" {
+                count += 1;
+                error_code = value.trim().parse::<u32>().ok();
+            }
+        },
+    );
+    if !matches!(
+        root.as_deref(),
+        Ok("SetAPTelnetEnable" | "SetAPTelnetEnableResponse")
+    ) || count != 1
+    {
+        return RemoteAccessReply::Unknown;
+    }
+    match error_code {
+        Some(0) => RemoteAccessReply::AcceptedUnverified,
+        Some(code) => RemoteAccessReply::Rejected {
+            return_code,
+            error_code: Some(code),
+        },
+        None => RemoteAccessReply::Unknown,
+    }
+}
+
+/// Build the V152-derived SSMP `SetWEBCode` XML request (single 202-byte record).
+/// Callers must pass pre-derived PBKDF2 hex and salt; no plaintext passwords.
+pub fn set_web_code_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    web_code_hex: &str,
+    web_mode: u32,
+    salt: &str,
+    web_user_code: &str,
+    web_index: u32,
+) -> io::Result<Frame> {
+    if web_code_hex.len() != 64 || !web_code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebCode digest",
+        ));
+    }
+    if salt.len() != 24 || !salt.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebCode salt",
+        ));
+    }
+    let mut xml = String::with_capacity(256);
+    xml.push_str("<SetWEBCode>");
+    push_escaped_xml_tag(&mut xml, "WebCode", web_code_hex, 127)?;
+    xml.push_str(&format!("<WebMode>{web_mode}</WebMode>"));
+    push_escaped_xml_tag(&mut xml, "Salt", salt, 32)?;
+    push_escaped_xml_tag(&mut xml, "WebUserCode", web_user_code, 32)?;
+    xml.push_str(&format!("<NewWebIndex>{web_index}</NewWebIndex>"));
+    xml.push_str("</SetWEBCode>");
+    rpc_xml_request(
+        source,
+        destination,
+        sequence,
+        caller,
+        SSMP_SET_WEB_CODE_RPC_ID,
+        31,
+        SET_WEB_CODE_ACTION,
+        202,
+        4096,
+        xml.as_bytes(),
+    )
+}
+
+/// Build the V152-derived SSMP `SetIterateCode` XML request (single 169-byte record
+/// matching `CoverActionConfig.xml`).
+pub fn set_iterate_code_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    iterate_code_hex: &str,
+    salt: &str,
+    count: u32,
+    hash_type: u32,
+) -> io::Result<Frame> {
+    if iterate_code_hex.len() != 64 || !iterate_code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebIterateCode digest",
+        ));
+    }
+    if salt.len() != 24 || !salt.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebIterateCode salt",
+        ));
+    }
+    let mut xml = String::with_capacity(256);
+    xml.push_str("<SetIterateCode>");
+    push_escaped_xml_tag(&mut xml, "WebIterateCode", iterate_code_hex, 127)?;
+    push_escaped_xml_tag(&mut xml, "Salt", salt, 32)?;
+    xml.push_str(&format!(
+        "<Count>{count}</Count><HashType>{hash_type}</HashType>"
+    ));
+    xml.push_str("</SetIterateCode>");
+    rpc_xml_request(
+        source,
+        destination,
+        sequence,
+        caller,
+        SSMP_SET_ITERATE_CODE_RPC_ID,
+        15,
+        SET_ITERATE_CODE_ACTION,
+        169,
+        4096,
+        xml.as_bytes(),
+    )
+}
+
+/// Build a multi-instance XML `SetIterateCode` request matching `udm_xml_transform.c` (`sub_4784`).
+/// Record 0 carries the active digest/salt; record 1 is left empty (`mask=0` / omitted).
+pub fn set_iterate_code_multi_xml_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    iterate_code_hex: &str,
+    salt: &str,
+    count: u32,
+    hash_type: u32,
+) -> io::Result<Frame> {
+    if iterate_code_hex.len() != 64 || !iterate_code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebIterateCode digest",
+        ));
+    }
+    if salt.len() != 24 || !salt.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebIterateCode salt",
+        ));
+    }
+    let mut xml = String::with_capacity(512);
+    xml.push_str("<SetIterateCode><SetIterateCode NumberOfInstances=\"2\">");
+    xml.push_str(&format!(
+        "<SetIterateCodeInstance1 WebIterateCode=\"{iterate_code_hex}\" Salt=\"{salt}\" Count=\"{count}\" HashType=\"{hash_type}\"/>"
+    ));
+    xml.push_str("<SetIterateCodeInstance2/>");
+    xml.push_str("</SetIterateCode></SetIterateCode>");
+    rpc_xml_request(
+        source,
+        destination,
+        sequence,
+        caller,
+        SSMP_SET_ITERATE_CODE_RPC_ID,
+        15,
+        SET_ITERATE_CODE_ACTION,
+        350,
+        4096,
+        xml.as_bytes(),
+    )
+}
+
+/// Build a SmartLink v2 binary (`format=0`) RPC request that bypasses XML conversion
+/// on both sender and receiver (`RPC_ConvertXmlToData` / `RPC_ConvertDataToXml`).
+#[allow(clippy::too_many_arguments)]
+fn rpc_binary_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    rpc_id: u32,
+    mask: u32,
+    action_name: &str,
+    body: &[u8],
+    reply_capacity: u32,
+) -> io::Result<Frame> {
+    if body.is_empty() || body.len() > 1024 * 1024 - RPC_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid binary payload length",
+        ));
+    }
+    let mut payload = vec![0u8; RPC_HEADER_LEN + body.len()];
+    for (offset, value) in [
+        (4, mask),
+        (8, rpc_id),
+        (12, crc32(action_name.as_bytes())),
+        (16, caller),
+        (20, body.len() as u32),
+        (24, reply_capacity),
+    ] {
+        payload[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    payload[RPC_HEADER_LEN..].copy_from_slice(body);
+    Ok(Frame {
+        header: Header {
+            format: 0,
+            sequence,
+            source,
+            destination,
+            kind: Kind::Request,
+        },
+        payload,
+    })
+}
+
+/// Build a binary (`format=0`) SSMP `SetWEBCode` request:
+/// 64-byte action name + 4-byte mask + 202-byte record = 270 bytes (`DM_CheckRpcParaValid(..., 270)`).
+/// Bypasses `RPC_ConvertResponseToXmlInner` (`-232325079`).
+#[allow(clippy::too_many_arguments)]
+pub fn set_web_code_binary_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    web_code_hex: &str,
+    web_mode: u32,
+    salt: &str,
+    web_user_code: &str,
+    web_index: u32,
+) -> io::Result<Frame> {
+    if web_code_hex.len() != 64 || !web_code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebCode digest",
+        ));
+    }
+    if salt.len() != 24 || !salt.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebCode salt",
+        ));
+    }
+    if web_user_code.len() > 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebUserCode length",
+        ));
+    }
+    let mut body = [0u8; 64 + 4 + 202];
+    let name = SET_WEB_CODE_ACTION.as_bytes();
+    body[..name.len()].copy_from_slice(name);
+    body[64..68].copy_from_slice(&31u32.to_le_bytes());
+    let rec = &mut body[68..68 + 202];
+    rec[..web_code_hex.len()].copy_from_slice(web_code_hex.as_bytes());
+    rec[128..132].copy_from_slice(&web_mode.to_le_bytes());
+    rec[132..132 + salt.len()].copy_from_slice(salt.as_bytes());
+    rec[165..165 + web_user_code.len()].copy_from_slice(web_user_code.as_bytes());
+    rec[198..202].copy_from_slice(&web_index.to_le_bytes());
+    rpc_binary_request(
+        source,
+        destination,
+        sequence,
+        caller,
+        SSMP_SET_WEB_CODE_RPC_ID,
+        31,
+        SET_WEB_CODE_ACTION,
+        &body,
+        332,
+    )
+}
+
+/// Build a binary (`format=0`) SSMP `SetIterateCode` request:
+/// 64-byte action name + 4-byte mask + 2×169-byte records = 406 bytes
+/// (satisfies `DM_PDT_AP_SetIterateCode`'s `a3 > 0x195` check).
+/// Record 0 carries the active digest/salt; record 1 is zeroed.
+#[allow(clippy::too_many_arguments)]
+pub fn set_iterate_code_binary_request(
+    source: Address,
+    destination: Address,
+    sequence: u32,
+    caller: u32,
+    iterate_code_hex: &str,
+    salt: &str,
+    count: u32,
+    hash_type: u32,
+) -> io::Result<Frame> {
+    if iterate_code_hex.len() != 64 || !iterate_code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebIterateCode digest",
+        ));
+    }
+    if salt.len() != 24 || !salt.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebIterateCode salt",
+        ));
+    }
+    let mut body = [0u8; 64 + 4 + 2 * 169];
+    let name = SET_ITERATE_CODE_ACTION.as_bytes();
+    body[..name.len()].copy_from_slice(name);
+    body[64..68].copy_from_slice(&15u32.to_le_bytes());
+    let rec0 = &mut body[68..68 + 169];
+    rec0[..iterate_code_hex.len()].copy_from_slice(iterate_code_hex.as_bytes());
+    rec0[128..128 + salt.len()].copy_from_slice(salt.as_bytes());
+    rec0[161..165].copy_from_slice(&count.to_le_bytes());
+    rec0[165..169].copy_from_slice(&hash_type.to_le_bytes());
+    rpc_binary_request(
+        source,
+        destination,
+        sequence,
+        caller,
+        SSMP_SET_ITERATE_CODE_RPC_ID,
+        15,
+        SET_ITERATE_CODE_ACTION,
+        &body,
+        332,
+    )
+}
+
+/// Classify a correlated binary (`format=0`) SSMP password sync reply.
+/// Layout after the 28-byte RPC header: action_name[64], instance_count(u32),
+/// reply_mask(u32), NewErrorCode(u32), NewErrorDescription[256] (332 bytes total).
+/// Both `HW_DM_PDT_AP_SetWeBCode` and `DM_PDT_AP_SetIterateCode` leave the reply
+/// buffer untouched when returning 0, so `return_code == 0` with an unset mask is
+/// classified as `AcceptedUnverified`.
+pub fn classify_binary_web_password_reply(
+    request: &Frame,
+    response: &Frame,
+    rpc_id: u32,
+    action_name: &str,
+) -> RemoteAccessReply {
+    if request.header.format != 0
+        || response.header.format != 0
+        || request.payload.len() < RPC_HEADER_LEN
+        || response.payload.len() < RPC_HEADER_LEN
+        || word(&request.payload, 8) != rpc_id
+        || !is_wifi_action_response(request, response, action_name)
+    {
+        return RemoteAccessReply::Unknown;
+    }
+    let return_code = i32::from_le_bytes(response.payload[20..24].try_into().unwrap());
+    if return_code != 0 {
+        return RemoteAccessReply::Rejected {
+            return_code,
+            error_code: None,
+        };
+    }
+    if response.payload.len() >= RPC_HEADER_LEN + 76 {
+        let inst_count = word(&response.payload, RPC_HEADER_LEN + 64);
+        let reply_mask = word(&response.payload, RPC_HEADER_LEN + 68);
+        if inst_count == 1 && (reply_mask & 1) != 0 {
+            let error_code = word(&response.payload, RPC_HEADER_LEN + 72);
+            return match error_code {
+                0 => RemoteAccessReply::AcceptedUnverified,
+                code => RemoteAccessReply::Rejected {
+                    return_code: 0,
+                    error_code: Some(code),
+                },
+            };
+        }
+    }
+    RemoteAccessReply::AcceptedUnverified
+}
+
+/// RPC reply serialization error (`0xf2270029`) observed on `SetWEBCode` even when
+/// the handler executes and updates the password; classify as `Unknown` rather than `Rejected`.
+const RPC_ERR_RESPONSE_TO_XML: i32 = -232325079;
+
+/// Classify a correlated SSMP password sync reply (`SetWEBCode` / `SetIterateCode`).
+/// Requires explicit `NewErrorCode` (or `ErrorCode`) in a matching root tag.
+pub fn classify_web_password_reply(
+    request: &Frame,
+    response: &Frame,
+    rpc_id: u32,
+    action_name: &str,
+) -> RemoteAccessReply {
+    if request.payload.len() < RPC_HEADER_LEN
+        || word(&request.payload, 8) != rpc_id
+        || !is_wifi_action_response(request, response, action_name)
+    {
+        return RemoteAccessReply::Unknown;
+    }
+    let Ok((return_code, _, xml)) = response_xml_body(response) else {
+        return RemoteAccessReply::Unknown;
+    };
+    if return_code == RPC_ERR_RESPONSE_TO_XML && action_name == SET_WEB_CODE_ACTION {
+        return RemoteAccessReply::Unknown;
+    }
+    if return_code != 0 {
+        return RemoteAccessReply::Rejected {
+            return_code,
+            error_code: None,
+        };
+    }
+    let response_tag = format!("{action_name}Response");
+    let mut error_code = None;
+    let mut count = 0;
+    let root = scan_xml_tags(
+        xml,
+        |_, _, _| {},
+        |parents, tag, value| {
+            if parents.len() == 1 && matches!(tag, "NewErrorCode" | "ErrorCode") {
+                count += 1;
+                error_code = value.trim().parse::<u32>().ok();
+            }
+        },
+    );
+    if !matches!(
+        root.as_deref(),
+        Ok(tag) if tag == action_name || tag == response_tag
+    ) || count != 1
+    {
+        return RemoteAccessReply::Unknown;
+    }
+    match error_code {
+        Some(0) => RemoteAccessReply::AcceptedUnverified,
+        Some(code) => RemoteAccessReply::Rejected {
+            return_code,
+            error_code: Some(code),
+        },
+        None => RemoteAccessReply::Unknown,
+    }
+}
+
 /// Build a read-only `GetDeviceCapability` request.
 pub fn get_device_capability_request(
     source: Address,
@@ -526,11 +1023,18 @@ pub fn is_action_response(request: &Frame, response: &Frame, action_hash: u32) -
         req_rpc_id,
         WIFI_RPC_ID
             | UDM_RPC_ID
+            | SSMP_SET_WEB_CODE_RPC_ID
+            | SSMP_SET_ITERATE_CODE_RPC_ID
             | BBSP_GET_SLAVE_ETHERNET_CONFIG_RPC_ID
             | BBSP_GET_SLAVE_ETHERNET_CONFIG_INST_RPC_ID
     ) || diag_rpc_id;
+    let allows_binary = matches!(
+        req_rpc_id,
+        SSMP_SET_WEB_CODE_RPC_ID | SSMP_SET_ITERATE_CODE_RPC_ID
+    );
+    let format_ok = request.header.format == 1 || (request.header.format == 0 && allows_binary);
     matches!(request.header.kind, Kind::Request)
-        && request.header.format == 1
+        && format_ok
         && request.payload.len() >= RPC_HEADER_LEN
         && known_rpc_id
         && word(&request.payload, 12) == action_hash
@@ -1274,6 +1778,256 @@ fn build_test_xml_response_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_access_encodes_and_classifies_only_correlated_explicit_results() {
+        let src = Address {
+            device: 1,
+            service: 1,
+        };
+        let dst = Address {
+            device: 7,
+            service: AP_WIFI_SERVICE_ID,
+        };
+        for (service, cli) in [
+            (RemoteAccessService::Telnet, 0),
+            (RemoteAccessService::Ssh, 1),
+        ] {
+            for enable in [false, true] {
+                let req = set_ap_telnet_enable_request(
+                    src,
+                    dst,
+                    42,
+                    1,
+                    enable,
+                    "192.0.2.1".parse().unwrap(),
+                    service,
+                )
+                .unwrap();
+                assert_eq!(word(&req.payload, 4), 7);
+                assert_eq!(word(&req.payload, 8), UDM_RPC_ID);
+                assert_eq!(word(&req.payload, 20), 48);
+                let xml = std::str::from_utf8(&req.payload[28..]).unwrap();
+                assert!(xml.contains(&format!("<Enable>{}</Enable>", u8::from(enable))));
+                assert!(xml.contains(&format!("<CliType>{cli}</CliType>")));
+                assert!(xml.contains("<SrcIPAddr>192.0.2.1</SrcIPAddr>"));
+                for (body, result) in [
+                    ("<SetAPTelnetEnable><ErrorCode>0</ErrorCode></SetAPTelnetEnable>", RemoteAccessReply::AcceptedUnverified),
+                    ("<SetAPTelnetEnable><ErrorCode>2</ErrorCode></SetAPTelnetEnable>", RemoteAccessReply::Rejected { return_code: 0, error_code: Some(2) }),
+                    ("<SetAPTelnetEnable/>", RemoteAccessReply::Unknown),
+                    ("<Other><ErrorCode>0</ErrorCode></Other>", RemoteAccessReply::Unknown),
+                    ("<SetAPTelnetEnable><ErrorCode>0</ErrorCode><ErrorCode>0</ErrorCode></SetAPTelnetEnable>", RemoteAccessReply::Unknown),
+                ] {
+                    let response = test_xml_response_frame(&req, 0, body);
+                    assert_eq!(classify_remote_access_reply(&req, &response), result);
+                }
+                let mut response = test_xml_response_frame(&req, 1, "");
+                assert_eq!(
+                    classify_remote_access_reply(&req, &response),
+                    RemoteAccessReply::Rejected {
+                        return_code: 1,
+                        error_code: None
+                    }
+                );
+                response.header.sequence += 1;
+                assert_eq!(
+                    classify_remote_access_reply(&req, &response),
+                    RemoteAccessReply::Unknown
+                );
+                let mut wrong_rpc = req.clone();
+                wrong_rpc.payload[8..12].copy_from_slice(&WIFI_RPC_ID.to_le_bytes());
+                response.header.sequence -= 1;
+                assert_eq!(
+                    classify_remote_access_reply(&wrong_rpc, &response),
+                    RemoteAccessReply::Unknown
+                );
+            }
+        }
+        for ip in ["0.0.0.0", "255.255.255.255"] {
+            assert!(set_ap_telnet_enable_request(
+                src,
+                dst,
+                1,
+                1,
+                true,
+                ip.parse().unwrap(),
+                RemoteAccessService::Ssh
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn ssmp_responses_still_require_matching_sequence_route_and_action() {
+        let source = Address {
+            device: 1,
+            service: 2,
+        };
+        let destination = Address {
+            device: 7,
+            service: 3,
+        };
+        for (rpc_id, action) in [
+            (SSMP_SET_WEB_CODE_RPC_ID, "SetWEBCode"),
+            (SSMP_SET_ITERATE_CODE_RPC_ID, "SetIterateCode"),
+        ] {
+            let request = rpc_xml_request(
+                source,
+                destination,
+                42,
+                1,
+                rpc_id,
+                0,
+                action,
+                0,
+                256,
+                b"<x/>",
+            )
+            .unwrap();
+            let mut response = Frame {
+                header: Header {
+                    format: 1,
+                    sequence: 42,
+                    source: destination,
+                    destination: source,
+                    kind: Kind::Response,
+                },
+                payload: vec![0; RPC_HEADER_LEN],
+            };
+            response.payload[12..16].copy_from_slice(&crc32(action.as_bytes()).to_le_bytes());
+            assert!(is_wifi_action_response(&request, &response, action));
+            response.header.sequence += 1;
+            assert!(!is_wifi_action_response(&request, &response, action));
+            response.header.sequence -= 1;
+            response.header.source.device += 1;
+            assert!(!is_wifi_action_response(&request, &response, action));
+            response.header.source.device -= 1;
+            response.payload[12] ^= 1;
+            assert!(!is_wifi_action_response(&request, &response, action));
+        }
+    }
+
+    #[test]
+    fn binary_format_zero_is_only_allowed_for_ssmp_password_actions() {
+        let source = Address {
+            device: 1,
+            service: 2,
+        };
+        let destination = Address {
+            device: 7,
+            service: 3,
+        };
+        let salt = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let web_req =
+            set_web_code_binary_request(source, destination, 10, 1, digest, 3, salt, "", 2)
+                .unwrap();
+        assert_eq!(web_req.header.format, 0);
+        assert_eq!(web_req.payload.len(), RPC_HEADER_LEN + 270);
+        assert_eq!(word(&web_req.payload, 20), 270);
+        assert_eq!(word(&web_req.payload, 24), 332);
+        assert_eq!(word(&web_req.payload, RPC_HEADER_LEN + 64), 31);
+        assert_eq!(word(&web_req.payload, RPC_HEADER_LEN + 68 + 128), 3);
+        assert_eq!(word(&web_req.payload, RPC_HEADER_LEN + 68 + 198), 2);
+
+        let iter_req =
+            set_iterate_code_binary_request(source, destination, 11, 1, digest, salt, 10000, 0)
+                .unwrap();
+        assert_eq!(iter_req.header.format, 0);
+        assert_eq!(iter_req.payload.len(), RPC_HEADER_LEN + 406);
+        assert_eq!(word(&iter_req.payload, 20), 406);
+        assert_eq!(word(&iter_req.payload, 24), 332);
+        assert_eq!(word(&iter_req.payload, RPC_HEADER_LEN + 64), 15);
+        assert_eq!(word(&iter_req.payload, RPC_HEADER_LEN + 68 + 161), 10000);
+        assert_eq!(word(&iter_req.payload, RPC_HEADER_LEN + 68 + 165), 0);
+        assert!(iter_req.payload[RPC_HEADER_LEN + 68 + 169..]
+            .iter()
+            .all(|&b| b == 0));
+
+        let make_bin_reply = |req: &Frame, format: u32, rc: i32, inst: u32, mask: u32, err: u32| {
+            let mut payload = vec![0u8; RPC_HEADER_LEN + 332];
+            payload[8..12].copy_from_slice(&req.payload[8..12]);
+            payload[12..16].copy_from_slice(&req.payload[12..16]);
+            payload[20..24].copy_from_slice(&rc.to_le_bytes());
+            payload[24..28].copy_from_slice(&332u32.to_le_bytes());
+            payload[RPC_HEADER_LEN + 64..RPC_HEADER_LEN + 68].copy_from_slice(&inst.to_le_bytes());
+            payload[RPC_HEADER_LEN + 68..RPC_HEADER_LEN + 72].copy_from_slice(&mask.to_le_bytes());
+            payload[RPC_HEADER_LEN + 72..RPC_HEADER_LEN + 76].copy_from_slice(&err.to_le_bytes());
+            Frame {
+                header: Header {
+                    format,
+                    sequence: req.header.sequence,
+                    source: destination,
+                    destination: source,
+                    kind: Kind::Response,
+                },
+                payload,
+            }
+        };
+
+        assert_eq!(
+            classify_binary_web_password_reply(
+                &iter_req,
+                &make_bin_reply(&iter_req, 0, 0, 0, 0, 0),
+                SSMP_SET_ITERATE_CODE_RPC_ID,
+                SET_ITERATE_CODE_ACTION
+            ),
+            RemoteAccessReply::AcceptedUnverified
+        );
+        assert_eq!(
+            classify_binary_web_password_reply(
+                &iter_req,
+                &make_bin_reply(&iter_req, 0, 0, 1, 1, 0),
+                SSMP_SET_ITERATE_CODE_RPC_ID,
+                SET_ITERATE_CODE_ACTION
+            ),
+            RemoteAccessReply::AcceptedUnverified
+        );
+        assert_eq!(
+            classify_binary_web_password_reply(
+                &iter_req,
+                &make_bin_reply(&iter_req, 0, 0, 1, 1, 7),
+                SSMP_SET_ITERATE_CODE_RPC_ID,
+                SET_ITERATE_CODE_ACTION
+            ),
+            RemoteAccessReply::Rejected {
+                return_code: 0,
+                error_code: Some(7)
+            }
+        );
+        assert_eq!(
+            classify_binary_web_password_reply(
+                &web_req,
+                &make_bin_reply(&web_req, 0, 1, 0, 0, 0),
+                SSMP_SET_WEB_CODE_RPC_ID,
+                SET_WEB_CODE_ACTION
+            ),
+            RemoteAccessReply::Rejected {
+                return_code: 1,
+                error_code: None
+            }
+        );
+        assert_eq!(
+            classify_binary_web_password_reply(
+                &web_req,
+                &make_bin_reply(&web_req, 1, 0, 0, 0, 0),
+                SSMP_SET_WEB_CODE_RPC_ID,
+                SET_WEB_CODE_ACTION
+            ),
+            RemoteAccessReply::Unknown
+        );
+
+        let mut dev_req = get_device_info_request(source, destination, 12, 1).unwrap();
+        dev_req.header.format = 0;
+        let mut dev_resp = make_bin_reply(&dev_req, 0, 0, 0, 0, 0);
+        dev_resp.payload[12..16].copy_from_slice(&GET_DEVICE_INFO.to_le_bytes());
+        assert!(!is_wifi_action_response(
+            &dev_req,
+            &dev_resp,
+            GET_DEVICE_INFO_ACTION
+        ));
+    }
 
     #[test]
     fn device_info_request_and_response_require_matching_route_and_action() {

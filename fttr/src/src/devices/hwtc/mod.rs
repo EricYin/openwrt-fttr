@@ -6,6 +6,10 @@ pub mod k155;
 pub mod service;
 #[cfg(feature = "smartlink")]
 pub(crate) mod subgateway;
+#[cfg(feature = "smartlink")]
+pub(crate) use k155::remote_access::set as set_smartlink_remote_access;
+#[cfg(feature = "smartlink")]
+pub(crate) use k155::web_password::set as set_smartlink_web_password;
 pub mod v152;
 pub(crate) use k155::ploam::is_private_message_id as is_private_ploam_message;
 pub(crate) use k155::ploam::manager::PrivatePloamManager;

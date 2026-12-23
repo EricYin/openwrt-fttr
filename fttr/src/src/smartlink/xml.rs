@@ -263,7 +263,7 @@ pub(super) fn scan_xml_tags(
     root_tag.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing XML root"))
 }
 
-pub(super) fn field_value<'a>(fields: &'a [XmlFieldEntry], names: &[&str]) -> Option<&'a str> {
+pub(crate) fn field_value<'a>(fields: &'a [XmlFieldEntry], names: &[&str]) -> Option<&'a str> {
     fields
         .iter()
         .rev()

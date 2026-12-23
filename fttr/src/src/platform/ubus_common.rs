@@ -31,11 +31,47 @@ pub(crate) fn subgateway_smartlink_query(
     if optical_sn.is_empty() {
         return Err(2);
     }
-    response(jobs.start("subgateway", move || {
-        let snapshot = crate::devices::smartlink_inspect(&optical_sn);
+    response(jobs.start_with_progress("subgateway", move |progress| {
+        let snapshot = crate::devices::smartlink_inspect_with_progress(
+            &optical_sn,
+            |partial, done, expected| {
+                if let Ok(value) = serde_json::to_value(partial) {
+                    progress.update_snapshot(
+                        fttr_jobs::Phase::Smartlink,
+                        done,
+                        Some(expected),
+                        value,
+                    );
+                }
+            },
+        );
         serde_json::to_value(snapshot).unwrap_or_else(
             |_| serde_json::json!({"error": "SmartLink snapshot serialization failed"}),
         )
+    }))
+}
+
+pub(crate) fn subgateway_remote_access(
+    jobs: &fttr_jobs::Jobs,
+    request: SubGatewayRemoteAccessRequest,
+) -> Result<JobStartReply, i32> {
+    response(jobs.start("subgateway", move || {
+        serde_json::to_value(crate::devices::smartlink_remote_access(request))
+            .unwrap_or_else(|_| serde_json::json!({"status": "unknown"}))
+    }))
+}
+
+pub(crate) fn subgateway_web_password(
+    jobs: &fttr_jobs::Jobs,
+    request: SubGatewayWebPasswordRequest,
+) -> Result<JobStartReply, i32> {
+    response(jobs.start("subgateway", move || {
+        serde_json::to_value(crate::devices::smartlink_web_password(request)).unwrap_or_else(|_| {
+            serde_json::json!({
+                "iterate_code": {"status": "unknown"},
+                "web_code": {"status": "unknown"}
+            })
+        })
     }))
 }
 

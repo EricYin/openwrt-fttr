@@ -69,6 +69,9 @@ fn render() -> BTreeMap<&'static str, String> {
     add::<HlExecReply>(&mut types);
     add::<HlQuery>(&mut types);
     add::<SubGatewaySmartLinkSnapshot>(&mut types);
+    add::<SubGatewayRemoteAccessService>(&mut types);
+    add::<SubGatewayRemoteAccessResult>(&mut types);
+    add::<SubGatewayWebPasswordResult>(&mut types);
     add::<FpgaDelta>(&mut types);
     let type_names = imports.into_iter().collect::<Vec<_>>().join(", ");
     let type_source = format!("{banner}{}", types.values().cloned().collect::<String>())
@@ -305,6 +308,7 @@ mod tests {
             JOB_RELEASE.name,
             HL202_REPORT.name,
             HL202_ACCOUNTS_START.name,
+            SUBGATEWAY_REMOTE_ACCESS.name,
             NPU_SET.name,
         ] {
             assert!(group["write"]["ubus"][OBJECT]

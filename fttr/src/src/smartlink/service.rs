@@ -25,11 +25,13 @@ use rustls::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    hash::{BuildHasher, Hasher, RandomState},
+    io,
     net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex, OnceLock,
     },
@@ -167,6 +169,28 @@ pub(crate) struct RpcRequest {
     pub(crate) frame: Frame,
     pub(crate) action: String,
     pub(crate) reply: SyncSender<io::Result<Frame>>,
+    guard: Option<WriteGuard>,
+}
+
+const PENDING: u8 = 0;
+const STARTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+struct WriteGuard {
+    optical_sn: String,
+    state: Arc<AtomicU8>,
+}
+
+pub(crate) enum GuardedRpcFailure {
+    NotSent,
+    Unknown,
+}
+
+fn cancel_write(state: &AtomicU8) -> GuardedRpcFailure {
+    match state.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
+        Err(STARTED) => GuardedRpcFailure::Unknown,
+        _ => GuardedRpcFailure::NotSent,
+    }
 }
 
 struct PeerRecord {
@@ -188,11 +212,24 @@ struct TopologySnapshot {
 
 /// Thread-safe registry mapping peer MAC keys (`format_mac_key`, 12-hex uppercase)
 /// to active SmartLink sessions, correlated to `optical_sn` via fresh O5 FDB topology.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SmartLinkRegistry {
     peers: Arc<Mutex<BTreeMap<String, PeerRecord>>>,
     topology: Arc<Mutex<TopologySnapshot>>,
     next_generation: Arc<Mutex<u64>>,
+}
+
+impl Default for SmartLinkRegistry {
+    fn default() -> Self {
+        // A snapshot from an earlier daemon must not match the first session by counter reset.
+        // Reserve bits for the counter and stay within JavaScript's safe integer range.
+        let initial = RandomState::new().build_hasher().finish() & ((1 << 48) - 1);
+        Self {
+            peers: Default::default(),
+            topology: Default::default(),
+            next_generation: Arc::new(Mutex::new(initial)),
+        }
+    }
 }
 
 impl SmartLinkRegistry {
@@ -315,7 +352,17 @@ impl SmartLinkRegistry {
         optical_sn: &str,
         now: u64,
     ) -> Result<Option<SessionSummary>, &'static str> {
-        let topo = self.topology.lock().unwrap().clone();
+        let topo = self.topology.lock().unwrap();
+        let peers = self.peers.lock().unwrap();
+        Self::resolve_locked(&topo, &peers, optical_sn, now)
+    }
+
+    fn resolve_locked(
+        topo: &TopologySnapshot,
+        peers: &BTreeMap<String, PeerRecord>,
+        optical_sn: &str,
+        now: u64,
+    ) -> Result<Option<SessionSummary>, &'static str> {
         if topo.error.is_some() {
             return Err("ONU FDB link topology unavailable");
         }
@@ -328,7 +375,6 @@ impl SmartLinkRegistry {
         if !topo.online_onus.contains(optical_sn) {
             return Ok(None);
         }
-        let peers = self.peers.lock().unwrap();
         let mut matches = peers.iter().filter(|(mac_key, record)| {
             record.state == SessionState::Online
                 && record.rpc_tx.is_some()
@@ -351,6 +397,28 @@ impl SmartLinkRegistry {
             })),
             _ => Err("multiple active SmartLink peers originate from this ONU; identity ambiguous"),
         }
+    }
+
+    fn guarded_write(
+        &self,
+        key: &str,
+        generation: u64,
+        guard: &WriteGuard,
+        send: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let topo = self.topology.lock().unwrap();
+        let peers = self.peers.lock().unwrap();
+        if !Self::resolve_locked(&topo, &peers, &guard.optical_sn, now_secs())
+            .is_ok_and(|peer| peer.is_some_and(|p| p.key == key && p.generation == generation))
+            || guard
+                .state
+                .compare_exchange(PENDING, STARTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err(io::Error::other("SmartLink write no longer eligible"));
+        }
+        // Keep the binding stable through the write/flush, but not the response wait.
+        send()
     }
 
     pub fn online_count(&self, now: u64) -> usize {
@@ -406,6 +474,7 @@ impl SmartLinkRegistry {
                 frame,
                 action: action.to_string(),
                 reply: reply_tx,
+                guard: None,
             })
             .map_err(|_| {
                 io::Error::new(
@@ -478,6 +547,51 @@ impl RegistryRpcClient {
 
     pub fn generation(&self) -> u64 {
         self.expected_generation
+    }
+
+    pub(crate) fn call_guarded(
+        &self,
+        optical_sn: &str,
+        frame: Frame,
+        action: &str,
+    ) -> Result<Frame, GuardedRpcFailure> {
+        let sender = self
+            .registry
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.peer_key)
+            .filter(|peer| peer.generation == self.expected_generation)
+            .and_then(|peer| peer.rpc_tx.clone())
+            .ok_or(GuardedRpcFailure::NotSent)?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        let state = Arc::new(AtomicU8::new(PENDING));
+        sender
+            .try_send(RpcRequest {
+                frame,
+                action: action.to_owned(),
+                reply,
+                guard: Some(WriteGuard {
+                    optical_sn: optical_sn.to_owned(),
+                    state: state.clone(),
+                }),
+            })
+            .map_err(|_| GuardedRpcFailure::NotSent)?;
+        match rx.recv_timeout(RPC_CALL_TIMEOUT + Duration::from_secs(7)) {
+            Ok(Ok(frame))
+                if self
+                    .registry
+                    .resolve_for_optical_sn(optical_sn, now_secs())
+                    .is_ok_and(|peer| {
+                        peer.is_some_and(|p| {
+                            p.key == self.peer_key && p.generation == self.expected_generation
+                        })
+                    }) =>
+            {
+                Ok(frame)
+            }
+            _ => Err(cancel_write(&state)),
+        }
     }
 }
 
@@ -977,6 +1091,26 @@ mod linux {
                     break;
                 }
                 if let Ok(req) = rpc_rx.try_recv() {
+                    use io::Write;
+                    let mut send = || {
+                        req.frame.write_to(&mut tls_stream)?;
+                        tls_stream.flush()
+                    };
+                    let sent = match &req.guard {
+                        Some(guard) => registry.guarded_write(&peer_key, generation, guard, send),
+                        None => send(),
+                    };
+                    if let Err(error) = sent {
+                        let skipped = req
+                            .guard
+                            .as_ref()
+                            .is_some_and(|g| g.state.load(Ordering::Acquire) != STARTED);
+                        let _ = req.reply.send(Err(error));
+                        if skipped {
+                            continue;
+                        }
+                        break;
+                    }
                     let result = dispatch_rpc(
                         &mut tls_stream,
                         &mut frame_reader,
@@ -1086,8 +1220,6 @@ mod linux {
         last_activity: &mut Instant,
         mut on_heartbeat: impl FnMut(),
     ) -> io::Result<Frame> {
-        req.write_to(tls_stream)?;
-        tls_stream.flush()?;
         let deadline = Instant::now() + RPC_CALL_TIMEOUT;
         while Instant::now() < deadline {
             let frame = match frame_reader.read_frame(tls_stream) {
@@ -1261,6 +1393,65 @@ mod tests {
         // Stale client from gen1 must fail closed against rotated/disconnected session.
         let req2 = get_device_info_request(client.src, client.dst, 2, 1).unwrap();
         assert!(client.call(req2, "GetDeviceInfo").is_err());
+    }
+
+    #[test]
+    fn guarded_write_rechecks_queued_target_and_never_sends_after_cancellation() {
+        const SN: &str = "HWTC0000A123";
+        let reg = SmartLinkRegistry::new();
+        let mac = [2, 0, 0, 0, 0, 2];
+        let key = format_mac_key(&mac);
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let old = reg.register_online(key.clone(), mac, [2, 0, 0, 0, 0, 1], tx.clone());
+        let linked = || {
+            reg.update_topology(
+                BTreeSet::from([SN.to_owned()]),
+                Ok(BTreeMap::from([(key.clone(), SN.to_owned())])),
+                now_secs(),
+            )
+        };
+        let pending = || WriteGuard {
+            optical_sn: SN.to_owned(),
+            state: Arc::new(AtomicU8::new(PENDING)),
+        };
+        linked();
+        let queued = pending();
+        let current = reg.register_online(key.clone(), mac, [2, 0, 0, 0, 0, 1], tx);
+        assert!(reg
+            .guarded_write(&key, old, &queued, || panic!("stale session write"))
+            .is_err());
+        assert!(matches!(
+            cancel_write(&queued.state),
+            GuardedRpcFailure::NotSent
+        ));
+
+        let queued = pending();
+        reg.update_topology(BTreeSet::new(), Ok(BTreeMap::new()), now_secs());
+        assert!(reg
+            .guarded_write(&key, current, &queued, || panic!("unbound ONU write"))
+            .is_err());
+        assert!(matches!(
+            cancel_write(&queued.state),
+            GuardedRpcFailure::NotSent
+        ));
+        linked();
+        assert!(reg
+            .guarded_write(&key, current, &queued, || panic!("cancelled write"))
+            .is_err());
+
+        let queued = pending();
+        assert!(reg
+            .guarded_write(&key, current, &queued, || Err(io::Error::other(
+                "partial write"
+            )))
+            .is_err());
+        assert!(matches!(
+            cancel_write(&queued.state),
+            GuardedRpcFailure::Unknown
+        ));
+        assert!(reg
+            .guarded_write(&key, current, &queued, || panic!("duplicate write"))
+            .is_err());
     }
 
     #[test]

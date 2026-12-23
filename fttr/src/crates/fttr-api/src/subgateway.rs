@@ -72,6 +72,56 @@ pub struct SubGatewaySmartLinkRequest {
     pub optical_sn: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SubGatewayRemoteAccessRequest {
+    pub optical_sn: String,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub generation: u64,
+    pub service: SubGatewayRemoteAccessService,
+    pub enable: bool,
+    pub source_ipv4: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub enum SubGatewayRemoteAccessService {
+    Telnet,
+    Ssh,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub enum SubGatewayRemoteAccessResult {
+    NotSent,
+    Rejected {
+        return_code: i32,
+        error_code: Option<u32>,
+    },
+    AcceptedUnverified,
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SubGatewayWebPasswordRequest {
+    pub optical_sn: String,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub generation: u64,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SubGatewayWebPasswordResult {
+    pub iterate_code: SubGatewayRemoteAccessResult,
+    pub web_code: SubGatewayRemoteAccessResult,
+}
+
 /// Ephemeral, read-only SmartLink snapshot collected per request.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
@@ -83,6 +133,8 @@ pub struct SubGatewaySmartLinkSnapshot {
     pub generation: Option<u64>,
     pub device_info: Option<SubGatewayDeviceInfo>,
     pub protocol_capability: Option<SubGatewayProtocolCapability>,
+    pub advanced_status: Option<SubGatewayAdvancedStatus>,
+    pub udm_telemetry: Option<SubGatewayUdmTelemetry>,
     pub device_capability: Vec<SubGatewayCapabilityField>,
     pub ethernet_ports: Vec<SubGatewayEthernetPort>,
     pub wlan_slots: Vec<SubGatewayWlanSlot>,
@@ -107,6 +159,41 @@ pub struct SubGatewayDeviceInfo {
 pub struct SubGatewayProtocolCapability {
     pub supported_actions: Vec<String>,
     pub supported_events: Vec<String>,
+}
+
+/// Read-only UDM status; uptime_ticks and temperature retain their raw units.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SubGatewayAdvancedStatus {
+    pub equipment_id: Option<String>,
+    pub main_ver: Option<String>,
+    pub ap_mode: Option<String>,
+    pub alias_name: Option<String>,
+    pub listen_port: Option<String>,
+    pub cpu_occupy: Option<u32>,
+    pub mem_occupy: Option<u32>,
+    pub temperature: Option<i32>,
+    pub uptime_ticks: Option<u32>,
+}
+
+/// Read-only UDM telemetry. PON counters are strings to preserve precision.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct SubGatewayUdmTelemetry {
+    pub soc_temperature: Option<i32>,
+    pub optic_temperature: Option<i32>,
+    pub wifi_2g_temperature: Option<i32>,
+    pub wifi_5g_temperature: Option<i32>,
+    pub eth1_stat: Option<u32>,
+    pub eth2_stat: Option<u32>,
+    pub eth3_stat: Option<u32>,
+    pub eth4_stat: Option<u32>,
+    pub pon_bytes_sent: Option<String>,
+    pub pon_bytes_received: Option<String>,
+    pub pon_packets_sent: Option<String>,
+    pub pon_packets_received: Option<String>,
+    pub pon_up_speed: Option<String>,
+    pub pon_down_speed: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

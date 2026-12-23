@@ -31,6 +31,7 @@ struct Job {
     result: Option<Vec<u8>>,
     released: bool,
     progress: Option<Value>,
+    snapshot: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,7 @@ pub enum Phase {
     Starting,
     Upload,
     Tables,
+    Smartlink,
 }
 
 /// A weak handle cannot extend the lifetime of the job store or retain results.
@@ -60,8 +62,36 @@ impl Progress {
                     Phase::Starting => "starting",
                     Phase::Upload => "upload",
                     Phase::Tables => "tables",
+                    Phase::Smartlink => "smartlink",
                 };
                 job.progress = Some(json!({"phase":phase,"received":received,"expected":expected}));
+            }
+        }
+    }
+
+    pub fn update_snapshot(
+        &self,
+        phase: Phase,
+        received: usize,
+        expected: Option<usize>,
+        snapshot: Value,
+    ) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let Ok(mut state) = state.try_lock() else {
+            return;
+        };
+        if let Some(job) = state.jobs.get_mut(&self.id) {
+            if !job.released && job.created.elapsed() < TTL && job.result.is_none() {
+                let phase = match phase {
+                    Phase::Starting => "starting",
+                    Phase::Upload => "upload",
+                    Phase::Tables => "tables",
+                    Phase::Smartlink => "smartlink",
+                };
+                job.progress = Some(json!({"phase":phase,"received":received,"expected":expected}));
+                job.snapshot = Some(snapshot);
             }
         }
     }
@@ -157,6 +187,7 @@ impl Jobs {
                 result: None,
                 released: false,
                 progress: None,
+                snapshot: None,
             },
         );
         state.running += 1;
@@ -241,6 +272,9 @@ impl Jobs {
             if let Some(progress) = &job.progress {
                 pending["progress"] = progress.clone();
             }
+            if let Some(snapshot) = &job.snapshot {
+                pending["snapshot"] = snapshot.clone();
+            }
             return pending;
         };
         let chunks = bytes.len().div_ceil(CHUNK);
@@ -294,6 +328,7 @@ mod tests {
                 result: Some(br#"{"done":true}"#.to_vec()),
                 released: false,
                 progress: None,
+                snapshot: None,
             },
         );
         for release in [false, true] {
@@ -390,6 +425,7 @@ mod tests {
                 result: Some(vec![0]),
                 released: false,
                 progress: None,
+                snapshot: None,
             },
         );
         // No admission, result polling or release call is needed for cleanup.
@@ -493,9 +529,45 @@ mod tests {
                 result: Some(vec![0]),
                 released: false,
                 progress: None,
+                snapshot: None,
             },
         );
         assert!(jobs.result("expired", 0, None).get("error").is_some());
         assert!(jobs.0.lock().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn incremental_snapshot_is_exposed_while_pending() {
+        let jobs = Jobs::default();
+        let (sent, received) = std::sync::mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker_barrier = barrier.clone();
+        let id = jobs.start_with_progress("subgateway", move |progress| {
+            progress.update_snapshot(Phase::Smartlink, 1, Some(4), json!({"step":1}));
+            sent.send(()).unwrap();
+            worker_barrier.wait();
+            json!({"step":4})
+        })["job"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pending = jobs.result(&id, 0, None);
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(
+            pending["progress"],
+            json!({"phase":"smartlink","received":1,"expected":4})
+        );
+        assert_eq!(pending["snapshot"], json!({"step":1}));
+        barrier.wait();
+        for _ in 0..1000 {
+            if jobs.0.lock().unwrap().running == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ready = jobs.result(&id, 0, None);
+        assert_eq!(ready["status"], "ready");
+        assert!(ready.get("snapshot").is_none());
     }
 }

@@ -332,6 +332,18 @@ impl Handlers {
     ) -> Result<JobStartReply, i32> {
         ubus_common::subgateway_smartlink_query(&self.jobs, request)
     }
+    fn subgateway_remote_access(
+        &self,
+        request: SubGatewayRemoteAccessRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_remote_access(&self.jobs, request)
+    }
+    fn subgateway_web_password(
+        &self,
+        request: SubGatewayWebPasswordRequest,
+    ) -> Result<JobStartReply, i32> {
+        ubus_common::subgateway_web_password(&self.jobs, request)
+    }
     fn get_calibration(&self, _: EmptyRequest) -> Result<CalibrationInfoReply, i32> {
         Ok(match super::calibration::get() {
             Ok(info) => CalibrationInfoReply::Info(info),

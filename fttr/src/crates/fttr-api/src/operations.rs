@@ -21,6 +21,7 @@ pub enum JobPhase {
     Starting,
     Upload,
     Tables,
+    Smartlink,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +84,9 @@ pub enum JobChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional))]
         progress: Option<JobProgress>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        snapshot: Option<crate::SubGatewaySmartLinkSnapshot>,
     },
     Ready {
         status: ReadyStatus,

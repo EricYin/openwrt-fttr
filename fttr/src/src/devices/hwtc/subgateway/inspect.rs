@@ -10,19 +10,80 @@ use crate::smartlink::{
         get_protocol_capability_request, get_slave_ethernet_config_inst_request,
         get_slave_ethernet_config_request, parse_protocol_capability_response,
         parse_simple_xml_response, parse_slave_ethernet_config_inst_response,
-        parse_slave_ethernet_config_response, SmartLinkRpc,
+        parse_slave_ethernet_config_response, rpc_xml_request, SmartLinkRpc, UDM_RPC_ID,
     },
     service::{global_registry, now_secs, RegistryRpcClient},
+    xml::{field_value, SimpleXmlResponse},
 };
 use fttr_api::{
-    SubGatewayCapabilityField, SubGatewayDeviceInfo, SubGatewayEthernetPort,
-    SubGatewayProtocolCapability, SubGatewaySmartLinkSnapshot, SubGatewayWlanSlot,
+    SubGatewayAdvancedStatus, SubGatewayCapabilityField, SubGatewayDeviceInfo,
+    SubGatewayEthernetPort, SubGatewayProtocolCapability, SubGatewaySmartLinkSnapshot,
+    SubGatewayUdmTelemetry, SubGatewayWlanSlot,
 };
 
 const CALLER_ID: u32 = 1;
 const MAX_ETHERNET_PORTS: usize = 8;
 const MAX_CAPABILITY_FIELDS: usize = 64;
 const MAX_LEAF_TAGS: usize = 64;
+
+fn numeric_field<T: std::str::FromStr>(response: &SimpleXmlResponse, name: &str) -> Option<T> {
+    field_value(&response.fields, &[name])?.parse().ok()
+}
+
+fn limited_string(response: &SimpleXmlResponse, name: &str) -> Option<String> {
+    let value = field_value(&response.fields, &[name])?.trim();
+    (!value.is_empty() && value.chars().count() <= 256).then(|| value.to_owned())
+}
+
+fn numeric_string(response: &SimpleXmlResponse, name: &str) -> Option<String> {
+    let value = field_value(&response.fields, &[name])?;
+    (!value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.to_owned())
+}
+
+fn merge_udm(
+    action: &str,
+    response: &SimpleXmlResponse,
+    status: &mut SubGatewayAdvancedStatus,
+    telemetry: &mut SubGatewayUdmTelemetry,
+) {
+    match action {
+        "GetApVersion" => {
+            status.equipment_id = limited_string(response, "equipmentId");
+            status.main_ver = limited_string(response, "mainVer");
+        }
+        "GetCpuMemInfo" => {
+            status.cpu_occupy = numeric_field(response, "CpuOccupy");
+            status.mem_occupy = numeric_field(response, "MemOccupy");
+            status.temperature = numeric_field(response, "Temperature");
+        }
+        "GetApUpTime" => status.uptime_ticks = numeric_field(response, "Time"),
+        "GetApListenPort" => status.listen_port = limited_string(response, "ApSpecValue"),
+        "GetApMode" => status.ap_mode = limited_string(response, "ApMode"),
+        "GetAPAliasName" => status.alias_name = limited_string(response, "AliasName"),
+        "GetApTemperatureInfo" => {
+            telemetry.soc_temperature = numeric_field(response, "Soc");
+            telemetry.optic_temperature = numeric_field(response, "Optic");
+            telemetry.wifi_2g_temperature = numeric_field(response, "WiFi2G");
+            telemetry.wifi_5g_temperature = numeric_field(response, "WiFi5G");
+        }
+        "GetUniStat" => {
+            telemetry.eth1_stat = numeric_field(response, "Eth1Stat");
+            telemetry.eth2_stat = numeric_field(response, "Eth2Stat");
+            telemetry.eth3_stat = numeric_field(response, "Eth3Stat");
+            telemetry.eth4_stat = numeric_field(response, "Eth4Stat");
+        }
+        "GetPonStats" => {
+            telemetry.pon_bytes_sent = numeric_string(response, "NewBytesSent");
+            telemetry.pon_bytes_received = numeric_string(response, "NewBytesReceived");
+            telemetry.pon_packets_sent = numeric_string(response, "NewPacketsSent");
+            telemetry.pon_packets_received = numeric_string(response, "NewPacketsReceived");
+            telemetry.pon_up_speed = numeric_string(response, "NewUpSpeed");
+            telemetry.pon_down_speed = numeric_string(response, "NewDownSpeed");
+        }
+        _ => {}
+    }
+}
 
 fn safe_capability_field(name: &str, value: &str) -> bool {
     if value.is_empty() || value.len() > 512 {
@@ -53,7 +114,10 @@ fn safe_capability_field(name: &str, value: &str) -> bool {
 /// Collect a fresh SmartLink snapshot for `optical_sn` from the currently
 /// associated session. Any missing session or failing RPC is reported in
 /// `errors`; partial results remain usable.
-pub(crate) fn query_smartlink(optical_sn: &str) -> SubGatewaySmartLinkSnapshot {
+pub(crate) fn query_smartlink_with_progress(
+    optical_sn: &str,
+    mut on_update: impl FnMut(&SubGatewaySmartLinkSnapshot, usize, usize),
+) -> SubGatewaySmartLinkSnapshot {
     let sampled_at = now_secs();
     let mut snapshot = SubGatewaySmartLinkSnapshot {
         sampled_at,
@@ -61,6 +125,8 @@ pub(crate) fn query_smartlink(optical_sn: &str) -> SubGatewaySmartLinkSnapshot {
         generation: None,
         device_info: None,
         protocol_capability: None,
+        advanced_status: None,
+        udm_telemetry: None,
         device_capability: Vec::new(),
         ethernet_ports: Vec::new(),
         wlan_slots: Vec::new(),
@@ -77,19 +143,122 @@ pub(crate) fn query_smartlink(optical_sn: &str) -> SubGatewaySmartLinkSnapshot {
             }
         };
     snapshot.generation = Some(client.generation());
+    on_update(&snapshot, 0, 14);
     let src = client.src;
     let dst = client.dst;
-    query_with_rpc(&mut client, src, dst, &mut snapshot);
+    query_with_rpc_progress(&mut client, src, dst, &mut snapshot, on_update);
     snapshot
 }
 
+#[allow(dead_code)]
 pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
     rpc: &mut R,
     src: Address,
     dst: Address,
     out: &mut SubGatewaySmartLinkSnapshot,
 ) {
+    query_with_rpc_progress(rpc, src, dst, out, |_, _, _| {});
+}
+
+pub(crate) fn query_with_rpc_progress<R: SmartLinkRpc>(
+    rpc: &mut R,
+    src: Address,
+    dst: Address,
+    out: &mut SubGatewaySmartLinkSnapshot,
+    mut on_update: impl FnMut(&SubGatewaySmartLinkSnapshot, usize, usize),
+) {
     let mut seq = 1u32;
+    let mut done = 0usize;
+    let mut expected = 14usize;
+    let mut tick = |out: &SubGatewaySmartLinkSnapshot, done: &mut usize, expected: usize| {
+        *done += 1;
+        on_update(out, *done, expected);
+    };
+
+    let mut advanced = SubGatewayAdvancedStatus {
+        equipment_id: None,
+        main_ver: None,
+        ap_mode: None,
+        alias_name: None,
+        listen_port: None,
+        cpu_occupy: None,
+        mem_occupy: None,
+        temperature: None,
+        uptime_ticks: None,
+    };
+    let mut telemetry = SubGatewayUdmTelemetry {
+        soc_temperature: None,
+        optic_temperature: None,
+        wifi_2g_temperature: None,
+        wifi_5g_temperature: None,
+        eth1_stat: None,
+        eth2_stat: None,
+        eth3_stat: None,
+        eth4_stat: None,
+        pon_bytes_sent: None,
+        pon_bytes_received: None,
+        pon_packets_sent: None,
+        pon_packets_received: None,
+        pon_up_speed: None,
+        pon_down_speed: None,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_udm<R: SmartLinkRpc>(
+        rpc: &mut R,
+        src: Address,
+        dst: Address,
+        action: &str,
+        out: &mut SubGatewaySmartLinkSnapshot,
+        advanced: &mut SubGatewayAdvancedStatus,
+        telemetry: &mut SubGatewayUdmTelemetry,
+        seq: &mut u32,
+    ) {
+        let xml = format!("<{action}></{action}>");
+        match rpc_xml_request(
+            src,
+            dst,
+            *seq,
+            CALLER_ID,
+            UDM_RPC_ID,
+            0,
+            action,
+            0,
+            4096,
+            xml.as_bytes(),
+        )
+        .and_then(|request| rpc.call(request, action))
+        {
+            Ok(response) => match parse_simple_xml_response(&response) {
+                Ok(parsed) if parsed.return_code == 0 => {
+                    merge_udm(action, &parsed, advanced, telemetry)
+                }
+                Ok(parsed) => out
+                    .errors
+                    .push(format!("{action} returned error {}", parsed.return_code)),
+                Err(error) => out
+                    .errors
+                    .push(format!("invalid {action} response: {error}")),
+            },
+            Err(error) => out.errors.push(format!("{action} failed: {error}")),
+        }
+        *seq += 1;
+        out.advanced_status = Some(advanced.clone());
+        out.udm_telemetry = Some(telemetry.clone());
+    }
+
+    // Query GetApVersion first so equipment_id + generation unlock write tabs immediately.
+    call_udm(
+        rpc,
+        src,
+        dst,
+        "GetApVersion",
+        out,
+        &mut advanced,
+        &mut telemetry,
+        &mut seq,
+    );
+    tick(out, &mut done, expected);
 
     match call_get_device_info(rpc, src, dst, &mut seq, CALLER_ID) {
         Ok(info) => {
@@ -106,6 +275,7 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
         }
         Err(error) => out.errors.push(error),
     }
+    tick(out, &mut done, expected);
 
     // GetProtocolCapability (UDM app).
     match get_protocol_capability_request(src, dst, seq, CALLER_ID)
@@ -131,6 +301,30 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
             .push(format!("GetProtocolCapability failed: {error}")),
     }
     seq += 1;
+    tick(out, &mut done, expected);
+
+    for action in [
+        "GetCpuMemInfo",
+        "GetApUpTime",
+        "GetApListenPort",
+        "GetApMode",
+        "GetAPAliasName",
+        "GetApTemperatureInfo",
+        "GetUniStat",
+        "GetPonStats",
+    ] {
+        call_udm(
+            rpc,
+            src,
+            dst,
+            action,
+            out,
+            &mut advanced,
+            &mut telemetry,
+            &mut seq,
+        );
+        tick(out, &mut done, expected);
+    }
 
     // GetDeviceCapability (Wi-Fi app): generic non-identifying capability fields.
     match get_device_capability_request(src, dst, seq, CALLER_ID)
@@ -162,6 +356,7 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
             .push(format!("GetDeviceCapability failed: {error}")),
     }
     seq += 1;
+    tick(out, &mut done, expected);
 
     // GetSlaveEthernetConfigInst -> GetSlaveEthernetConfig per port.
     let mut port_error = false;
@@ -175,6 +370,8 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
                     .into_iter()
                     .take(MAX_ETHERNET_PORTS)
                     .collect();
+                expected += instances.len();
+                tick(out, &mut done, expected);
                 for port_id in instances {
                     match get_slave_ethernet_config_request(src, dst, seq, CALLER_ID, port_id)
                         .and_then(|request| rpc.call(request, "GetSlaveEthernetConfig"))
@@ -217,23 +414,32 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
                         }
                     }
                     seq += 1;
+                    tick(out, &mut done, expected);
                 }
                 if out.ethernet_ports.is_empty() && !port_error {
                     out.errors
                         .push("GetSlaveEthernetConfigInst reported no ethernet ports".to_string());
                 }
             }
-            Ok(parsed) => out.errors.push(format!(
-                "GetSlaveEthernetConfigInst returned error {}",
-                parsed.return_code
-            )),
-            Err(error) => out.errors.push(format!(
-                "invalid GetSlaveEthernetConfigInst response: {error}"
-            )),
+            Ok(parsed) => {
+                out.errors.push(format!(
+                    "GetSlaveEthernetConfigInst returned error {}",
+                    parsed.return_code
+                ));
+                tick(out, &mut done, expected);
+            }
+            Err(error) => {
+                out.errors.push(format!(
+                    "invalid GetSlaveEthernetConfigInst response: {error}"
+                ));
+                tick(out, &mut done, expected);
+            }
         },
-        Err(error) => out
-            .errors
-            .push(format!("GetSlaveEthernetConfigInst failed: {error}")),
+        Err(error) => {
+            out.errors
+                .push(format!("GetSlaveEthernetConfigInst failed: {error}"));
+            tick(out, &mut done, expected);
+        }
     }
     seq += 1;
 
@@ -252,6 +458,7 @@ pub(crate) fn query_with_rpc<R: SmartLinkRpc>(
         }
         Err(error) => out.errors.push(error),
     }
+    tick(out, &mut done, expected);
 }
 
 #[cfg(test)]
@@ -277,6 +484,15 @@ mod tests {
             let xml = match action {
                 "GetDeviceInfo" => "<GetDeviceInfo><NewNetworkSyncCode>4</NewNetworkSyncCode><GetNonWifiSyncCode>7</GetNonWifiSyncCode><NewProtocolVersion>2</NewProtocolVersion><NewUpTime>3600</NewUpTime><NewUpdateCertCap>1</NewUpdateCertCap><NewWiFiBands>2.4G,5G</NewWiFiBands><NewStandardCapability>11ax</NewStandardCapability><NewSerialNumber>SECRET</NewSerialNumber><NewLanMac>02:00:00:00:00:01</NewLanMac></GetDeviceInfo>",
                 "GetProtocolCapability" => "<GetProtocolCapability><SupportedActions>SetWifiLink, SetISPExtend</SupportedActions><SupportedEvents>DeviceUpdate</SupportedEvents></GetProtocolCapability>",
+                "GetApVersion" => "<GetApVersion><equipmentId>K155-11</equipmentId><mainVer>V5R023C10S500</mainVer></GetApVersion>",
+                "GetCpuMemInfo" => "<GetCpuMemInfo><CpuOccupy>2</CpuOccupy><MemOccupy>69</MemOccupy><Temperature>17920</Temperature></GetCpuMemInfo>",
+                "GetApUpTime" => "<GetApUpTime><Time>6254000</Time></GetApUpTime>",
+                "GetApListenPort" => "<GetApListenPort><ApSpecValue>80</ApSpecValue></GetApListenPort>",
+                "GetApMode" => "<GetApMode><ApMode>FTTRAP</ApMode></GetApMode>",
+                "GetAPAliasName" => "<GetAPAliasName><AliasName>Test AP</AliasName></GetAPAliasName>",
+                "GetApTemperatureInfo" => "<GetApTemperatureInfo><Soc>41</Soc><Optic>35</Optic><WiFi2G>38</WiFi2G><WiFi5G>40</WiFi5G></GetApTemperatureInfo>",
+                "GetUniStat" => "<GetUniStat><Eth1Stat>1</Eth1Stat><Eth2Stat>1</Eth2Stat><Eth3Stat>0</Eth3Stat><Eth4Stat>0</Eth4Stat></GetUniStat>",
+                "GetPonStats" => "<GetPonStats><NewBytesSent>12345678901234567890</NewBytesSent><NewBytesReceived>2048</NewBytesReceived><NewPacketsSent>10</NewPacketsSent><NewPacketsReceived>20</NewPacketsReceived><NewUpSpeed>100</NewUpSpeed><NewDownSpeed>1000</NewDownSpeed></GetPonStats>",
                 "GetDeviceCapability" => "<GetDeviceCapability><NewSupportedRFBand>2.4G,5G</NewSupportedRFBand><NewSupportedSSIDNumber>8</NewSupportedSSIDNumber><NewSupportedProtocols>3</NewSupportedProtocols><NewLanMac>02:00:00:00:00:01</NewLanMac></GetDeviceCapability>",
                 "GetSlaveEthernetConfigInst" => "<GetSlaveEthernetConfigInst><InstNum>2</InstNum><InstId1>1</InstId1><InstId2>2</InstId2></GetSlaveEthernetConfigInst>",
                 "GetSlaveEthernetConfig" => {
@@ -288,6 +504,8 @@ mod tests {
                     }
                 }
                 "GetAllWlanBasicCfg" => "<GetAllWlanBasicCfg><AllWlanBasicPara NumberOfInstances=\"2\"><AllWlanBasicParaInstance1 Ssid=\"A\" Bssid=\"02:00:00:00:00:04\" Status=\"Up\" WlInst=\"1\"/><AllWlanBasicParaInstance2 Status=\"Disabled\" WlInst=\"5\"/></AllWlanBasicPara></GetAllWlanBasicCfg>",
+                "GetMultiObjectAttributes" => "<GetMultiObjectAttributes><ErrorCode>103</ErrorCode></GetMultiObjectAttributes>",
+                "SetAPMultiServerPort" | "CtrgMainDeviceInfo" => "<Result/>",
                 other => panic!("unexpected action {other}"),
             };
             Ok(test_xml_response_frame(&req, 0, xml))
@@ -301,6 +519,8 @@ mod tests {
             generation: Some(1),
             device_info: None,
             protocol_capability: None,
+            advanced_status: None,
+            udm_telemetry: None,
             device_capability: Vec::new(),
             ethernet_ports: Vec::new(),
             wlan_slots: Vec::new(),
@@ -323,13 +543,32 @@ mod tests {
             fail_action: None,
         };
         let mut out = snapshot_stub();
-        query_with_rpc(&mut rpc, src, dst, &mut out);
+        let mut updates = Vec::new();
+        query_with_rpc_progress(&mut rpc, src, dst, &mut out, |partial, done, expected| {
+            updates.push((
+                done,
+                expected,
+                partial
+                    .advanced_status
+                    .as_ref()
+                    .and_then(|s| s.equipment_id.clone()),
+            ));
+        });
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         assert_eq!(
-            rpc.calls,
-            vec![
+            &rpc.calls[..16],
+            &[
+                "GetApVersion",
                 "GetDeviceInfo",
                 "GetProtocolCapability",
+                "GetCpuMemInfo",
+                "GetApUpTime",
+                "GetApListenPort",
+                "GetApMode",
+                "GetAPAliasName",
+                "GetApTemperatureInfo",
+                "GetUniStat",
+                "GetPonStats",
                 "GetDeviceCapability",
                 "GetSlaveEthernetConfigInst",
                 "GetSlaveEthernetConfig",
@@ -337,6 +576,8 @@ mod tests {
                 "GetAllWlanBasicCfg"
             ]
         );
+        assert_eq!(updates[0], (1, 14, Some("K155-11".to_string())));
+        assert_eq!(updates.last().unwrap().0, updates.last().unwrap().1);
         let info = out.device_info.expect("device info");
         assert_eq!(info.sync_code, Some(4));
         assert_eq!(info.wifi_bands.as_deref(), Some("2.4G,5G"));
@@ -346,6 +587,25 @@ mod tests {
             vec!["SetWifiLink", "SetISPExtend"]
         );
         assert_eq!(protocol.supported_events, vec!["DeviceUpdate"]);
+        let advanced = out.advanced_status.expect("advanced status");
+        assert_eq!(advanced.equipment_id.as_deref(), Some("K155-11"));
+        assert_eq!(advanced.main_ver.as_deref(), Some("V5R023C10S500"));
+        assert_eq!(advanced.cpu_occupy, Some(2));
+        assert_eq!(advanced.mem_occupy, Some(69));
+        assert_eq!(advanced.temperature, Some(17920));
+        assert_eq!(advanced.uptime_ticks, Some(6254000));
+        assert_eq!(advanced.listen_port.as_deref(), Some("80"));
+        assert_eq!(advanced.ap_mode.as_deref(), Some("FTTRAP"));
+        assert_eq!(advanced.alias_name.as_deref(), Some("Test AP"));
+        let telemetry = out.udm_telemetry.expect("UDM telemetry");
+        assert_eq!(telemetry.soc_temperature, Some(41));
+        assert_eq!(telemetry.wifi_5g_temperature, Some(40));
+        assert_eq!(telemetry.eth1_stat, Some(1));
+        assert_eq!(
+            telemetry.pon_bytes_sent.as_deref(),
+            Some("12345678901234567890")
+        );
+        assert_eq!(telemetry.pon_down_speed.as_deref(), Some("1000"));
         let names: Vec<&str> = out
             .device_capability
             .iter()
@@ -392,5 +652,31 @@ mod tests {
         assert!(out.protocol_capability.is_some());
         assert_eq!(out.ethernet_ports.len(), 2);
         assert_eq!(out.wlan_slots.len(), 2);
+    }
+
+    #[test]
+    fn udm_failure_preserves_other_data() {
+        let src = Address {
+            device: 1,
+            service: 1,
+        };
+        let dst = Address {
+            device: 2,
+            service: AP_WIFI_SERVICE_ID,
+        };
+        let mut rpc = FakeRpc {
+            calls: Vec::new(),
+            fail_action: Some("GetPonStats"),
+        };
+        let mut out = snapshot_stub();
+        query_with_rpc(&mut rpc, src, dst, &mut out);
+        assert!(out
+            .errors
+            .iter()
+            .any(|error| error.contains("GetPonStats failed")));
+        assert_eq!(out.advanced_status.unwrap().cpu_occupy, Some(2));
+        let telemetry = out.udm_telemetry.unwrap();
+        assert_eq!(telemetry.soc_temperature, Some(41));
+        assert_eq!(telemetry.pon_bytes_sent, None);
     }
 }

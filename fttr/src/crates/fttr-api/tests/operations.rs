@@ -44,6 +44,7 @@ fn operation_parameters_and_job_transport_reject_wrong_types() {
     for value in [
         json!({"status":"pending"}),
         json!({"status":"pending","progress":{"phase":"tables","received":2,"expected":null}}),
+        json!({"status":"pending","progress":{"phase":"smartlink","received":1,"expected":14},"snapshot":{"sampled_at":1,"optical_sn":"TEST00000000","generation":1,"device_info":null,"protocol_capability":null,"advanced_status":null,"udm_telemetry":null,"device_capability":[],"ethernet_ports":[],"wlan_slots":[],"errors":[]}}),
         json!({"status":"ready","chunk":0,"chunks":1,"bytes":2,"data":"e30="}),
         json!({"error":"expired"}),
     ] {
