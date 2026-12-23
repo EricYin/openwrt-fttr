@@ -1228,8 +1228,7 @@ mod tests {
 
         c.config.devices.push(d);
         let view = c.business_snapshot();
-        assert_eq!(
-            view["devices"][0]["wlan_modes"],
+        let expected_modes = if cfg!(all(feature = "device-hwtc", feature = "smartlink")) {
             json!([
                 "none",
                 "wpa-psk/wpa2-psk",
@@ -1237,7 +1236,10 @@ mod tests {
                 "wpa3-sae",
                 "wpa2-psk/wpa3-sae"
             ])
-        );
+        } else {
+            json!([])
+        };
+        assert_eq!(view["devices"][0]["wlan_modes"], expected_modes);
         assert_eq!(view["devices"][0]["smartlink"]["state"], "online");
     }
     #[test]

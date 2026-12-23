@@ -554,7 +554,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 "auth_ploam_password_hex",
                 "schema_version",
             ],
-            "optical" => &["enabled", "downstream_tx_enabled", "fec_enabled"],
+            "optical" => &[
+                "enabled",
+                "downstream_tx_enabled",
+                "fec_enabled",
+                "fpga_firmware_source",
+                "fpga_ciphertext",
+            ],
             "calibration" => &["source"],
             "device" => &[
                 "auth_mode",
@@ -1413,9 +1419,21 @@ mod tests {
             "config optical 'optical'\n list enabled '1'",
             "config optical 'optical'\nconfig optical 'optical'",
             "config optical 'optical'\n option unknown '1'",
+            "config optical 'optical'\n option fpga_firmware_source 'invalid'",
+            "config optical 'optical'\n list fpga_firmware_source 'auto'",
+            "config optical 'optical'\n list fpga_ciphertext 'AAAA'",
         ] {
             assert!(super::compile(text).is_err(), "{text}");
         }
+        for source in ["auto", "file", "factory"] {
+            assert!(super::compile(&format!(
+                "config optical 'optical'\n option fpga_firmware_source '{source}'"
+            ))
+            .is_ok());
+        }
+        assert!(
+            super::compile("config optical 'optical'\n option fpga_ciphertext 'AAAA'\n").is_ok()
+        );
     }
 
     #[test]
