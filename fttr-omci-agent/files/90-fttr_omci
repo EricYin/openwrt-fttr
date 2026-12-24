@@ -1,0 +1,10 @@
+#!/bin/sh
+# Create the default agent config only when none exists; never overwrite an
+# existing factory or user fttr_omci configuration on install or upgrade.
+[ -f /etc/config/fttr_omci ] && exit 0
+cat <<'EOF' > /etc/config/fttr_omci
+config agent 'config'
+	option enabled '1'
+	option managed '1'
+EOF
+exit 0

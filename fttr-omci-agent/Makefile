@@ -2,8 +2,9 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fttr-omci-agent
 PKG_VERSION:=0.2
-PKG_RELEASE:=12
+PKG_RELEASE:=13
 PKG_LICENSE:=Apache-2.0
+PKG_CONFIG_DEPENDS:=CONFIG_FTTR_OMCI_AGENT_DEFAULT_READ_WRITE
 
 DL_SUBDIR:=$(PKG_NAME)-$(PKG_VERSION)
 
@@ -23,6 +24,16 @@ define Package/fttr-omci-agent
   DEPENDS:=@TARGET_airoha_en7523 +libuci +ubus
 endef
 
+define Package/fttr-omci-agent/config
+  config FTTR_OMCI_AGENT_DEFAULT_READ_WRITE
+    bool "Default agent to enabled read/write management"
+    default y
+    help
+      Install a default fttr_omci configuration with enabled=1 and managed=1,
+      and treat missing enabled/managed options as enabled. Disable to require
+      an explicit fttr_omci configuration for startup and writes.
+endef
+
 define Package/fttr-omci-agent/description
   FTTR OMCI mailbox agent with UCI inventory and staged configuration apply.
 endef
@@ -30,6 +41,11 @@ endef
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) ./src $(PKG_BUILD_DIR)/
+	printf '%s\n' \
+		'// SPDX-License-Identifier: Apache-2.0' \
+		'pub const enabled: bool = $(if $(CONFIG_FTTR_OMCI_AGENT_DEFAULT_READ_WRITE),true,false);' \
+		'pub const managed: bool = $(if $(CONFIG_FTTR_OMCI_AGENT_DEFAULT_READ_WRITE),true,false);' \
+		> $(PKG_BUILD_DIR)/src/defaults.zig
 endef
 
 # Pass FTTR_OMCI_AGENT_BINARY=/abs/path/to/fttr-omci-agent to package an
@@ -72,6 +88,11 @@ define Package/fttr-omci-agent/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/$(PKG_NAME) $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/fttr-omci-agent.init $(1)/etc/init.d/$(PKG_NAME)
+	$(SED) 's/@FTTR_OMCI_DEFAULT_ENABLED@/$(if $(CONFIG_FTTR_OMCI_AGENT_DEFAULT_READ_WRITE),1,0)/g' $(1)/etc/init.d/$(PKG_NAME)
+	[ -z "$(CONFIG_FTTR_OMCI_AGENT_DEFAULT_READ_WRITE)" ] || { \
+		$(INSTALL_DIR) $(1)/etc/uci-defaults; \
+		$(INSTALL_BIN) ./files/90-fttr_omci $(1)/etc/uci-defaults/90-fttr_omci; \
+	}
 endef
 
 $(eval $(call BuildPackage,fttr-omci-agent))

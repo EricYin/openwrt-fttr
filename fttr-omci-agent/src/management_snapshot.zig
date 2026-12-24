@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Private OMCI V0 configuration inventory (0x30–0x33).
 const std = @import("std");
+const defaults = @import("defaults.zig");
 const protocol = @import("protocol.zig");
 const files = @import("uci_file_swap.zig");
 const delta = @import("uci_snapshot.zig");
@@ -525,21 +526,23 @@ pub const Service = struct {
 
     fn checkManagedConfig(self: *Service) bool {
         defer std.crypto.secureZero(u8, &self.config);
-        const raw = (self.read("fttr_omci") catch return false) orelse return false;
+        const raw = (self.read("fttr_omci") catch return false) orelse return defaults.enabled and defaults.managed;
         var lib = self.openUci() catch return false;
         defer lib.close();
         var ctx = uci.Context.init(&lib) catch return false;
         defer ctx.deinit();
-        ctx.importMemory("fttr_omci", raw.data) catch return false;
+        if (raw.data.len != 0) ctx.importMemory("fttr_omci", raw.data) catch return false;
         var sections: [locate.max_objects]locate.Section = undefined;
         const all = locate.collect(&ctx, "fttr_omci", &sections) catch return false;
         for (all) |row| {
             if (!std.mem.eql(u8, row.info.section_type, "agent")) continue;
-            const enabled = (ctx.scalar("fttr_omci", row.info.name, "enabled") catch return false) orelse return false;
-            const managed = (ctx.scalar("fttr_omci", row.info.name, "managed") catch return false) orelse return false;
-            return std.mem.eql(u8, enabled, "1") and std.mem.eql(u8, managed, "1");
+            const enabled_value = ctx.scalar("fttr_omci", row.info.name, "enabled") catch return false;
+            const managed_value = ctx.scalar("fttr_omci", row.info.name, "managed") catch return false;
+            const enabled = if (enabled_value) |value| std.mem.eql(u8, value, "1") else defaults.enabled;
+            const managed = if (managed_value) |value| std.mem.eql(u8, value, "1") else defaults.managed;
+            return enabled and managed;
         }
-        return false;
+        return defaults.enabled and defaults.managed;
     }
 
     fn refreshExecution(self: *Service) !void {
