@@ -37,6 +37,42 @@ pub(crate) const STANDARD: Layout = Layout {
     recover_alloc_channel: false,
 };
 
+impl Layout {
+    pub(crate) fn backend_kind(self) -> fttr_api::OmciAuthBackend {
+        if self.name == "hl202-private" {
+            fttr_api::OmciAuthBackend::Hl202Private
+        } else {
+            fttr_api::OmciAuthBackend::OnuG
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthFailure {
+    kind: io::ErrorKind,
+    reason: fttr_api::OmciAuthReason,
+}
+impl AuthFailure {
+    const fn new(kind: io::ErrorKind, reason: fttr_api::OmciAuthReason) -> Self {
+        Self { kind, reason }
+    }
+    fn from_io(
+        error: &io::Error,
+        timeout: fttr_api::OmciAuthReason,
+        other: fttr_api::OmciAuthReason,
+    ) -> Self {
+        let reason = match error.kind() {
+            io::ErrorKind::TimedOut => timeout,
+            io::ErrorKind::Interrupted => fttr_api::OmciAuthReason::RegistrationChanged,
+            _ => other,
+        };
+        Self {
+            kind: error.kind(),
+            reason,
+        }
+    }
+}
+
 struct Grant {
     serial: String,
     policy: Policy,
@@ -44,8 +80,14 @@ struct Grant {
     token: Arc<AtomicBool>,
     platform: PlatformContext,
     state: fttr_api::OmciAuthState,
+    reason: Option<fttr_api::OmciAuthReason>,
     reported: Reported,
     epoch: u64,
+}
+#[derive(Clone, Copy)]
+struct LastDiagnostic {
+    reason: fttr_api::OmciAuthReason,
+    backend: Option<Layout>,
 }
 #[derive(Default)]
 struct Reported {
@@ -57,6 +99,7 @@ struct Reported {
 struct Registry {
     config: Option<Config>,
     grants: BTreeMap<u8, Grant>,
+    last_diagnostics: BTreeMap<String, LastDiagnostic>,
     bindings: BTreeMap<String, String>,
     managed: bool,
 }
@@ -82,17 +125,43 @@ fn configure_registry(
         .as_ref()
         .map(|c| c.selections.clone())
         .unwrap_or_default();
+    let mut pending_diags = Vec::new();
     for (&id, grant) in &mut r.grants {
-        if config.effective(&grant.serial) != &grant.policy
-            || selections.get(&grant.serial) != config.selections.get(&grant.serial)
-            || r.config
-                .as_ref()
-                .is_some_and(|old| old.allows_sn(&grant.serial) != config.allows_sn(&grant.serial))
+        let reason = if config.effective(&grant.serial) != &grant.policy {
+            Some(fttr_api::OmciAuthReason::PolicyChanged)
+        } else if selections.get(&grant.serial) != config.selections.get(&grant.serial) {
+            Some(fttr_api::OmciAuthReason::AdapterChanged)
+        } else if r
+            .config
+            .as_ref()
+            .is_some_and(|old| old.allows_sn(&grant.serial) != config.allows_sn(&grant.serial))
         {
+            Some(fttr_api::OmciAuthReason::SnAllowlistChanged)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let revoke_err = revoke(id, grant.platform).is_err();
+            let diag_reason = if revoke_err {
+                fttr_api::OmciAuthReason::RevocationFailed
+            } else {
+                reason
+            };
             grant.state = fttr_api::OmciAuthState::Pending;
+            grant.reason = Some(diag_reason);
             grant.token.store(true, Ordering::Release);
-            failed |= revoke(id, grant.platform).is_err();
+            pending_diags.push((
+                grant.serial.clone(),
+                LastDiagnostic {
+                    reason: diag_reason,
+                    backend: Some(grant.backend),
+                },
+            ));
+            failed |= revoke_err;
         }
+    }
+    for (serial, diag) in pending_diags {
+        r.last_diagnostics.insert(serial, diag);
     }
     if failed {
         return Err("OMCI authentication forwarding revocation failed".into());
@@ -102,9 +171,19 @@ fn configure_registry(
 }
 
 pub(crate) fn forget(id: u8) {
-    if let Some(grant) = registry().lock().unwrap().grants.remove(&id) {
+    let mut r = registry().lock().unwrap();
+    if let Some(grant) = r.grants.remove(&id) {
         grant.token.store(true, Ordering::Release);
-        let _ = grant.platform.revoke_business(id);
+        r.last_diagnostics.insert(
+            grant.serial,
+            LastDiagnostic {
+                reason: fttr_api::OmciAuthReason::RegistrationChanged,
+                backend: Some(grant.backend),
+            },
+        );
+        let platform = grant.platform;
+        drop(r);
+        let _ = platform.revoke_business(id);
     }
 }
 fn permitted(g: &Grant) -> bool {
@@ -146,6 +225,36 @@ pub(crate) fn status(serial: &str) -> fttr_api::OmciAuthStatus {
     let grant = r.grants.values().find(|g| {
         g.serial == serial && Some(&g.policy) == policy && !g.token.load(Ordering::Acquire)
     });
+    let last_diag = r.last_diagnostics.get(serial);
+    let layout = grant
+        .map(|g| g.backend)
+        .or_else(|| last_diag.and_then(|d| d.backend));
+    let is_omci_policy = !matches!(
+        policy,
+        Some(Policy::Sn | Policy::PloamPassword(_) | Policy::SnPloamPassword(_))
+    );
+    let (backend, backend_kind) = match policy {
+        Some(Policy::Sn) => (
+            Some("gpon-sn".into()),
+            Some(fttr_api::OmciAuthBackend::GponSn),
+        ),
+        Some(Policy::PloamPassword(_) | Policy::SnPloamPassword(_)) => (
+            Some("gpon-ploam".into()),
+            Some(fttr_api::OmciAuthBackend::GponPloam),
+        ),
+        _ => (
+            layout.map(|l| l.name.into()),
+            layout.map(Layout::backend_kind),
+        ),
+    };
+    let (state, reason) = if let Some(g) = grant {
+        (g.state, g.reason)
+    } else {
+        (
+            fttr_api::OmciAuthState::Pending,
+            Some(last_diag.map_or(fttr_api::OmciAuthReason::NotStarted, |d| d.reason)),
+        )
+    };
     fttr_api::OmciAuthStatus {
         mode,
         source: if r
@@ -157,15 +266,18 @@ pub(crate) fn status(serial: &str) -> fttr_api::OmciAuthStatus {
         } else {
             fttr_api::OmciAuthSource::Global
         },
-        state: grant.map_or(fttr_api::OmciAuthState::Pending, |g| g.state),
-        backend: grant.map(|g| {
-            match g.policy {
-                Policy::Sn => "gpon-sn",
-                Policy::PloamPassword(_) | Policy::SnPloamPassword(_) => "gpon-ploam",
-                _ => g.backend.name,
-            }
-            .into()
-        }),
+        state,
+        backend,
+        backend_kind,
+        reason,
+        loid_width: is_omci_policy
+            .then_some(layout)
+            .flatten()
+            .and_then(|l| u8::try_from(l.loid_width).ok()),
+        password_width: is_omci_policy
+            .then_some(layout)
+            .flatten()
+            .and_then(|l| u8::try_from(l.password_width).ok()),
         reported_loid: grant.and_then(|g| g.reported.loid.clone()),
         reported_password: grant.and_then(|g| g.reported.password.clone()),
         reported_ploam_password_hex: grant.and_then(|g| {
@@ -222,6 +334,7 @@ pub(crate) fn authenticate(
                 token: token.clone(),
                 platform,
                 state: fttr_api::OmciAuthState::Checking,
+                reason: Some(fttr_api::OmciAuthReason::InProgress),
                 reported: Reported::default(),
                 epoch,
             },
@@ -234,34 +347,56 @@ pub(crate) fn authenticate(
         (policy, sn_allowed)
     };
     let mut reported = Reported::default();
-    let result = (|| {
+    let result: Result<(), AuthFailure> = (|| {
         // Also retire forwarding left by an earlier daemon/registration before
         // exchanging credentials. A new grant must never inherit carrier.
-        platform.revoke_business(id)?;
+        platform
+            .revoke_business(id)
+            .map_err(|e| AuthFailure::new(e.kind(), fttr_api::OmciAuthReason::RevocationFailed))?;
         if !crate::controller::service::operation_confirmed(id)
             || crate::controller::service::onu_serial(id).as_ref() != Some(&serial)
         {
-            return Err(io::Error::new(
+            return Err(AuthFailure::new(
                 io::ErrorKind::Interrupted,
-                "ONU registration changed",
+                fttr_api::OmciAuthReason::RegistrationChanged,
             ));
         }
         if !sn_allowed {
-            return Err(io::Error::new(
+            return Err(AuthFailure::new(
                 io::ErrorKind::PermissionDenied,
-                "ONU serial not configured",
+                fttr_api::OmciAuthReason::SnNotConfigured,
             ));
         }
         match &policy {
             Policy::Sn => return Ok(()),
             Policy::PloamPassword(expected) | Policy::SnPloamPassword(expected) => {
-                return verify_ploam(expected, password_client.request()?, &mut reported);
+                let actual = password_client.request().map_err(|e| {
+                    AuthFailure::from_io(
+                        &e,
+                        fttr_api::OmciAuthReason::PloamTimeout,
+                        fttr_api::OmciAuthReason::PloamUnavailable,
+                    )
+                })?;
+                return verify_ploam(expected, actual, &mut reported);
             }
             _ => (),
         }
-        let exchange = (|| {
-            let _lock = crate::platform::openwrt::onu_lock::lock_onu(id)?;
-            let mut session = OmciSession::new(platform.transport(id)?);
+        let exchange: Result<(), AuthFailure> = (|| {
+            let _lock = crate::platform::openwrt::onu_lock::lock_onu(id).map_err(|e| {
+                AuthFailure::from_io(
+                    &e,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                )
+            })?;
+            let transport = platform.transport(id).map_err(|e| {
+                AuthFailure::from_io(
+                    &e,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                )
+            })?;
+            let mut session = OmciSession::new(transport);
             session.cancel_when(token.clone());
             let expected_serial = serial.clone();
             session.guard_registration(move || {
@@ -269,19 +404,59 @@ pub(crate) fn authenticate(
                     && crate::controller::service::onu_serial(id).as_deref()
                         == Some(&expected_serial)
             });
-            let _lease = platform.management_lease(id)?;
-            let _channel = platform.channel(id, 0)?;
+            let _lease = platform.management_lease(id).map_err(|e| {
+                AuthFailure::from_io(
+                    &e,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                )
+            })?;
+            let _channel = platform.channel(id, 0).map_err(|e| {
+                AuthFailure::from_io(
+                    &e,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                    fttr_api::OmciAuthReason::ChannelUnavailable,
+                )
+            })?;
             if backend.recover_alloc_channel {
                 if let Err(error) = session.get(256, 0, 0x8000) {
                     if error.kind() != io::ErrorKind::TimedOut {
-                        return Err(error);
+                        return Err(AuthFailure::from_io(
+                            &error,
+                            fttr_api::OmciAuthReason::ChannelRecoveryFailed,
+                            fttr_api::OmciAuthReason::ChannelRecoveryFailed,
+                        ));
                     }
-                    platform.exchange_channel(id, platform.resources().onu(id)?.gem_id)?;
+                    let gem_id = platform
+                        .resources()
+                        .onu(id)
+                        .map_err(|e| {
+                            AuthFailure::from_io(
+                                &e,
+                                fttr_api::OmciAuthReason::ChannelRecoveryFailed,
+                                fttr_api::OmciAuthReason::ChannelRecoveryFailed,
+                            )
+                        })?
+                        .gem_id;
+                    platform.exchange_channel(id, gem_id).map_err(|e| {
+                        AuthFailure::from_io(
+                            &e,
+                            fttr_api::OmciAuthReason::ChannelRecoveryFailed,
+                            fttr_api::OmciAuthReason::ChannelRecoveryFailed,
+                        )
+                    })?;
                 }
             }
             match &policy {
                 Policy::Disabled => {
-                    let (loid, password) = read_credentials(&mut session, backend)?;
+                    let (loid, password) =
+                        read_credentials(&mut session, backend).map_err(|e| {
+                            AuthFailure::from_io(
+                                &e,
+                                fttr_api::OmciAuthReason::ExchangeFailed,
+                                fttr_api::OmciAuthReason::ExchangeFailed,
+                            )
+                        })?;
                     reported.loid = Some(credential_text(&loid));
                     reported.password = Some(credential_text(&password));
                     Ok(())
@@ -318,14 +493,40 @@ pub(crate) fn authenticate(
         .filter(|g| g.serial == serial && Arc::ptr_eq(&g.token, &token))
     {
         grant.reported = reported;
-        grant.state = match &result {
-            Ok(()) if policy == Policy::Disabled => fttr_api::OmciAuthState::Skipped,
-            Ok(()) => fttr_api::OmciAuthState::Verified,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                fttr_api::OmciAuthState::Denied
+        match &result {
+            Ok(()) if policy == Policy::Disabled => {
+                grant.state = fttr_api::OmciAuthState::Skipped;
+                grant.reason = None;
+                r.last_diagnostics.remove(&serial);
             }
-            Err(_) => fttr_api::OmciAuthState::Error,
-        };
+            Ok(()) => {
+                grant.state = fttr_api::OmciAuthState::Verified;
+                grant.reason = None;
+                r.last_diagnostics.remove(&serial);
+            }
+            Err(failure) if failure.kind == io::ErrorKind::PermissionDenied => {
+                grant.state = fttr_api::OmciAuthState::Denied;
+                grant.reason = Some(failure.reason);
+                r.last_diagnostics.insert(
+                    serial.clone(),
+                    LastDiagnostic {
+                        reason: failure.reason,
+                        backend: Some(backend),
+                    },
+                );
+            }
+            Err(failure) => {
+                grant.state = fttr_api::OmciAuthState::Error;
+                grant.reason = Some(failure.reason);
+                r.last_diagnostics.insert(
+                    serial.clone(),
+                    LastDiagnostic {
+                        reason: failure.reason,
+                        backend: Some(backend),
+                    },
+                );
+            }
+        }
     } else {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -333,10 +534,10 @@ pub(crate) fn authenticate(
         ));
     }
     // Transport errors can contain raw frames; return only a typed, credential-free reason.
-    result.map_err(|e| {
+    result.map_err(|failure| {
         io::Error::new(
-            e.kind(),
-            if e.kind() == io::ErrorKind::PermissionDenied {
+            failure.kind,
+            if failure.kind == io::ErrorKind::PermissionDenied {
                 "ONU authentication denied"
             } else {
                 "ONU authentication exchange failed"
@@ -352,14 +553,18 @@ fn matches_field(bytes: &[u8], expected: &[u8], width: usize) -> bool {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(width);
     bytes[..end] == *expected && bytes[end..].iter().all(|b| *b == 0)
 }
-fn verify_ploam(expected: &[u8; 10], actual: [u8; 10], reported: &mut Reported) -> io::Result<()> {
+fn verify_ploam(
+    expected: &[u8; 10],
+    actual: [u8; 10],
+    reported: &mut Reported,
+) -> Result<(), AuthFailure> {
     reported.ploam = Some(actual);
     if &actual == expected {
         Ok(())
     } else {
-        Err(io::Error::new(
+        Err(AuthFailure::new(
             io::ErrorKind::PermissionDenied,
-            "GPON password mismatch",
+            fttr_api::OmciAuthReason::PloamPasswordMismatch,
         ))
     }
 }
@@ -369,22 +574,44 @@ fn verify(
     loid: &[u8],
     password: Option<&[u8]>,
     reported: &mut Reported,
-) -> io::Result<()> {
-    let loid_response = session.get(layout.class, 0, layout.loid_mask)?;
+) -> Result<(), AuthFailure> {
+    let loid_response = session
+        .get(layout.class, 0, layout.loid_mask)
+        .map_err(|e| {
+            AuthFailure::from_io(
+                &e,
+                fttr_api::OmciAuthReason::LoidReadTimeout,
+                fttr_api::OmciAuthReason::LoidReadFailed,
+            )
+        })?;
     let actual_loid = &loid_response.payload[3..3 + layout.loid_width];
     reported.loid = Some(credential_text(actual_loid));
     let password_matches = if let Some(expected) = password {
-        let response = session.get(layout.class, 0, layout.password_mask)?;
+        let response = session
+            .get(layout.class, 0, layout.password_mask)
+            .map_err(|e| {
+                AuthFailure::from_io(
+                    &e,
+                    fttr_api::OmciAuthReason::PasswordReadTimeout,
+                    fttr_api::OmciAuthReason::PasswordReadFailed,
+                )
+            })?;
         let actual = &response.payload[3..3 + layout.password_width];
         reported.password = Some(credential_text(actual));
         matches_field(actual, expected, layout.password_width)
     } else {
         true
     };
-    if loid.len() > layout.loid_width || password.is_some_and(|p| p.len() > layout.password_width) {
-        return Err(io::Error::new(
+    if loid.len() > layout.loid_width {
+        return Err(AuthFailure::new(
             io::ErrorKind::PermissionDenied,
-            "credentials exceed authentication backend width",
+            fttr_api::OmciAuthReason::LoidExceedsBackendWidth,
+        ));
+    }
+    if password.is_some_and(|p| p.len() > layout.password_width) {
+        return Err(AuthFailure::new(
+            io::ErrorKind::PermissionDenied,
+            fttr_api::OmciAuthReason::PasswordExceedsBackendWidth,
         ));
     }
     let status = if !matches_field(actual_loid, loid, layout.loid_width) {
@@ -397,17 +624,35 @@ fn verify(
     let notification = session.set(layout.class, 0, layout.status_mask, &[status]);
     if status != 1 {
         // Local denial is authoritative even when the ONU refuses failure notification.
-        return Err(io::Error::new(
+        return Err(AuthFailure::new(
             io::ErrorKind::PermissionDenied,
-            "OMCI credentials mismatch",
+            if status == 2 {
+                fttr_api::OmciAuthReason::LoidMismatch
+            } else {
+                fttr_api::OmciAuthReason::PasswordMismatch
+            },
         ));
     }
-    notification?;
-    let response = session.get(layout.class, 0, layout.status_mask)?;
+    notification.map_err(|e| {
+        AuthFailure::from_io(
+            &e,
+            fttr_api::OmciAuthReason::StatusNotifyFailed,
+            fttr_api::OmciAuthReason::StatusNotifyFailed,
+        )
+    })?;
+    let response = session
+        .get(layout.class, 0, layout.status_mask)
+        .map_err(|e| {
+            AuthFailure::from_io(
+                &e,
+                fttr_api::OmciAuthReason::StatusReadbackFailed,
+                fttr_api::OmciAuthReason::StatusReadbackFailed,
+            )
+        })?;
     if response.payload[3] != 1 {
-        return Err(io::Error::new(
+        return Err(AuthFailure::new(
             io::ErrorKind::InvalidData,
-            "OMCI credentials status readback failed",
+            fttr_api::OmciAuthReason::StatusReadbackMismatch,
         ));
     }
     Ok(())
@@ -580,6 +825,7 @@ mod tests {
             token: Arc::new(AtomicBool::new(false)),
             platform: PlatformContext::test_context(),
             state: fttr_api::OmciAuthState::Verified,
+            reason: None,
             reported: Reported::default(),
             epoch: 1,
         }
@@ -805,9 +1051,11 @@ mod tests {
                 Some(b"test-pass"),
                 &mut reported,
             )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied
+            .unwrap_err(),
+            AuthFailure::new(
+                io::ErrorKind::PermissionDenied,
+                fttr_api::OmciAuthReason::LoidExceedsBackendWidth,
+            )
         );
         assert_demo_credentials(&reported);
         assert!(remaining.lock().unwrap().is_empty());
@@ -835,19 +1083,25 @@ mod tests {
                 Some(b"test-pass"),
                 &mut Reported::default()
             )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::InvalidData
+            .unwrap_err(),
+            AuthFailure::new(
+                io::ErrorKind::InvalidData,
+                fttr_api::OmciAuthReason::StatusReadbackMismatch,
+            )
         );
         let (mut session, _) = exchange(1, 2, None);
-        assert!(verify(
-            &mut session,
-            STANDARD,
-            b"test-onu",
-            Some(b"test-pass"),
-            &mut Reported::default()
-        )
-        .is_err());
+        assert_eq!(
+            verify(
+                &mut session,
+                STANDARD,
+                b"test-onu",
+                Some(b"test-pass"),
+                &mut Reported::default()
+            )
+            .unwrap_err()
+            .reason,
+            fttr_api::OmciAuthReason::StatusNotifyFailed
+        );
     }
     fn assert_demo_credentials(reported: &Reported) {
         assert_eq!(reported.loid.as_deref(), Some("test-onu"));
@@ -874,10 +1128,11 @@ mod tests {
         let mut reported = Reported::default();
         assert!(verify_ploam(&expected, expected, &mut reported).is_ok());
         assert_eq!(
-            verify_ploam(&expected, different, &mut reported)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
+            verify_ploam(&expected, different, &mut reported).unwrap_err(),
+            AuthFailure::new(
+                io::ErrorKind::PermissionDenied,
+                fttr_api::OmciAuthReason::PloamPasswordMismatch,
+            )
         );
         assert_eq!(reported.ploam, Some(different));
         assert_eq!(reported.password, None);
@@ -920,21 +1175,119 @@ mod tests {
     }
     #[test]
     fn mismatch_denies_even_if_onu_rejects_notification_and_retains_actual_values() {
-        for (loid, password, status) in [
-            (b"other-id".as_slice(), b"test-pass".as_slice(), 2),
-            (b"test-onu".as_slice(), b"other-pass".as_slice(), 3),
+        for (loid, password, status, expected_reason) in [
+            (
+                b"other-id".as_slice(),
+                b"test-pass".as_slice(),
+                2,
+                fttr_api::OmciAuthReason::LoidMismatch,
+            ),
+            (
+                b"test-onu".as_slice(),
+                b"other-pass".as_slice(),
+                3,
+                fttr_api::OmciAuthReason::PasswordMismatch,
+            ),
         ] {
             let (mut session, remaining) = exchange(status, 2, None);
             let mut reported = Reported::default();
             assert_eq!(
-                verify(&mut session, STANDARD, loid, Some(password), &mut reported)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::PermissionDenied
+                verify(&mut session, STANDARD, loid, Some(password), &mut reported).unwrap_err(),
+                AuthFailure::new(io::ErrorKind::PermissionDenied, expected_reason)
             );
             assert_demo_credentials(&reported);
             assert!(remaining.lock().unwrap().is_empty());
         }
+    }
+    #[test]
+    fn hl202_private_width_limits_and_policy_invalidation_are_reported() {
+        const LAYOUT: Layout = Layout {
+            name: "hl202-private",
+            class: 65530,
+            loid_mask: 0x4000,
+            password_mask: 0x2000,
+            status_mask: 0x1000,
+            loid_width: 10,
+            password_width: 10,
+            recover_alloc_channel: true,
+        };
+        struct HlScript {
+            replies: Arc<Mutex<VecDeque<(u16, Vec<u8>)>>>,
+            pending: Option<BaselineFrame>,
+        }
+        impl OmciTransport for HlScript {
+            fn send(&mut self, request: &BaselineFrame) -> io::Result<()> {
+                let (mask, data) = self.replies.lock().unwrap().pop_front().unwrap();
+                assert_eq!(request.class_id, LAYOUT.class);
+                let mut payload = [0; 32];
+                payload[1..3].copy_from_slice(&mask.to_be_bytes());
+                payload[3..3 + data.len()].copy_from_slice(&data);
+                self.pending = Some(BaselineFrame::new(
+                    request.transaction_id,
+                    (request.message_type & 0x1f) | 0x20,
+                    request.class_id,
+                    request.instance_id,
+                    payload,
+                ));
+                Ok(())
+            }
+            fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
+                Ok(self.pending.take())
+            }
+        }
+        for (loid, password, expected) in [
+            (
+                b"12345678901".as_slice(),
+                b"test-pass".as_slice(),
+                fttr_api::OmciAuthReason::LoidExceedsBackendWidth,
+            ),
+            (
+                b"test-onu".as_slice(),
+                b"12345678901".as_slice(),
+                fttr_api::OmciAuthReason::PasswordExceedsBackendWidth,
+            ),
+        ] {
+            let replies = Arc::new(Mutex::new(VecDeque::from([
+                (LAYOUT.loid_mask, b"test-onu".to_vec()),
+                (LAYOUT.password_mask, b"test-pass".to_vec()),
+            ])));
+            let mut session = OmciSession::new(HlScript {
+                replies,
+                pending: None,
+            });
+            let mut reported = Reported::default();
+            assert_eq!(
+                verify(&mut session, LAYOUT, loid, Some(password), &mut reported).unwrap_err(),
+                AuthFailure::new(io::ErrorKind::PermissionDenied, expected)
+            );
+            assert_demo_credentials(&reported);
+        }
+
+        let original = Config {
+            global: Policy::Disabled,
+            ..Config::default()
+        };
+        let mut r = Registry {
+            config: Some(original),
+            ..Registry::default()
+        };
+        let mut g = grant("TEST00000099", Policy::Disabled);
+        g.backend = LAYOUT;
+        r.grants.insert(9, g);
+        let changed = Config {
+            global: Policy::LoidPassword {
+                loid: b"test-onu".to_vec(),
+                password: b"test-pass".to_vec(),
+            },
+            ..Config::default()
+        };
+        configure_registry(&mut r, &changed, |_, _| Ok(())).unwrap();
+        let diag = r.last_diagnostics.get("TEST00000099").unwrap();
+        assert_eq!(diag.reason, fttr_api::OmciAuthReason::PolicyChanged);
+        assert_eq!(
+            diag.backend.map(Layout::backend_kind),
+            Some(fttr_api::OmciAuthBackend::Hl202Private)
+        );
     }
     #[test]
     fn inheritance_is_whole_policy_and_inactive_fields_are_ignored() {

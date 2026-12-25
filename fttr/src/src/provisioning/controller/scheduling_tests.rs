@@ -182,10 +182,10 @@ fn new_plan_or_apply_cannot_replace_unresolved_history() {
                 }
                 let history = c.history();
                 let next_id = c.next_id;
-                assert!(c
-                    .start("child", apply, false)
-                    .unwrap_err()
-                    .contains("unresolved prior write"));
+                assert_eq!(
+                    c.start("child", apply, false).unwrap_err().code,
+                    fttr_api::SyncErrorCode::UnresolvedPriorWrite
+                );
                 assert_eq!(c.history(), history);
                 assert_eq!(c.next_id, next_id);
             }

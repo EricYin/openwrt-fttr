@@ -690,6 +690,41 @@ pub enum OmciAuthState {
     Denied,
     Error,
 }
+wire_enum!(OmciAuthBackend {
+    OnuG => "onu_g",
+    Hl202Private => "hl202_private",
+    GponSn => "gpon_sn",
+    GponPloam => "gpon_ploam",
+});
+wire_enum!(OmciAuthReason {
+    NotStarted => "not_started",
+    InProgress => "in_progress",
+    IdentityUnavailable => "identity_unavailable",
+    RegistrationChanged => "registration_changed",
+    PolicyChanged => "policy_changed",
+    AdapterChanged => "adapter_changed",
+    SnAllowlistChanged => "sn_allowlist_changed",
+    RevocationFailed => "revocation_failed",
+    SnNotConfigured => "sn_not_configured",
+    LoidExceedsBackendWidth => "loid_exceeds_backend_width",
+    PasswordExceedsBackendWidth => "password_exceeds_backend_width",
+    LoidMismatch => "loid_mismatch",
+    PasswordMismatch => "password_mismatch",
+    PloamPasswordMismatch => "ploam_password_mismatch",
+    ChannelUnavailable => "channel_unavailable",
+    ChannelRecoveryFailed => "channel_recovery_failed",
+    LoidReadTimeout => "loid_read_timeout",
+    LoidReadFailed => "loid_read_failed",
+    PasswordReadTimeout => "password_read_timeout",
+    PasswordReadFailed => "password_read_failed",
+    StatusNotifyFailed => "status_notify_failed",
+    StatusReadbackFailed => "status_readback_failed",
+    StatusReadbackMismatch => "status_readback_mismatch",
+    PloamTimeout => "ploam_timeout",
+    PloamUnavailable => "ploam_unavailable",
+    ExchangeFailed => "exchange_failed",
+    Unknown => "unknown",
+});
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct OmciAuthStatus {
@@ -697,6 +732,18 @@ pub struct OmciAuthStatus {
     pub source: OmciAuthSource,
     pub state: OmciAuthState,
     pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub backend_kind: Option<OmciAuthBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub reason: Option<OmciAuthReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub loid_width: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub password_width: Option<u8>,
     /// Actual ONU-reported credentials, never the configured comparison values.
     pub reported_loid: Option<String>,
     pub reported_password: Option<String>,

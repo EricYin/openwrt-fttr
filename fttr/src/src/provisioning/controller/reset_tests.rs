@@ -234,10 +234,8 @@ fn reload_blocks_retained_intents_before_start_without_replaying_cleanup() {
             "reset_pending"
         );
         for (selected, apply) in [("all", true), ("child", true), ("child", false)] {
-            assert_eq!(
-                c.start(selected, apply, false).unwrap_err(),
-                "device reset pending; retry reset before synchronization"
-            );
+            let err = c.start(selected, apply, false).unwrap_err();
+            assert_eq!(err.code, fttr_api::SyncErrorCode::DeviceResetPending);
         }
         assert_eq!(c.next_id, 1);
         assert!(c.operations.is_empty());

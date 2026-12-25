@@ -51,6 +51,32 @@ fn command_replies_preserve_success_variants_and_business_errors() {
         json!({"reset":true,"device":"device_a"}),
         json!({"operation_ids":[3],"mode":"plan","reconcile":true}),
         json!({"operation_ids":[4],"mode":"apply","retry":true}),
+        json!({
+            "error": "omci_auth_not_authorized",
+            "code": "omci_auth_not_authorized",
+            "blocked_devices": [{
+                "device": "device_a",
+                "name": "Living room HL202",
+                "optical_sn": "TEST00000001",
+                "omci_auth": {
+                    "mode": "loid_password",
+                    "source": "global",
+                    "state": "denied",
+                    "backend": "hl202-private",
+                    "backend_kind": "hl202_private",
+                    "reason": "loid_exceeds_backend_width",
+                    "loid_width": 10,
+                    "password_width": 10,
+                    "reported_loid": null,
+                    "reported_password": null
+                }
+            }]
+        }),
+        json!({
+            "error": "write_admission_failed",
+            "code": "write_admission_failed",
+            "detail": "read-only file system"
+        }),
         json!({"error":"unknown device"}),
     ] {
         let reply: SyncReply = serde_json::from_value(value.clone()).unwrap();

@@ -47,10 +47,10 @@ fn independent_reload_keeps_old_transaction_snapshot_and_admits_other_device() {
         .load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(c.attempts["slow"], 4);
     assert_eq!(c.next_retry_at["slow"], 500);
-    assert!(c
-        .start("slow", false, false)
-        .unwrap_err()
-        .contains("active operation"));
+    assert_eq!(
+        c.start("slow", false, false).unwrap_err().code,
+        fttr_api::SyncErrorCode::OperationActive
+    );
     let id = c.start("fast", false, false).unwrap()[0];
     assert_eq!(
         c.operation_view(id).unwrap()["revision"],
@@ -60,10 +60,10 @@ fn independent_reload_keeps_old_transaction_snapshot_and_admits_other_device() {
     restored.config = c.config.clone();
     restored.recover(c.history().as_bytes());
     assert_eq!(restored.recovered["slow"]["revision"], old_revision);
-    assert!(restored
-        .start("slow", false, false)
-        .unwrap_err()
-        .contains("unresolved prior write"));
+    assert_eq!(
+        restored.start("slow", false, false).unwrap_err().code,
+        fttr_api::SyncErrorCode::UnresolvedPriorWrite
+    );
 }
 
 #[test]
@@ -170,10 +170,10 @@ fn restart_with_changed_configuration_retains_unresolved_owner_and_serial_quaran
         let mut returning = previous.config.devices[0].clone();
         returning.id = "renamed".into();
         c.config.devices = vec![returning];
-        assert!(c
-            .start("renamed", false, false)
-            .unwrap_err()
-            .contains("unresolved prior write"));
+        assert_eq!(
+            c.start("renamed", false, false).unwrap_err().code,
+            fttr_api::SyncErrorCode::UnresolvedPriorWrite
+        );
     }
 }
 
@@ -231,10 +231,10 @@ fn disabled_provisioning_cannot_start_an_operation() {
     let mut c = configured();
     c.config.devices[0].provisioning_adapter = "none".into();
     c.config.devices[0].bootstrap_adapter = "none".into();
-    assert!(c
-        .start("child", false, false)
-        .unwrap_err()
-        .contains("disabled"));
+    assert_eq!(
+        c.start("child", false, false).unwrap_err().code,
+        fttr_api::SyncErrorCode::DeviceProvisioningDisabled
+    );
     assert!(c.start("all", false, false).is_err());
     assert!(c.operations.is_empty());
 }
@@ -407,10 +407,10 @@ fn reload_queues_latest_revision_without_pruning_and_activates_after_drain() {
         c.snapshot()["config_load"]["blocking_operations"][0]["operation_id"],
         c.operations["child"].id
     );
-    assert!(c
-        .start("child", false, false)
-        .unwrap_err()
-        .contains("reload pending"));
+    assert_eq!(
+        c.start("child", false, false).unwrap_err().code,
+        fttr_api::SyncErrorCode::ConfigReloadPending
+    );
     config.revision = "latest".into();
     c.request_config(config);
     assert!(!c.activate_pending_config());

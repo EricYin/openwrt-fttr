@@ -49,6 +49,48 @@ fn now() -> u64 {
 fn error(s: &str) -> Value {
     json!({"error":s})
 }
+#[derive(Debug)]
+struct StartError {
+    code: fttr_api::SyncErrorCode,
+    detail: Option<String>,
+    blocked_devices: Option<Vec<fttr_api::SyncBlockedDevice>>,
+}
+impl StartError {
+    fn from_code(code: fttr_api::SyncErrorCode) -> Self {
+        Self {
+            code,
+            detail: None,
+            blocked_devices: None,
+        }
+    }
+    fn with_detail(code: fttr_api::SyncErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: Some(detail.into()),
+            blocked_devices: None,
+        }
+    }
+    fn omci_blocked(devices: Vec<fttr_api::SyncBlockedDevice>) -> Self {
+        Self {
+            code: fttr_api::SyncErrorCode::OmciAuthNotAuthorized,
+            detail: None,
+            blocked_devices: Some(devices),
+        }
+    }
+    fn into_reply(self) -> Value {
+        json!(fttr_api::SyncErrorReply {
+            error: self.code.as_str().to_owned(),
+            code: self.code,
+            detail: self.detail,
+            blocked_devices: self.blocked_devices,
+        })
+    }
+}
+impl From<String> for StartError {
+    fn from(detail: String) -> Self {
+        Self::with_detail(fttr_api::SyncErrorCode::Unknown, detail)
+    }
+}
 #[cfg(all(feature = "acs", not(test)))]
 pub(super) fn acs(v: Command) -> crate::cwmp::transport::Reply {
     crate::acs::transact(v)
@@ -362,7 +404,12 @@ impl Controller {
         };
         completed_at.is_some_and(|at| time.saturating_sub(at) >= self.config.interval_seconds)
     }
-    fn start(&mut self, target: &str, apply: bool, management: bool) -> Result<Vec<u64>, String> {
+    fn start(
+        &mut self,
+        target: &str,
+        apply: bool,
+        management: bool,
+    ) -> Result<Vec<u64>, StartError> {
         self.start_selected(target, apply, management, None)
     }
     fn start_selected(
@@ -371,15 +418,21 @@ impl Controller {
         apply: bool,
         management: bool,
         item: Option<&str>,
-    ) -> Result<Vec<u64>, String> {
+    ) -> Result<Vec<u64>, StartError> {
         if self.snapshots.as_ref().is_some_and(|s| s.blocked()) {
-            return Err("durable recovery state unavailable; repair snapshot storage before synchronization".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::RecoveryStorageUnavailable,
+            ));
         }
         if self.pending_config.is_some() {
-            return Err("configuration reload pending; new synchronization will use the latest configuration".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::ConfigReloadPending,
+            ));
         }
         if apply && !self.config.enabled {
-            return Err("provisioning disabled by UCI".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::ProvisioningDisabled,
+            ));
         }
         let mut devices: Vec<_> = self
             .config
@@ -401,20 +454,24 @@ impl Controller {
             && !target.starts_with("group:")
             && devices.iter().any(|d| d.backend() == "disabled")
         {
-            return Err("business provisioning is disabled for this device".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::DeviceProvisioningDisabled,
+            ));
         }
         devices.retain(|d| d.backend() != "disabled");
         if let Some(item) = item {
             if devices.iter().any(Device::uses_openwrt_omci) {
-                return Err("OpenWrt OMCI requires full-device synchronization".into());
+                return Err(StartError::from_code(
+                    fttr_api::SyncErrorCode::OpenwrtFullSyncRequired,
+                ));
             }
             if devices
                 .iter()
                 .any(|d| d.items.iter().any(|i| i.id == item && i.wan_ref.is_some()))
             {
-                return Err(
-                    "ordered WAN reconciliation requires full-device synchronization".into(),
-                );
+                return Err(StartError::from_code(
+                    fttr_api::SyncErrorCode::WanFullSyncRequired,
+                ));
             }
             for d in &mut devices {
                 d.items.retain(|i| i.id == item);
@@ -422,28 +479,46 @@ impl Controller {
             devices.retain(|d| !d.items.is_empty());
         }
         if devices.is_empty() {
-            return Err("no configured device matches target".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::NoMatchingDevice,
+            ));
         }
         for device in devices.iter().filter(|device| device.uses_openwrt_omci()) {
             if device.openwrt.target.is_none() {
-                return Err("no complete OpenWrt OMCI template is assigned".into());
+                return Err(StartError::from_code(
+                    fttr_api::SyncErrorCode::OpenwrtTemplateMissing,
+                ));
             }
             if apply && !device.openwrt.managed {
-                return Err("OpenWrt OMCI management is disabled for this device".into());
+                return Err(StartError::from_code(
+                    fttr_api::SyncErrorCode::OpenwrtManagementDisabled,
+                ));
             }
         }
         if !cfg!(any(feature = "acs", test)) && devices.iter().any(|d| d.backend() == "acs") {
-            return Err("ACS backend not compiled; select an available per-device backend".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::AcsBackendUnavailable,
+            ));
         }
         if devices.iter().any(|d| self.resets.blocks(&d.optical_sn)) {
-            return Err("device reset pending; retry reset before synchronization".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::DeviceResetPending,
+            ));
         }
-        if apply
-            && devices
+        if apply {
+            let blocked: Vec<_> = devices
                 .iter()
-                .any(|d| !crate::omci_auth::allowed(&d.optical_sn))
-        {
-            return Err("OMCI authentication is not authorized for the selected device".into());
+                .filter(|d| !crate::omci_auth::allowed(&d.optical_sn))
+                .map(|d| fttr_api::SyncBlockedDevice {
+                    device: d.id.clone(),
+                    name: self.config.labels.get(&d.id).cloned(),
+                    optical_sn: d.optical_sn.clone(),
+                    omci_auth: crate::omci_auth::status(&d.optical_sn),
+                })
+                .collect();
+            if !blocked.is_empty() {
+                return Err(StartError::omci_blocked(blocked));
+            }
         }
         if apply
             && self.config.management_network.as_ref().is_some_and(|d| {
@@ -451,26 +526,34 @@ impl Controller {
                     && !super::management_network::matches_desired(d)
             })
         {
-            return Err(
-                "apply the host management network before ACS business synchronization".into(),
-            );
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::ManagementNetworkRequired,
+            ));
         }
         if devices.iter().any(|d| {
             self.operations.get(&d.id).is_some_and(|o| {
                 o.stage != OperationPhase::Completed && o.stage != OperationPhase::Interrupted
             })
         }) {
-            return Err("device already has an active operation".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::OperationActive,
+            ));
         }
         // Until transaction-aware recovery is available, neither a plan nor a
         // new apply may replace the only record of an unresolved write.
         if devices.iter().any(|d| self.unresolved_owner(d)) {
-            return Err("unresolved prior write; transaction-aware recovery required before a new plan or apply".into());
+            return Err(StartError::from_code(
+                fttr_api::SyncErrorCode::UnresolvedPriorWrite,
+            ));
         }
         if apply && self.snapshots.is_some() {
             for device in devices.iter().filter(|device| !device.uses_openwrt_omci()) {
-                super::runtime_store::approve(&device.optical_sn)
-                    .map_err(|e| format!("record explicit write admission: {e}"))?;
+                super::runtime_store::approve(&device.optical_sn).map_err(|e| {
+                    StartError::with_detail(
+                        fttr_api::SyncErrorCode::WriteAdmissionFailed,
+                        e.to_string(),
+                    )
+                })?;
             }
         }
         let mut ids = Vec::new();
@@ -873,8 +956,9 @@ pub fn check_candidate(request: fttr_api::ConfigCandidateRequest) -> fttr_api::C
 
 pub fn control(request: &str) -> String {
     let mut changed = false;
-    let reply = (|| -> Result<Value, String> {
-        let v: Value = serde_json::from_str(request).map_err(|_| "invalid provisioning request")?;
+    let reply = (|| -> Result<Value, StartError> {
+        let v: Value = serde_json::from_str(request)
+            .map_err(|_| StartError::from_code(fttr_api::SyncErrorCode::InvalidRequest))?;
         changed = matches!(
             v["op"].as_str(),
             Some(
@@ -910,26 +994,31 @@ pub fn control(request: &str) -> String {
                 Ok(c.snapshot())
             }
             "status" => Ok(snapshot()),
-            "reset_state" => controller()
+            "reset_state" => Ok(controller()
                 .lock()
                 .unwrap()
-                .reset_device(v["target"].as_str().unwrap_or("")),
+                .reset_device(v["target"].as_str().unwrap_or(""))?),
             "management_plan" | "management_apply" => {
                 let cfg = config::load()?;
-                let desired = cfg
-                    .management_network
-                    .clone()
-                    .ok_or("configure the management IPv4 address/prefix first")?;
+                let desired = cfg.management_network.clone().ok_or_else(|| {
+                    StartError::from_code(fttr_api::SyncErrorCode::ManagementNetworkUnconfigured)
+                })?;
                 let mut c = controller().lock().unwrap();
                 c.replace_config(cfg)?;
-                super::management_network::request(desired, v["op"] == "management_apply")
+                Ok(super::management_network::request(
+                    desired,
+                    v["op"] == "management_apply",
+                )?)
             }
             "operation" => {
                 let c = controller().lock().unwrap();
                 Ok(v["id"]
                     .as_u64()
                     .and_then(|id| c.operation_view(id))
-                    .unwrap_or_else(|| error("unknown operation")))
+                    .unwrap_or_else(|| {
+                        StartError::from_code(fttr_api::SyncErrorCode::UnknownOperation)
+                            .into_reply()
+                    }))
             }
             "plan" | "apply" => {
                 let mut c = controller().lock().unwrap();
@@ -980,10 +1069,12 @@ pub fn control(request: &str) -> String {
                 }
                 Ok(json!({"operation_ids":ids,"mode":"apply","retry":true}))
             }
-            _ => Err("unknown provisioning operation".into()),
+            _ => Err(StartError::from_code(
+                fttr_api::SyncErrorCode::UnknownOperation,
+            )),
         }
     })()
-    .unwrap_or_else(|e| error(&e));
+    .unwrap_or_else(StartError::into_reply);
     if changed {
         wake();
     }
@@ -1895,5 +1986,40 @@ mod tests {
         let snap = c.snapshot();
         let dev = &snap["devices"][0];
         assert_eq!(dev["wifi_sync"], "recovering");
+    }
+
+    #[test]
+    fn start_apply_reports_all_unauthorized_devices_with_structured_auth_status() {
+        let mut c = Controller::default();
+        c.config.enabled = true;
+        let mut dev_a = operation(OperationPhase::NotStarted, false).device;
+        dev_a.id = "hl202_a".into();
+        dev_a.optical_sn = "TEST00000101".into();
+        let mut dev_b = dev_a.clone();
+        dev_b.id = "hl202_b".into();
+        dev_b.optical_sn = "TEST00000102".into();
+        crate::omci_auth::test_revoke(&dev_a.optical_sn);
+        crate::omci_auth::test_revoke(&dev_b.optical_sn);
+        c.config.labels.insert("hl202_a".into(), "Room A".into());
+        c.config.devices = vec![dev_a.clone(), dev_b.clone()];
+
+        let err = c.start("all", true, false).unwrap_err();
+        assert_eq!(err.code, fttr_api::SyncErrorCode::OmciAuthNotAuthorized);
+        let reply = err.into_reply();
+        let parsed: fttr_api::SyncReply = serde_json::from_value(reply).unwrap();
+        let fttr_api::SyncReply::StructuredError(structured) = parsed else {
+            panic!("expected structured sync error reply");
+        };
+        let blocked = structured.blocked_devices.unwrap();
+        assert_eq!(blocked.len(), 2);
+        assert_eq!(blocked[0].device, "hl202_a");
+        assert_eq!(blocked[0].name.as_deref(), Some("Room A"));
+        assert_eq!(blocked[0].omci_auth.state, fttr_api::OmciAuthState::Pending);
+        assert_eq!(
+            blocked[0].omci_auth.reason,
+            Some(fttr_api::OmciAuthReason::NotStarted)
+        );
+        assert_eq!(blocked[1].device, "hl202_b");
+        assert!(blocked[1].name.is_none());
     }
 }

@@ -658,10 +658,10 @@ mod tests {
         s.error = Some("invalid snapshot".into());
         c.snapshots = Some(s);
         assert!(!c.persist_snapshots());
-        assert!(c
-            .start(&id, false, false)
-            .unwrap_err()
-            .contains("durable recovery state"));
+        assert_eq!(
+            c.start(&id, false, false).unwrap_err().code,
+            fttr_api::SyncErrorCode::RecoveryStorageUnavailable
+        );
         assert!(!c.persist_snapshots());
         assert!(!std::path::Path::new(&c.snapshots.as_ref().unwrap().file_path()).exists());
     }
