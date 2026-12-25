@@ -11,8 +11,10 @@ PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBE
 
 include $(INCLUDE_DIR)/package.mk
 ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
-# Keep Rust allocations, reallocations and memory accounting on one allocator.
+ifeq ($(CONFIG_FTTR_MIMALLOC),y)
+# mimalloc must not be mixed with the shared libstd's musl allocator shim.
 RUST_PREFER_DYNAMIC:=0
+endif
 include $(INCLUDE_DIR)/rust-package.mk
 else
 PKG_BUILD_DEPENDS+=rust/host
@@ -135,10 +137,12 @@ define Package/openwrt-fttr/config
   config FTTR_MIMALLOC
     bool "Use mimalloc for fttrd Rust allocations"
     depends on PACKAGE_openwrt-fttr
-    default y
+    default n
     help
       Select mimalloc 3.5.3 for the daemon only, without explicit THP advice.
       The service uses on-demand commit and a bounded-delay low-retention policy.
+      Enabling this also sets RUST_PREFER_DYNAMIC:=0 on main-tree Rust layouts
+      so daemon allocations are not mixed with a shared libstd allocator shim.
       Compare target RSS, CPU and long-running service behavior when tuning.
   config FTTR_NPU
     bool "Compile fttrd NPU offload coordination (runtime UCI switch)"

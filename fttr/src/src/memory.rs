@@ -1,17 +1,25 @@
-//! Requested Rust allocation bytes. Excludes allocator slack, C heaps and stacks.
+//! Requested Rust allocation bytes when the mimalloc counting allocator is active.
+//! Excludes allocator slack, C heaps and stacks.
+#[cfg(any(feature = "allocator-mimalloc", test))]
 use std::alloc::{GlobalAlloc, Layout};
+#[cfg(any(feature = "allocator-mimalloc", test))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 #[cfg(feature = "allocator-mimalloc")]
 const BACKEND: mimalloc::MiMalloc = mimalloc::MiMalloc;
-#[cfg(not(feature = "allocator-mimalloc"))]
+#[cfg(all(test, not(feature = "allocator-mimalloc")))]
 const BACKEND: std::alloc::System = std::alloc::System;
 
+#[cfg(any(feature = "allocator-mimalloc", test))]
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(feature = "allocator-mimalloc", test))]
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(feature = "allocator-mimalloc", test))]
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 
-/// Installed only by fttrd; standalone tools retain their system allocator.
+/// Installed only by fttrd when `allocator-mimalloc` is enabled; standalone
+/// tools and default System builds retain the standard allocator.
+#[cfg(any(feature = "allocator-mimalloc", test))]
 pub struct Allocator;
 
 #[cfg(all(test, feature = "platform-fiberhome-an4475-g2"))]
@@ -62,6 +70,7 @@ pub(crate) mod allocation_test {
     }
 }
 
+#[cfg(any(feature = "allocator-mimalloc", test))]
 fn allocated(bytes: usize) {
     let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
     PEAK.fetch_max(live, Relaxed);
@@ -70,6 +79,7 @@ fn allocated(bytes: usize) {
 
 // SAFETY: every allocation operation delegates the original layout/pointer to
 // the same backend. Counters never allocate, log or take a lock.
+#[cfg(any(feature = "allocator-mimalloc", test))]
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = BACKEND.alloc(layout);
@@ -102,14 +112,27 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
+#[cfg(feature = "allocator-mimalloc")]
 pub(crate) fn view() -> serde_json::Value {
     serde_json::json!({
-        "allocator":if cfg!(feature="allocator-mimalloc") {"mimalloc"} else {"system"},
-        "rust_requested_live_bytes":LIVE.load(Relaxed),
-        "rust_requested_peak_bytes":PEAK.load(Relaxed),
-        "rust_allocated_bytes_total":ALLOCATED.load(Relaxed),
-        "startup_options":startup_options(),
-        "scope":"Rust requested sizes; excludes allocator slack, C allocations and thread stacks",
+        "allocator": "mimalloc",
+        "rust_requested_live_bytes": LIVE.load(Relaxed),
+        "rust_requested_peak_bytes": PEAK.load(Relaxed),
+        "rust_allocated_bytes_total": ALLOCATED.load(Relaxed),
+        "startup_options": startup_options(),
+        "scope": "Rust requested sizes; excludes allocator slack, C allocations and thread stacks",
+    })
+}
+
+#[cfg(not(feature = "allocator-mimalloc"))]
+pub(crate) fn view() -> serde_json::Value {
+    serde_json::json!({
+        "allocator": "system",
+        "rust_requested_live_bytes": serde_json::Value::Null,
+        "rust_requested_peak_bytes": serde_json::Value::Null,
+        "rust_allocated_bytes_total": serde_json::Value::Null,
+        "startup_options": startup_options(),
+        "scope": "System allocator without Rust allocation tracking",
     })
 }
 
@@ -161,5 +184,22 @@ mod tests {
             Allocator.dealloc(ptr, Layout::from_size_align(2048, 64).unwrap());
         }
         assert_eq!(LIVE.load(Relaxed), before);
+    }
+
+    #[test]
+    fn view_reports_tracking_only_when_mimalloc_is_enabled() {
+        let snapshot = view();
+        if cfg!(feature = "allocator-mimalloc") {
+            assert_eq!(snapshot["allocator"], "mimalloc");
+            assert!(snapshot["rust_requested_live_bytes"].is_u64());
+            assert!(snapshot["rust_requested_peak_bytes"].is_u64());
+            assert!(snapshot["rust_allocated_bytes_total"].is_u64());
+        } else {
+            assert_eq!(snapshot["allocator"], "system");
+            assert!(snapshot["rust_requested_live_bytes"].is_null());
+            assert!(snapshot["rust_requested_peak_bytes"].is_null());
+            assert!(snapshot["rust_allocated_bytes_total"].is_null());
+            assert!(snapshot["startup_options"].is_null());
+        }
     }
 }

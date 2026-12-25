@@ -1,4 +1,7 @@
-// Only the daemon selects this allocator; CLI and standalone tools keep System.
+// Install the custom counting allocator only when mimalloc is enabled;
+// otherwise keep the default System allocator so shared libstd builds
+// do not bypass accounting or underflow live counters.
+#[cfg(feature = "allocator-mimalloc")]
 #[global_allocator]
 static ALLOCATOR: openwrt_fttr::memory::Allocator = openwrt_fttr::memory::Allocator;
 

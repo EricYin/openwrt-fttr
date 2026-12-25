@@ -13,7 +13,7 @@ default-members = ["."]
 resolver = "2"
 
 [features]
-default = ["all-devices", "acs", "acs-bridge", "mqtt", "mqtt-bridge", "smartlink", "npu", "platform-h3c-hm2004-du", "allocator-mimalloc"]
+default = ["all-devices", "acs", "acs-bridge", "mqtt", "mqtt-bridge", "smartlink", "npu", "platform-h3c-hm2004-du"]
 npu = ["tokio/process", "fttr-core/npu"]
 platform-h3c-hm2004-du = ["fttr-core/platform-h3c-hm2004-du"]
 platform-fiberhome-an4475-g2 = ["fttr-core/platform-fiberhome-an4475-g2"]
