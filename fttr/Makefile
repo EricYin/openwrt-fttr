@@ -7,7 +7,7 @@ PKG_LICENSE:=Apache-2.0
 PKG_URL:=https://github.com/LazuliKao/openwrt-fttr/tree/main/fttr
 
 PKG_BUILD_PARALLEL:=1
-PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1 CONFIG_FTTR_DEVICE_HL202 CONFIG_FTTR_DEVICE_HWTC CONFIG_FTTR_DEVICE_STAR CONFIG_FTTR_DEVICE_ZTE CONFIG_FTTR_DEVICE_SCTY CONFIG_FTTR_DEVICE_FIBERHOME CONFIG_FTTR_DEVICE_REALTEK CONFIG_FTTR_DEVICE_UMZQ CONFIG_FTTR_DEVICE_CMIOT CONFIG_FTTR_ACS CONFIG_FTTR_ACS_BRIDGE CONFIG_FTTR_MQTT CONFIG_FTTR_MQTT_BRIDGE CONFIG_FTTR_NPU CONFIG_FTTR_MIMALLOC
+PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1 CONFIG_FTTR_DEVICE_HL202 CONFIG_FTTR_DEVICE_HWTC CONFIG_FTTR_DEVICE_STAR CONFIG_FTTR_DEVICE_ZTE CONFIG_FTTR_DEVICE_SCTY CONFIG_FTTR_DEVICE_FIBERHOME CONFIG_FTTR_DEVICE_REALTEK CONFIG_FTTR_DEVICE_UMZQ CONFIG_FTTR_DEVICE_CMIOT CONFIG_FTTR_ACS CONFIG_FTTR_ACS_BRIDGE CONFIG_FTTR_MQTT CONFIG_FTTR_MQTT_BRIDGE CONFIG_FTTR_SMARTLINK CONFIG_FTTR_NPU CONFIG_FTTR_MIMALLOC
 
 include $(INCLUDE_DIR)/package.mk
 ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
@@ -23,7 +23,7 @@ define Package/openwrt-fttr
   CATEGORY:=Network
   SUBMENU:=PON
   TITLE:=OpenWrt FTTR controller and device management tools
-  DEPENDS:=$(RUST_PKG_DEPENDS) +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs +FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl +FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full +FTTR_PLATFORM_TIANYI_TYFZA1:kmod-tyfza1-cane-fpga +FTTR_PLATFORM_TIANYI_TYFZA1:ip-full +FTTR_PLATFORM_TIANYI_TYFZA1:squashfs-tools-unsquashfs +libuci +uci +ubus +firewall4 +dnsmasq
+  DEPENDS:=$(RUST_PKG_DEPENDS) +libuci +uci +ubus +firewall4 +dnsmasq
 endef
 
 define Package/openwrt-fttr/description
@@ -48,14 +48,20 @@ define Package/openwrt-fttr/config
   config FTTR_PLATFORM_H3C_HM2004_DU
     bool "H3C HM2004-DU platform backend"
     depends on TARGET_airoha_an7581
+    select PACKAGE_kmod-h3c-fmcs
 
   config FTTR_PLATFORM_FIBERHOME_AN4475_G2
     bool "FiberHome AN4475-G2 platform backend"
     depends on TARGET_airoha_an7581
+    select PACKAGE_kmod-fiberhome-fsl
+    select PACKAGE_ip-full
 
   config FTTR_PLATFORM_TIANYI_TYFZA1
     bool "Tianyi TYFZA1 platform backend (Cane 2.5G FPGA)"
     depends on TARGET_rtl9617c
+    select PACKAGE_kmod-tyfza1-cane-fpga
+    select PACKAGE_ip-full
+    select PACKAGE_squashfs-tools-unsquashfs
 
   endchoice
   config FTTR_DEVICE_HL202
@@ -142,6 +148,7 @@ define Package/openwrt-fttr/config
 endef
 
 RUST_PKG_FEATURES:=$(if $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),platform-h3c-hm2004-du) $(if $(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2),platform-fiberhome-an4475-g2) $(if $(CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1),platform-tianyi-tyfza1) $(if $(CONFIG_FTTR_DEVICE_HL202),device-hl202) $(if $(CONFIG_FTTR_DEVICE_HWTC),device-hwtc) $(if $(CONFIG_FTTR_DEVICE_STAR),device-star) $(if $(CONFIG_FTTR_DEVICE_ZTE),device-zte) $(if $(CONFIG_FTTR_DEVICE_SCTY),device-scty) $(if $(CONFIG_FTTR_DEVICE_FIBERHOME),device-fiberhome) $(if $(CONFIG_FTTR_DEVICE_REALTEK),device-realtek) $(if $(CONFIG_FTTR_DEVICE_UMZQ),device-umzq) $(if $(CONFIG_FTTR_DEVICE_CMIOT),device-cmiot) $(if $(CONFIG_FTTR_ACS),acs) $(if $(and $(CONFIG_FTTR_ACS),$(CONFIG_FTTR_ACS_BRIDGE)),acs-bridge) $(if $(CONFIG_FTTR_MQTT),mqtt) $(if $(and $(CONFIG_FTTR_MQTT),$(CONFIG_FTTR_MQTT_BRIDGE)),mqtt-bridge) $(if $(and $(CONFIG_FTTR_NPU),$(or $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),$(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2))),npu)
+RUST_PKG_FEATURES+=$(if $(and $(CONFIG_FTTR_DEVICE_HWTC),$(CONFIG_FTTR_SMARTLINK)),smartlink)
 # Build the daemon and standalone CLI separately to avoid Cargo feature unification.
 # allocator-mimalloc is daemon-only and excluded from fttrctl.
 CARGO_PKG_ARGS+= --no-default-features --frozen
