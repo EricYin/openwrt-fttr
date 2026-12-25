@@ -11,6 +11,8 @@ PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBE
 
 include $(INCLUDE_DIR)/package.mk
 ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+# Keep Rust allocations, reallocations and memory accounting on one allocator.
+RUST_PREFER_DYNAMIC:=0
 include $(INCLUDE_DIR)/rust-package.mk
 else
 PKG_BUILD_DEPENDS+=rust/host
