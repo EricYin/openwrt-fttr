@@ -43,6 +43,17 @@ use crate::platform::fiberhome_an4475_g2::{
 use std::collections::{BTreeMap, VecDeque};
 
 #[test]
+fn symmetric_discovery_changes_only_the_2p5g_sn_request_bit() {
+    let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+    let stock = vec![0x07f12010, 0xff];
+    session.bus_mut().regs.insert(BMP_CFG_SN_REQ, stock.clone());
+    session.set_symmetric_discovery(false).unwrap();
+    assert_eq!(session.bus().regs[&BMP_CFG_SN_REQ], [0x07f02010, 0xff]);
+    session.set_symmetric_discovery(true).unwrap();
+    assert_eq!(session.bus().regs[&BMP_CFG_SN_REQ], stock);
+}
+
+#[test]
 fn initialization_refuses_a_nonzero_onu_id_offset_instead_of_misrouting() {
     let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
     session

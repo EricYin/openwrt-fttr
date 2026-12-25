@@ -51,6 +51,9 @@ pub struct PlatformOperations {
     pub npu_offload: bool,
     pub omci_mib: bool,
     pub downstream_fec: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub gspon_symmetric_discovery: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

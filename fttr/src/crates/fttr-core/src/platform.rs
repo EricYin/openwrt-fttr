@@ -37,6 +37,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             fpga_diagnostics: true,
             bosa_diagnostics: true,
             calibration_profile: Some(Profile::Ux3326),
+            gspon_symmetric_discovery: None,
             npu_offload: npu,
             omci_mib: true,
             downstream_fec: true,
@@ -47,6 +48,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             fpga_diagnostics: false,
             bosa_diagnostics: true,
             calibration_profile: Some(Profile::Ux3326sFactory),
+            gspon_symmetric_discovery: Some(true),
             npu_offload: npu,
             omci_mib: true,
             downstream_fec: true,
@@ -62,6 +64,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
                 Profile::Ux3326sFactory
             }),
             npu_offload: false,
+            gspon_symmetric_discovery: None,
             omci_mib: true,
             downstream_fec: false,
         },
@@ -220,6 +223,22 @@ fn detect_for_purpose(diagnostics: bool) -> Result<PlatformId, SelectionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symmetric_discovery_capability_is_advertised_only_by_supported_platforms() {
+        assert_eq!(
+            operations(PlatformId::FiberhomeAn4475G2, false, false).gspon_symmetric_discovery,
+            Some(true)
+        );
+        assert_eq!(
+            operations(PlatformId::H3cHm2004Du, false, false).gspon_symmetric_discovery,
+            None
+        );
+        assert_eq!(
+            operations(PlatformId::TianyiTyfza1, false, false).gspon_symmetric_discovery,
+            None
+        );
+    }
 
     #[test]
     fn exact_h3c_board_and_device_tree_identity_select_existing_runtime() {

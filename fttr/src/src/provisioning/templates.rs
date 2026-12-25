@@ -464,6 +464,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
             return Err("fiberhome rx_snapshot must be 0 or 1".into());
         }
     }
+    crate::startup_config::parse_pon_discovery(view)?;
     if all.iter().filter(|(_, s)| s.kind == "management").count() > 1 {
         return Err("only one management network allowed".into());
     }
@@ -518,11 +519,13 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 | "dns_redirect_rule"
                 | "omci_auth"
                 | "fiberhome"
+                | "pon_discovery"
         ) {
             return Err(format!("unsupported section: {}", s.kind));
         }
         let allowed: &[&str] = match s.kind.as_str() {
             "fiberhome" => &["onu_count", "rx_snapshot"],
+            "pon_discovery" => &["gspon_symmetric_discovery_enabled"],
             "mqtt_bridge" => &["enabled"],
             "acs_bridge" => &["enabled", "management_gateway"],
             "smartlink" => &[
@@ -1027,7 +1030,7 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
     for (id, s) in &all {
         if !matches!(
             s.kind.as_str(),
-            "optical" | "calibration" | "fiberhome" | "downstream"
+            "optical" | "calibration" | "fiberhome" | "downstream" | "pon_discovery"
         ) {
             let mut business = s.clone();
             if business.kind == "device" {
@@ -1200,6 +1203,26 @@ mod tests {
             "option rx_snapshot 'invalid'",
             "list rx_snapshot '1'",
             "option rx_snapshot '0'\n option rx_snapshot '1'",
+        ] {
+            assert!(super::compile(&format!("{base} {option}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn gspon_startup_option_does_not_change_business_revision() {
+        let base = "config pon_discovery 'pon_discovery'\n";
+        let legacy = super::compile("").unwrap();
+        for value in ["0", "1"] {
+            let updated = super::compile(&format!(
+                "{base} option gspon_symmetric_discovery_enabled '{value}'\n"
+            ))
+            .unwrap();
+            assert_eq!(updated.revision, legacy.revision);
+            assert_eq!(updated.business_revision(), legacy.business_revision());
+        }
+        for option in [
+            "option gspon_symmetric_discovery_enabled ''",
+            "list gspon_symmetric_discovery_enabled '1'",
         ] {
             assert!(super::compile(&format!("{base} {option}\n")).is_err());
         }

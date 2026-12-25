@@ -4,6 +4,8 @@
 //! - `ploam`: ITU-T G.984.3 O1-O5 discovery & ranging state machine
 //! - `omci`: ITU-T G.988 MIB baseline provisioning
 
+#[cfg(any(feature = "platform-fiberhome-an4475-g2", test))]
+pub(crate) mod discovery;
 pub mod omci;
 pub mod onu_id;
 pub mod ploam;

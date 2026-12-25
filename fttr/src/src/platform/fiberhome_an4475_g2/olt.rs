@@ -21,8 +21,8 @@ use super::{
     initialization::{
         self,
         defaults::{
-            apply_gpon_defaults, configure_nni_vport, configure_rssi_ad_ctrl, DEFAULT_NNI_ETH_TPID,
-            DEFAULT_NNI_GEMPORT_OFFSET,
+            apply_gpon_defaults, configure_nni_vport, configure_rssi_ad_ctrl, BMP_CFG_SN_REQ,
+            DEFAULT_NNI_ETH_TPID, DEFAULT_NNI_GEMPORT_OFFSET,
         },
         InitConfig,
     },
@@ -37,6 +37,7 @@ use super::{
     upstream::{OmciFrame, PloamRecord, ReceiveError},
 };
 use crate::pon_engine::ploam::PloamFrame;
+use fttr_core::diagnostics::RegisterSpace;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -305,6 +306,24 @@ impl<B: Bus> FslOltSession<B> {
 
     pub(crate) fn fsl_mut(&mut self) -> &mut Fsl<B> {
         &mut self.mgmt.fsl
+    }
+
+    pub(crate) fn set_symmetric_discovery(&mut self, enabled: bool) -> io::Result<()> {
+        // Stock fslral_BMP_CFG_SN_REQr_fields: SN_REQ_EN_2P5 is bit 16;
+        // SN_REQ_EN (1.25G, bit 13) and both discovery Alloc-IDs are independent.
+        const SN_REQ_EN_2P5: u32 = 1 << 16;
+        let fsl = &mut self.mgmt.fsl;
+        let mut words = [0; 2];
+        fsl.read_into(RegisterSpace::Register, BMP_CFG_SN_REQ, 0, &mut words)?;
+        if (words[0] & SN_REQ_EN_2P5 != 0) != enabled {
+            words[0] = (words[0] & !SN_REQ_EN_2P5) | (u32::from(enabled) * SN_REQ_EN_2P5);
+            fsl.write(RegisterSpace::Register, BMP_CFG_SN_REQ, 0, &words)?;
+            fsl.read_into(RegisterSpace::Register, BMP_CFG_SN_REQ, 0, &mut words)?;
+            if (words[0] & SN_REQ_EN_2P5 != 0) != enabled {
+                return Err(io::Error::other("GSPON symmetric discovery readback mismatch"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn send_ploam(

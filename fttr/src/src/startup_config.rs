@@ -6,6 +6,7 @@ pub(crate) struct StartupConfig {
     pub(crate) acs_username: String,
     pub(crate) acs_password: String,
     pub(crate) rx_snapshot: bool,
+    pub(crate) gspon_symmetric_discovery_enabled: bool,
 }
 
 impl Default for StartupConfig {
@@ -15,6 +16,8 @@ impl Default for StartupConfig {
             acs_username: String::new(),
             acs_password: String::new(),
             rx_snapshot: fttr_api::uci_defaults::fiberhome::RX_SNAPSHOT,
+            gspon_symmetric_discovery_enabled:
+                fttr_api::uci_defaults::pon_discovery::GSPON_SYMMETRIC_DISCOVERY_ENABLED,
         }
     }
 }
@@ -43,7 +46,10 @@ fn parse(text: &str) -> Result<StartupConfig, &'static str> {
     from_view(&view)
 }
 fn from_view(view: &crate::config::View) -> Result<StartupConfig, &'static str> {
-    let mut config = StartupConfig::default();
+    let mut config = StartupConfig {
+        gspon_symmetric_discovery_enabled: parse_pon_discovery(view)?,
+        ..StartupConfig::default()
+    };
     let mut seen_sections = std::collections::BTreeSet::new();
     let mut seen_options = std::collections::BTreeSet::new();
     for item in &view.sections {
@@ -90,6 +96,32 @@ fn from_view(view: &crate::config::View) -> Result<StartupConfig, &'static str> 
     Ok(config)
 }
 
+pub(crate) fn parse_pon_discovery(view: &crate::config::View) -> Result<bool, &'static str> {
+    let mut sections = view.sections.iter().filter(|s| s.kind == "pon_discovery");
+    let default = fttr_api::uci_defaults::pon_discovery::GSPON_SYMMETRIC_DISCOVERY_ENABLED;
+    let Some(section) = sections.next() else {
+        return Ok(default);
+    };
+    if section.name.as_deref() != Some("pon_discovery") || sections.next().is_some() {
+        return Err("pon_discovery requires one named pon_discovery section");
+    }
+    let mut values = section
+        .options
+        .iter()
+        .filter(|o| o.key == "gspon_symmetric_discovery_enabled");
+    let Some(option) = values.next() else {
+        return Ok(default);
+    };
+    if option.is_list || values.next().is_some() {
+        return Err("pon_discovery gspon_symmetric_discovery_enabled requires one scalar option");
+    }
+    match option.value.as_str() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("pon_discovery gspon_symmetric_discovery_enabled must be 0 or 1"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse;
@@ -114,6 +146,7 @@ mod tests {
         );
         assert!(defaults.acs_username.is_empty());
         assert!(!defaults.rx_snapshot);
+        assert!(defaults.gspon_symmetric_discovery_enabled);
         let config = parse("config acs 'acs'\n option state_file ''\n option username ''\n option password 'a'\\''b'\n").unwrap();
         assert_eq!(
             config.acs_state_file,
@@ -140,5 +173,24 @@ mod tests {
             parse("config acs 'acs'\n option username 'one'\n option username 'two'\n").is_err()
         );
         assert!(parse("config acs 'acs'\n option password 'unterminated\n").is_err());
+    }
+
+    #[test]
+    fn gspon_discovery_startup_override_is_scalar_and_strict() {
+        let parse_option =
+            |option| parse(&format!("config pon_discovery 'pon_discovery'\n{option}\n"));
+        let key = "gspon_symmetric_discovery_enabled";
+        assert!(
+            !parse_option(format!("option {key} '0'"))
+                .unwrap()
+                .gspon_symmetric_discovery_enabled
+        );
+        for option in [
+            format!("option {key} ''"),
+            format!("list {key} '0'"),
+            format!("option {key} '0'\noption {key} '1'"),
+        ] {
+            assert!(parse_option(option).is_err());
+        }
     }
 }
