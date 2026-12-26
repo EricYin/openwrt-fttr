@@ -3,7 +3,7 @@ use crate::{command, npu_hooks, npu_ppe as ppe};
 use fttr_api::NpuStatus;
 use std::{io, path::Path, time::Duration};
 
-fn check_hooks(status: &NpuStatus) -> io::Result<bool> {
+fn check_hooks(status: &NpuStatus, onu_port_count: usize) -> io::Result<bool> {
     let routed = status.wan_upstream || status.wan_downstream;
     let bridge = status.onu_bridge;
     let mut all_ready = true;
@@ -45,10 +45,18 @@ fn check_hooks(status: &NpuStatus) -> io::Result<bool> {
             Duration::from_secs(2),
         )?;
         let table: serde_json::Value = serde_json::from_str(&json).map_err(io::Error::other)?;
-        let ports = status
-            .active_ports
-            .iter()
-            .map(|p| (p.clone(), Vec::new()))
+        let live_ports = if status.active_ports.is_empty() && status.config_valid {
+            ppe::discover_live_bridge_ports(
+                Path::new("/sys/class/net"),
+                &status.bridge,
+                onu_port_count,
+            )
+        } else {
+            status.active_ports.clone()
+        };
+        let ports = live_ports
+            .into_iter()
+            .map(|p| (p, Vec::new()))
             .collect::<Vec<_>>();
         let has_flags = table["nftables"].as_array().is_some_and(|entries| {
             entries
@@ -80,7 +88,7 @@ pub fn status(onu_port_count: usize) -> NpuStatus {
         onu_port_count,
     );
 
-    match check_hooks(&status) {
+    match check_hooks(&status, onu_port_count) {
         Ok(ready) => {
             status.hooks_valid = true;
             status.fw4_hooks_ready = ready;

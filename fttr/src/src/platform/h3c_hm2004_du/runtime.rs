@@ -119,7 +119,18 @@ impl OpticalBackend for RuntimeOptics<'_> {
         if let Some(npu) = self.npu {
             npu.withdraw();
         }
-        self.quiesce_with(|id| super::vport::set_port_up(id, false))
+        let mut down_ids = Vec::new();
+        let quiesce_result = self.quiesce_with(|id| {
+            down_ids.push(id);
+            Ok(())
+        });
+        // Lower all pending ports under a single VPORT_LOCK after watch services stop.
+        let down_result = super::vport::set_ports_down(&down_ids);
+        match (quiesce_result, down_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+            (Err(q), Err(d)) => Err(io::Error::other(format!("{q}; {d}"))),
+        }
     }
     fn set_tx(&mut self, enabled: bool) -> io::Result<()> {
         bosa::set_optical_tx_enable(enabled)

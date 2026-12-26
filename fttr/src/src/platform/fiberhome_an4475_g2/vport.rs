@@ -5,7 +5,10 @@
 //! each ONU onto its own `fttr1..fttr128` netdev while preserving inner `0x8100` business/TR-069 VLANs.
 use super::active_resources;
 use crate::platform::openwrt::vport::{self, VlanProtocol, VportProfile};
-use std::{io, sync::atomic::AtomicBool};
+use std::{
+    io,
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+};
 
 pub use vport::NNI_MTU;
 
@@ -15,6 +18,9 @@ const PROFILE: VportProfile = VportProfile {
     alias: "fttrd:fiberhome-vport",
     nni_mtu: NNI_MTU,
 };
+
+static CONFIGURED_GEM_OFFSET: AtomicU16 =
+    AtomicU16::new(super::initialization::defaults::DEFAULT_NNI_GEMPORT_OFFSET);
 
 pub fn gem_to_vid(gem_id: u16, offset: u16) -> io::Result<u16> {
     let vid = gem_id.checked_sub(offset).ok_or_else(|| {
@@ -32,38 +38,39 @@ pub fn gem_to_vid(gem_id: u16, offset: u16) -> io::Result<u16> {
     Ok(vid)
 }
 
-fn default_vid(gem_id: u16) -> io::Result<u16> {
-    gem_to_vid(
-        gem_id,
-        super::initialization::defaults::DEFAULT_NNI_GEMPORT_OFFSET,
-    )
+fn configured_vid(gem_id: u16) -> io::Result<u16> {
+    gem_to_vid(gem_id, CONFIGURED_GEM_OFFSET.load(Ordering::Acquire))
 }
 
 pub(super) fn is_downstream_port(iface: &str, number: u8) -> bool {
-    vport::is_downstream_port(PROFILE, active_resources(), iface, number, default_vid)
+    vport::is_downstream_port(PROFILE, active_resources(), iface, number, configured_vid)
 }
 
-pub fn prepare_nni_and_ports(nni: &str, gem_offset: u16, stopping: &AtomicBool) -> io::Result<()> {
-    vport::prepare_nni_and_ports(
+pub fn prepare_nni_and_ports(gem_offset: u16, stopping: &AtomicBool) -> io::Result<()> {
+    let result = vport::prepare_nni_and_ports(
         PROFILE,
-        nni,
+        PROFILE.nni,
         active_resources(),
         &super::RESOURCES,
         |gem_id| gem_to_vid(gem_id, gem_offset),
         stopping,
-    )
+    );
+    if result.is_ok() {
+        CONFIGURED_GEM_OFFSET.store(gem_offset, Ordering::Release);
+    }
+    result
 }
 
 pub fn set_port_up(onu_id: u8, up: bool) -> io::Result<()> {
-    vport::set_port_up(PROFILE, active_resources(), onu_id, up, default_vid)
+    vport::set_port_up(PROFILE, active_resources(), onu_id, up, configured_vid)
 }
 
 pub fn bring_all_ports_down() -> io::Result<()> {
-    vport::bring_all_ports_down(PROFILE, active_resources(), default_vid)
+    vport::bring_all_ports_down(PROFILE, active_resources(), configured_vid)
 }
 
 pub fn remove_ports() -> io::Result<()> {
-    vport::remove_ports(PROFILE, active_resources(), default_vid)
+    vport::remove_ports(PROFILE, active_resources(), configured_vid)
 }
 
 #[cfg(test)]

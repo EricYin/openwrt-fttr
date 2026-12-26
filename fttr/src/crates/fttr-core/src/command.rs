@@ -18,6 +18,7 @@ pub fn run_sync(program: &str, args: &[&str], timeout: Duration) -> io::Result<S
 /// Bounded synchronous process execution feeding `stdin_data` before waiting.
 #[cfg_attr(
     not(any(
+        feature = "platform-h3c-hm2004-du",
         feature = "platform-fiberhome-an4475-g2",
         feature = "platform-tianyi-tyfza1"
     )),
@@ -35,6 +36,7 @@ pub fn run_sync_with_stdin(
 /// Execute `ip` link commands via `ip -batch -` in chunks, falling back per command on failure.
 #[cfg_attr(
     not(any(
+        feature = "platform-h3c-hm2004-du",
         feature = "platform-fiberhome-an4475-g2",
         feature = "platform-tianyi-tyfza1"
     )),

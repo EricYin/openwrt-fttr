@@ -218,6 +218,122 @@ fn verify_no_dependencies(iface: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExistingPortState {
+    Match,
+    MissingAlias,
+    Conflict,
+}
+
+fn classify_port_state(
+    alias: &str,
+    expected_alias: &str,
+    details_match: bool,
+) -> ExistingPortState {
+    if !details_match {
+        return ExistingPortState::Conflict;
+    }
+    let trimmed = alias.trim();
+    if trimmed == expected_alias {
+        ExistingPortState::Match
+    } else if trimmed.is_empty() {
+        ExistingPortState::MissingAlias
+    } else {
+        ExistingPortState::Conflict
+    }
+}
+
+fn classify_existing_port(
+    profile: VportProfile,
+    iface: &str,
+    nni: &str,
+    vid: u16,
+) -> io::Result<ExistingPortState> {
+    if verify_existing_port_fast(profile, iface, nni, vid).is_ok() {
+        return Ok(ExistingPortState::Match);
+    }
+    let output = run_sync("ip", &["-d", "link", "show", "dev", iface], COMMAND_TIMEOUT)?;
+    let vlan = fs::read_to_string(format!("/proc/net/vlan/{iface}"))?;
+    let alias = fs::read_to_string(format!("/sys/class/net/{iface}/ifalias"))?;
+    Ok(classify_port_state(
+        &alias,
+        profile.alias,
+        matching_vlan_details(&output, &vlan, nni, profile.protocol, vid),
+    ))
+}
+
+fn port_conflict_error(profile: VportProfile, iface: &str, nni: &str, vid: u16) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "{iface} conflicts with expected {nni} {} VLAN {vid}",
+            profile.protocol.ip_arg()
+        ),
+    )
+}
+
+fn ensure_single_port(
+    profile: VportProfile,
+    nni: &str,
+    iface: &str,
+    vid: u16,
+    stopping: &AtomicBool,
+) -> io::Result<()> {
+    if stopping.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"));
+    }
+    let exists = Path::new(&format!("/sys/class/net/{iface}")).exists();
+    let state = if exists {
+        classify_existing_port(profile, iface, nni, vid)?
+    } else {
+        let vid_str = vid.to_string();
+        let proto = profile.protocol.ip_arg();
+        run_ip_link(&[
+            "add", "link", nni, "name", iface, "type", "vlan", "protocol", proto, "id", &vid_str,
+        ])?;
+        ExistingPortState::MissingAlias
+    };
+    match state {
+        ExistingPortState::Match => {
+            if !is_port_mtu_1500(iface) || !is_port_flags_down(iface)? {
+                run_ip_link(&["set", iface, "mtu", "1500", "down"])?;
+            }
+            Ok(())
+        }
+        ExistingPortState::MissingAlias => {
+            run_ip_link(&["set", iface, "alias", profile.alias])?;
+            run_ip_link(&["set", iface, "mtu", "1500", "down"])?;
+            Ok(())
+        }
+        ExistingPortState::Conflict => Err(port_conflict_error(profile, iface, nni, vid)),
+    }
+}
+
+fn flush_port_batch(
+    profile: VportProfile,
+    nni: &str,
+    batch: &mut Vec<String>,
+    entries: &mut Vec<(&str, u16)>,
+    stopping: &AtomicBool,
+) -> io::Result<()> {
+    if batch.is_empty() {
+        entries.clear();
+        return Ok(());
+    }
+    let result = run_ip_batch(batch, COMMAND_TIMEOUT);
+    batch.clear();
+    if result.is_ok() {
+        entries.clear();
+        return Ok(());
+    }
+    // Partial batch failure must not blindly replay `link add` on created ports.
+    let pending = std::mem::take(entries);
+    for (iface, vid) in pending {
+        ensure_single_port(profile, nni, iface, vid, stopping)?;
+    }
+    Ok(())
+}
+
 pub fn prepare_nni_and_ports(
     profile: VportProfile,
     nni: &str,
@@ -228,6 +344,7 @@ pub fn prepare_nni_and_ports(
 ) -> io::Result<()> {
     let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Reject a foreign or legacy port before changing the NNI or any sibling.
+    // Allow empty-alias recovery only when parent, protocol, and VID all match.
     for entry in active.allocations {
         if stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"));
@@ -237,9 +354,9 @@ pub fn prepare_nni_and_ports(
         };
         let vid = vid_for_gem(entry.gem_id)?;
         if Path::new(&format!("/sys/class/net/{iface}")).exists()
-            && verify_existing_port_fast(profile, iface, nni, vid).is_err()
+            && classify_existing_port(profile, iface, nni, vid)? == ExistingPortState::Conflict
         {
-            verify_existing_port(profile, iface, nni, vid)?;
+            return Err(port_conflict_error(profile, iface, nni, vid));
         }
     }
     // Inspect owned out-of-range ports; foreign interfaces are never removed.
@@ -294,6 +411,7 @@ pub fn prepare_nni_and_ports(
 
     const BATCH_CHUNK: usize = 32;
     let mut batch = Vec::new();
+    let mut batch_entries = Vec::new();
     let proto = profile.protocol.ip_arg();
     for entry in active.allocations {
         if stopping.load(Ordering::Acquire) {
@@ -304,11 +422,21 @@ pub fn prepare_nni_and_ports(
         };
         let vid = vid_for_gem(entry.gem_id)?;
         if Path::new(&format!("/sys/class/net/{iface}")).exists() {
-            if verify_existing_port_fast(profile, iface, nni, vid).is_err() {
-                verify_existing_port(profile, iface, nni, vid)?;
-            }
-            if !is_port_mtu_1500(iface) || !is_port_flags_down(iface)? {
-                batch.push(format!("link set {iface} mtu 1500 down"));
+            match classify_existing_port(profile, iface, nni, vid)? {
+                ExistingPortState::Match => {
+                    if !is_port_mtu_1500(iface) || !is_port_flags_down(iface)? {
+                        batch.push(format!("link set {iface} mtu 1500 down"));
+                        batch_entries.push((iface, vid));
+                    }
+                }
+                ExistingPortState::MissingAlias => {
+                    batch.push(format!("link set {iface} alias {}", profile.alias));
+                    batch.push(format!("link set {iface} mtu 1500 down"));
+                    batch_entries.push((iface, vid));
+                }
+                ExistingPortState::Conflict => {
+                    return Err(port_conflict_error(profile, iface, nni, vid));
+                }
             }
         } else {
             batch.push(format!(
@@ -316,13 +444,13 @@ pub fn prepare_nni_and_ports(
             ));
             batch.push(format!("link set {iface} alias {}", profile.alias));
             batch.push(format!("link set {iface} mtu 1500 down"));
+            batch_entries.push((iface, vid));
         }
-        if batch.len() >= BATCH_CHUNK * 3 {
-            run_ip_batch(&batch, COMMAND_TIMEOUT)?;
-            batch.clear();
+        if batch_entries.len() >= BATCH_CHUNK {
+            flush_port_batch(profile, nni, &mut batch, &mut batch_entries, stopping)?;
         }
     }
-    run_ip_batch(&batch, COMMAND_TIMEOUT)?;
+    flush_port_batch(profile, nni, &mut batch, &mut batch_entries, stopping)?;
     Ok(())
 }
 
@@ -373,6 +501,26 @@ pub fn set_port_up(
     set_port_up_locked(profile, resources, onu_id, up, &vid_for_gem)
 }
 
+pub fn set_ports_down(
+    profile: VportProfile,
+    resources: &Resources,
+    onu_ids: &[u8],
+    vid_for_gem: impl Fn(u16) -> io::Result<u16>,
+) -> io::Result<()> {
+    let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = Vec::new();
+    for &onu_id in onu_ids {
+        if let Err(error) = set_port_up_locked(profile, resources, onu_id, false, &vid_for_gem) {
+            errors.push(format!("ONU {onu_id}: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(errors.join("; ")))
+    }
+}
+
 pub fn bring_all_ports_down(
     profile: VportProfile,
     resources: &Resources,
@@ -419,7 +567,24 @@ pub fn remove_ports(
             deleted.push(iface);
         }
     }
-    let result = run_ip_batch(&commands, COMMAND_TIMEOUT);
+    let result = if run_ip_batch(&commands, COMMAND_TIMEOUT).is_ok() {
+        Ok(())
+    } else {
+        let mut errors = Vec::new();
+        for &iface in &deleted {
+            if !Path::new(&format!("/sys/class/net/{iface}")).exists() {
+                continue;
+            }
+            if let Err(error) = run_ip_link(&["del", "dev", iface]) {
+                errors.push(format!("{iface}: {error}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
+    };
     remove_downstream_receipts(&deleted);
     result
 }
@@ -499,5 +664,25 @@ INGRESS priority mappings: 0:0  1:0  2:0  3:0  4:0  5:0  6:0 7:0
         assert!(!matching_proc_vlan(proc_vlan, "fttr2", "fttr0", 256));
         assert!(!matching_proc_vlan(proc_vlan, "fttr1", "eth0", 256));
         assert!(!matching_proc_vlan(proc_vlan, "fttr1", "fttr0", 257));
+    }
+
+    #[test]
+    fn port_state_allows_recovery_only_for_empty_alias_with_matching_vlan() {
+        assert_eq!(
+            classify_port_state("fttrd:h3c-vport\n", "fttrd:h3c-vport", true),
+            ExistingPortState::Match
+        );
+        assert_eq!(
+            classify_port_state("\n", "fttrd:h3c-vport", true),
+            ExistingPortState::MissingAlias
+        );
+        assert_eq!(
+            classify_port_state("foreign-owner\n", "fttrd:h3c-vport", true),
+            ExistingPortState::Conflict
+        );
+        assert_eq!(
+            classify_port_state("", "fttrd:h3c-vport", false),
+            ExistingPortState::Conflict
+        );
     }
 }

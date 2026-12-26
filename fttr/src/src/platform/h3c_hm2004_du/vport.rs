@@ -50,6 +50,10 @@ pub fn set_port_up(onu_id: u8, up: bool) -> io::Result<()> {
     vport::set_port_up(PROFILE, active_resources(), onu_id, up, gem_to_vid)
 }
 
+pub fn set_ports_down(onu_ids: &[u8]) -> io::Result<()> {
+    vport::set_ports_down(PROFILE, active_resources(), onu_ids, gem_to_vid)
+}
+
 pub fn bring_all_ports_down() -> io::Result<()> {
     vport::bring_all_ports_down(PROFILE, active_resources(), gem_to_vid)
 }

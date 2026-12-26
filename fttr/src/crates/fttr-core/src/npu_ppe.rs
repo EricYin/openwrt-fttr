@@ -232,7 +232,7 @@ fn read_text(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|v| v.trim().to_owned())
 }
 
-fn discover_live_bridge_ports(net_path: &Path, bridge: &str, count: usize) -> Vec<String> {
+pub fn discover_live_bridge_ports(net_path: &Path, bridge: &str, count: usize) -> Vec<String> {
     if read_text(net_path.join("fttr0/carrier")).as_deref() != Some("1")
         || read_text(net_path.join(bridge).join("bridge/vlan_filtering")).as_deref() != Some("0")
     {

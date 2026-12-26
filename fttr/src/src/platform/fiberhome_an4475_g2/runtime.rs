@@ -1098,7 +1098,7 @@ fn initialize_hardware(
         },
         ..OltSessionConfig::default()
     };
-    super::vport::prepare_nni_and_ports(NNI_INTERFACE, config.nni_gem_port_offset, stopping)?;
+    super::vport::prepare_nni_and_ports(config.nni_gem_port_offset, stopping)?;
     let dev = Device::open(Path::new(FSL_DEVICE_PATH))?;
     let mut session = FslOltSession::new(dev, config);
     match pin_result {

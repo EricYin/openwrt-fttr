@@ -1,7 +1,5 @@
 pub(crate) use fttr_core::ppe_config::*;
 
-use std::{fs, path::Path};
-
 /// Populate per-ONU data-path offload status from Airoha PPE direction gate and
 /// debugfs engine attachment without claiming per-flow hardware hit proof.
 #[cfg(any(
@@ -10,14 +8,14 @@ use std::{fs, path::Path};
 ))]
 pub(crate) fn collect_direction_offload(
     status: &mut fttr_api::DataPathStatus,
-    directions_path: &Path,
-    ppe_path: &Path,
+    directions_path: &std::path::Path,
+    ppe_path: &std::path::Path,
 ) {
-    let directions = fs::read_to_string(directions_path)
+    let directions = std::fs::read_to_string(directions_path)
         .ok()
         .and_then(|raw| raw.trim().parse::<u8>().ok())
         .filter(|mask| *mask <= 7);
-    let engine = fs::read_to_string(ppe_path)
+    let engine = std::fs::read_to_string(ppe_path)
         .ok()
         .and_then(|raw| parse_ppe_engine_config(&raw));
     let attached = engine.map(|cfg| cfg.attached);

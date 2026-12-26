@@ -38,8 +38,10 @@ impl Service {
     }
 
     pub(crate) fn start(platform: crate::platform::context::PlatformContext) -> Self {
-        let _model = admission_model_for(platform.id())
-            .expect("NPU service started on unsupported platform");
+        assert!(
+            admission_model_for(platform.id()).is_some(),
+            "NPU service started on unsupported platform"
+        );
         let max_port = platform.resources().onu_ids.len();
         let admission = Arc::new(Mutex::new(Admission::new()));
         let service = Self(admission.clone());
