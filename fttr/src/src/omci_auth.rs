@@ -404,7 +404,7 @@ pub(crate) fn authenticate(
                     && crate::controller::service::onu_serial(id).as_deref()
                         == Some(&expected_serial)
             });
-            let _lease = platform.management_lease(id).map_err(|e| {
+            let _omcc = platform.omcc_session(id).map_err(|e| {
                 AuthFailure::from_io(
                     &e,
                     fttr_api::OmciAuthReason::ChannelUnavailable,

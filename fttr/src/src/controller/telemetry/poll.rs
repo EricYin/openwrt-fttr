@@ -18,7 +18,7 @@ pub(in crate::controller) fn start(platform: PlatformContext, id: u8, token: Arc
                 let work = crate::runtime::spawn_blocking(move || {
                     let result = (|| -> std::io::Result<()> {
                         let _owner = lock_onu(id)?;
-                        let _stock = platform.management_lease(id)?;
+                        let _omcc = platform.omcc_session(id)?;
                         let _channel = platform.channel(id, 0)?;
                         collector.refresh();
                         Ok(())

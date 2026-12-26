@@ -96,7 +96,7 @@ pub(super) fn collect(
     let mut session = OmciSession::new(platform.transport(id)?);
     session.guard_registration(move || super::service::operation_confirmed(id));
     session.cancel_when(cancellation.clone());
-    let _lease = platform.management_lease(id)?;
+    let _omcc = platform.omcc_session(id)?;
     let _channel = platform.channel(id, 0)?;
     let mut identity = crate::model::OnuIdentity::default();
     for (class, entity, mask, label) in [
@@ -284,7 +284,7 @@ pub(crate) fn control_guarded(
                     "ONU no longer registered",
                 ));
             }
-            let _lease = platform.management_lease(id)?;
+            let _omcc = platform.omcc_session(id)?;
             let _channel = platform.channel(id, 0)?;
             read_owned(platform, id, tables, None, deadline, progress, registration)
         }

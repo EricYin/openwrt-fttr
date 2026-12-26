@@ -30,6 +30,14 @@ use crate::controller::optical_owner::{
 };
 use fttr_api::{OpticalReply, OpticalState};
 
+use crate::platform::slot_epoch::SlotEpochRegistry;
+
+static SLOT_EPOCHS: SlotEpochRegistry = SlotEpochRegistry::new();
+
+pub(super) fn slot_epochs() -> &'static SlotEpochRegistry {
+    &SLOT_EPOCHS
+}
+
 pub(crate) struct RuntimeOptics<'a> {
     pub ready: bool,
     pub hardware_ready: &'a AtomicBool,
@@ -53,6 +61,7 @@ impl RuntimeOptics<'_> {
             self.pending_cleanup.insert(session.id);
         }
         self.online.clear();
+        slot_epochs().clear_all();
         let mut errors = Vec::new();
         for &id in self.pending_cleanup.iter() {
             self.services.stop(id);
@@ -1022,6 +1031,7 @@ async fn run_async(platform: PlatformContext) {
                 }
                 for id in pending_cleanup.clone() {
                     if let Ok(_lock) = crate::platform::openwrt::onu_lock::lock_onu(id) {
+                        slot_epochs().deactivate(id);
                         match clear_offline_hardware(id) {
                             Ok(()) => {
                                 pending_cleanup.remove(&id);
@@ -1091,7 +1101,7 @@ async fn run_async(platform: PlatformContext) {
                     }) = ranging.as_mut()
                     {
                         if !*allocated && at.elapsed() >= Duration::from_millis(40) {
-                            let frame = PloamFrame::assign_alloc_id(*id);
+                            let frame = PloamFrame::configure_omcc_port_id(*id);
                             let mut sent = true;
                             for _ in 0..3 {
                                 if bosa::send_ploam_msg(&frame.to_bytes()).is_ok() {
@@ -1290,10 +1300,12 @@ async fn run_async(platform: PlatformContext) {
                                 && ranged.is_some()
                                 && (msg_id == PLOAM_UPSTREAM_PASSWORD
                                     || (*allocated
-                                        && msg_id == 9
-                                        && rx_data[2] == 0x0e
-                                        && rx_data[3..12]
-                                            == PloamFrame::assign_alloc_id(*id).to_bytes()[..9]))
+                                        && crate::pon_engine::ploam::PloamAck::from_frame(&frame)
+                                            .is_some_and(|ack| {
+                                                ack.matches_downstream(
+                                                    &PloamFrame::configure_omcc_port_id(*id),
+                                                )
+                                            })))
                             {
                                 *confirmed = true;
                                 println!("[+] ONU {id} CRC-valid post-ranging response msg=0x{msg_id:02X}: O5 protocol confirmed");
@@ -1363,6 +1375,7 @@ async fn run_async(platform: PlatformContext) {
                         .unwrap()
                         .vendor_str();
                     online.insert(id, session);
+                    slot_epochs().activate(id);
                     services.start(id, vendor);
                     println!("[+] ONU {id} moved to independent online set; discovery remains enabled (online={})", online.len());
                 }
@@ -1392,6 +1405,7 @@ async fn run_async(platform: PlatformContext) {
                     .collect();
                 for id in expired {
                     online.remove(&id);
+                    slot_epochs().deactivate(id);
                     services.stop(id);
                     pon_engine_ploam.lock().unwrap().mark_offline(id);
                     let _ = super::vport::set_port_up(id, false);

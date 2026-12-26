@@ -15,7 +15,7 @@ pub(super) fn configure(
     let mut session = crate::pon_engine::omci::OmciSession::new(platform.transport(id)?);
     let equipment = {
         let _lock = crate::platform::openwrt::onu_lock::lock_onu(id)?;
-        let _lease = platform.management_lease(id)?;
+        let _omcc = platform.omcc_session(id)?;
         let _channel = platform.channel(id, 0)?;
         session.guard_registration(move || crate::controller::service::operation_confirmed(id));
         if let Some(token) = &cancellation {

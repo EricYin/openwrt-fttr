@@ -1,9 +1,17 @@
 use super::error::invalid;
 use std::io;
 
-/// OMCI-001: baseline header/body offsets, independent of the transport envelope.
+/// ITU-T G.988 §11.1 / §11.2.1 Baseline OMCI message set (`DeviceId = 0x0A`, 48 bytes):
+/// - Bytes `0..2`: Transaction correlation identifier (TCI, bit 15 = priority)
+/// - Byte `2`: Message type (`DB=0 | AR | AK | MT[4:0]`)
+/// - Byte `3`: Device identifier (`0x0A` = Baseline message set; Extended `0x0B` requires capability negotiation)
+/// - Bytes `4..8`: Message identifier (`class_id: u16`, `instance_id: u16`)
+/// - Bytes `8..40`: 32-byte message contents
+/// - Bytes `40..44`: Baseline OMCI trailer (`0x00, 0x00, 0x00, 0x28` = 40-byte length)
+/// - Bytes `44..48`: ITU-T G.988 §11.2.1 / IEEE 802.3 CRC-32 (`0x04C11DB7`) over bytes `0..44`
+///
+/// Reference: ITU-T G.988 (11/2022) + Amd.2 (05/2025) §11.1–§11.2;
 /// <https://github.com/opencord/omci-lib-go/blob/v2.2.4/omci.go#L228-L289>
-/// GPON CRC is the deployed legacy integrity profile, not upstream's AES MIC.
 #[derive(Debug, Clone, Copy)]
 pub struct BaselineFrame {
     pub transaction_id: u16,

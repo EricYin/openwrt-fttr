@@ -993,18 +993,19 @@ impl<B: Bus> FslOltSession<B> {
     ) -> io::Result<Option<ManagedOnu>> {
         self.require_initialized()?;
         self.require_allocation_allowed()?;
-        if record.message_id() != PLOAM_MSG_ACK {
+        let Some(ack) = fttr_core::ploam::PloamAck::from_raw_body(&record.frame) else {
             return Ok(None);
-        }
+        };
         let Some(onu_id) = record.onu_id() else {
             return Ok(None);
         };
-        let acked_msg_id = record.frame[2];
-        if acked_msg_id != PLOAM_MSG_CONFIGURE_PORT_ID {
+        if ack.acknowledged_message_id != PLOAM_MSG_CONFIGURE_PORT_ID {
             return Ok(None);
         }
-        let enable = record.frame[5] != 0;
-        let sequence = u16::from_be_bytes([record.frame[8], record.frame[9]]);
+        // Per G.984.3 §9.2.4.9, `echoed_downstream[2]` is Configure_Port-ID byte 2
+        // (activate flag) and `echoed_downstream[5..7]` carries FSL's 2-byte sequence.
+        let enable = ack.echoed_downstream[2] != 0;
+        let sequence = u16::from_be_bytes([ack.echoed_downstream[5], ack.echoed_downstream[6]]);
         let Some(existing) = self.onus.get(&onu_id).copied() else {
             return Ok(None);
         };

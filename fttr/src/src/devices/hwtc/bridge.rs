@@ -81,28 +81,11 @@ pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io:
         )?;
         session.set_attributes(171, instance, &[(5, V::number(1))])?;
         verify(session, 171, instance, 0x0800, &[1])?;
-        let before = session.get_table(171, instance, 0x0400)?;
-        if before.is_empty() {
-            let mut expected = Vec::new();
-            for (outer, inner) in [
-                (0xf8000000u32, 0xf8000000u32),
-                (0xf8000000, 0xe8000000),
-                (0xe8000000, 0xe8000000),
-            ] {
-                let row: Vec<u8> = [outer, inner, 0x000f0000, 0x000f0000]
-                    .into_iter()
-                    .flat_map(u32::to_be_bytes)
-                    .collect();
-                session.set_attributes(171, instance, &[(6, V::octets(&row))])?;
-                expected.extend(row);
-            }
-            if session.get_table(171, instance, 0x0400)? != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HWTC EVTO readback differs",
-                ));
-            }
-        } else {
+        if let me::EvtoOutcome::PreservedExisting { .. } = me::apply_transparent_evto_table(
+            session,
+            instance,
+            me::EvtoTablePolicy::PreserveExisting,
+        )? {
             println!("HWTC_EXISTING_EVTO_PRESERVED instance={instance:04x}");
         }
     }

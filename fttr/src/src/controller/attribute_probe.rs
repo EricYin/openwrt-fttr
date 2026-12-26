@@ -147,7 +147,7 @@ fn open_direct_session(
     stream: &UnixStream,
 ) -> io::Result<(
     std::fs::File,
-    Box<dyn crate::platform::context::ManagementLease>,
+    Box<dyn crate::platform::context::OmccSessionGuard>,
     Box<dyn crate::platform::context::ChannelGuard>,
     OmciSession,
 )> {
@@ -168,7 +168,7 @@ fn open_direct_session(
             "ONU identity/registration generation mismatch",
         ));
     }
-    let lease = platform.management_lease(onu_id)?;
+    let lease = platform.omcc_session(onu_id)?;
     let channel = platform.channel(onu_id, 0)?;
     let mut session = OmciSession::new(platform.transport(onu_id)?);
     let serial_owned = serial.to_string();

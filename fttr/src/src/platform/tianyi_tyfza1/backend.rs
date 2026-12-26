@@ -5,7 +5,8 @@ use crate::{
     platform::{
         adapter::{PlatformAdapter, PlatformDescriptor},
         backend::{PlatformBackend, PlatformDiagnostics, PlatformHardwareIdentity},
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{BusinessTransaction, OmccSessionGuard},
+        context::{ChannelGuard, PlatformContext},
         openwrt::wake::Wake,
         resources::Resources,
         runtime::SelectionError,
@@ -57,8 +58,16 @@ impl PlatformBackend for Tyfza1 {
         Ok(Box::new(omci::CaneOmciTransport::new(id, epoch)?))
     }
 
-    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>> {
-        Ok(Box::new(runtime::CaneManagementLease::open(id, epoch)?))
+    fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>> {
+        runtime::open_omcc_session(id, epoch)
+    }
+
+    fn begin_business(
+        &self,
+        id: u8,
+        epoch: Option<u64>,
+    ) -> io::Result<Box<dyn BusinessTransaction>> {
+        Ok(Box::new(runtime::CaneBusinessTransaction::open(id, epoch)?))
     }
 
     fn channel(&self, _id: u8, _channel: u16) -> io::Result<Box<dyn ChannelGuard>> {

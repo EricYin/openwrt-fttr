@@ -198,15 +198,13 @@ mod tests {
         assert!(
             PloamFrame::from_bytes(&[1, 9, 0x0e, 1, 0x0e, 1, 0, 0x10, 0, 0, 0, 1, 0xe2]).is_none()
         );
-        // Native, unmodified frame after TN=10 / shift=0: CRC and copied
-        // Assign_Alloc-ID payload both match, unlike the capture above.
+        // Native, unmodified frame after TN=10 / shift=0: CRC and echoed
+        // Configure_Port-ID (0x0E, G.984.3 §9.2.3.14 / §9.2.4.9) both match.
         let ack =
             PloamFrame::from_bytes(&[1, 9, 0x0e, 1, 0x0e, 1, 0, 0x10, 0, 0, 0, 0, 0xe2]).unwrap();
-        assert_eq!(ack.payload[0], 0x0e);
-        assert_eq!(
-            ack.payload[1..],
-            PloamFrame::assign_alloc_id(1).to_bytes()[..9]
-        );
+        let parsed = crate::pon_engine::ploam::PloamAck::from_frame(&ack).unwrap();
+        assert_eq!(parsed.acknowledged_message_id, 0x0e);
+        assert!(parsed.matches_downstream(&PloamFrame::configure_omcc_port_id(1)));
     }
 
     #[test]

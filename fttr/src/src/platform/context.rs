@@ -1,4 +1,7 @@
 //! A resolved platform is passed to workers; operations use its selected backend.
+pub use super::business_tx::{
+    AllocPreparation, BusinessTransaction, BusinessTxPhase, GrantFloorEffect, OmccSessionGuard,
+};
 use super::{
     adapter::PlatformId,
     backend::{self, PlatformBackend},
@@ -15,12 +18,6 @@ use std::io;
 pub struct PlatformContext {
     backend: &'static dyn PlatformBackend,
     registration: Option<(u8, u64)>,
-}
-
-pub trait ManagementLease {
-    fn set_business_grant_floor(&mut self, bytes: u16) -> io::Result<()>;
-    fn set_management_grant_floor(&mut self, bytes: u16) -> io::Result<()>;
-    fn disarm(&mut self) -> io::Result<()>;
 }
 
 /// Opaque reversible platform state. Dropping it restores the previous mapping.
@@ -129,9 +126,17 @@ impl PlatformContext {
         self.resources().onu(id)?;
         Ok(Transport(self.backend.transport(id, self.epoch_for(id)?)?))
     }
-    pub fn management_lease(self, id: u8) -> io::Result<Box<dyn ManagementLease>> {
+    /// Opens a read-only OMCC management session for `id` (never mutates or revokes business state).
+    pub fn omcc_session(self, id: u8) -> io::Result<Box<dyn OmccSessionGuard>> {
         self.resources().onu(id)?;
-        self.backend.management_lease(id, self.epoch_for(id)?)
+        self.backend.omcc_session(id, self.epoch_for(id)?)
+    }
+
+    /// Begins a business datapath provisioning transaction for `id` bound to the
+    /// current registration epoch (`prepare_business_alloc -> OMCI -> commit`).
+    pub fn begin_business(self, id: u8) -> io::Result<Box<dyn BusinessTransaction>> {
+        self.resources().onu(id)?;
+        self.backend.begin_business(id, self.epoch_for(id)?)
     }
     pub fn channel(self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
         self.resources().onu(id)?;

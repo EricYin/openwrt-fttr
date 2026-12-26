@@ -65,11 +65,19 @@ impl PlatformBackend for TestBackend {
             pending: None,
         }))
     }
-    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>> {
+    fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>> {
         self.check_epoch(id, epoch)?;
-        Ok(Box::new(Lease {
-            events: self.record(format!("lease:{id}"))?,
-            committed: false,
+        Ok(Box::new(OmccGuard(self.record(format!("omcc:{id}"))?)))
+    }
+    fn begin_business(
+        &self,
+        id: u8,
+        epoch: Option<u64>,
+    ) -> io::Result<Box<dyn BusinessTransaction>> {
+        self.check_epoch(id, epoch)?;
+        Ok(Box::new(BusinessTx {
+            events: self.record(format!("business_tx:{id}"))?,
+            state: crate::platform::business_tx::BusinessTxState::new(),
         }))
     }
     fn channel(&self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
@@ -141,40 +149,68 @@ impl OmciTransport for MemoryTransport {
         Ok(self.pending.take())
     }
 }
-struct Lease {
-    events: Events,
-    committed: bool,
-}
-impl ManagementLease for Lease {
-    fn set_business_grant_floor(&mut self, bytes: u16) -> io::Result<()> {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("business:{bytes}"));
-        Ok(())
-    }
-    fn set_management_grant_floor(&mut self, bytes: u16) -> io::Result<()> {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("management:{bytes}"));
-        Ok(())
-    }
-    fn disarm(&mut self) -> io::Result<()> {
-        self.committed = true;
-        Ok(())
-    }
-}
-impl Drop for Lease {
+struct OmccGuard(Events);
+impl OmccSessionGuard for OmccGuard {}
+impl Drop for OmccGuard {
     fn drop(&mut self) {
-        self.events.lock().unwrap().push(
-            if self.committed {
-                "committed"
-            } else {
-                "rollback"
-            }
-            .into(),
-        );
+        self.0.lock().unwrap().push("omcc_drop".into());
+    }
+}
+
+struct BusinessTx {
+    events: Events,
+    state: crate::platform::business_tx::BusinessTxState,
+}
+impl BusinessTransaction for BusinessTx {
+    fn prepare_business_alloc(&mut self) -> io::Result<AllocPreparation> {
+        let events = &self.events;
+        self.state.prepare_once(|| {
+            events.lock().unwrap().push("prepare_alloc".into());
+            Ok(AllocPreparation::SoftwarePloamSent)
+        })
+    }
+    fn configure_grant_floors(
+        &mut self,
+        management: Option<u16>,
+        business: Option<u16>,
+    ) -> io::Result<GrantFloorEffect> {
+        self.state.mark_hardware_touched();
+        self.state.set_requested_floors(management, business);
+        if let Some(bytes) = business {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("business:{bytes}"));
+        }
+        if let Some(bytes) = management {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("management:{bytes}"));
+        }
+        Ok(GrantFloorEffect::Applied {
+            management,
+            business,
+        })
+    }
+    fn commit(&mut self) -> io::Result<()> {
+        let events = &self.events;
+        self.state.commit_once(|| {
+            events.lock().unwrap().push("commit".into());
+            Ok(())
+        })
+    }
+}
+impl Drop for BusinessTx {
+    fn drop(&mut self) {
+        if self.state.needs_rollback() {
+            self.events.lock().unwrap().push("rollback".into());
+            self.state.mark_rolled_back();
+        } else if self.state.phase() == BusinessTxPhase::Committed {
+            self.events.lock().unwrap().push("committed".into());
+        } else {
+            self.events.lock().unwrap().push("idle_drop".into());
+        }
     }
 }
 struct Guard(Events);
@@ -223,15 +259,17 @@ fn worker_does_not_acquire_a_new_lease_or_send_ploam_after_slot_reuse() {
     let _old_transport = old_worker.transport(72).unwrap();
     epoch.store(2, Ordering::Relaxed);
 
-    let frame = PloamFrame::assign_alloc_id(72);
+    let frame = PloamFrame::configure_omcc_port_id(72);
     let old_worker = old_worker.for_registration(72).unwrap();
-    assert!(old_worker.management_lease(72).is_err());
+    assert!(old_worker.omcc_session(72).is_err());
+    assert!(old_worker.begin_business(72).is_err());
     assert!(old_worker.transport(72).is_err());
     assert!(old_worker.send_ploam(&frame).is_err());
     assert_eq!(*events.lock().unwrap(), ["transport:72"]);
 
     let new_worker = platform.for_registration(72).unwrap();
-    let _lease = new_worker.management_lease(72).unwrap();
+    let _omcc = new_worker.omcc_session(72).unwrap();
+    let _tx = new_worker.begin_business(72).unwrap();
     new_worker.send_ploam(&frame).unwrap();
 }
 
@@ -330,7 +368,8 @@ fn non_h3c_backend_drives_transport_resources_leases_and_runtime_without_enum_di
     assert_eq!(info.operations, fttr_api::PlatformOperations::default());
     // Unsupported IDs never reach a hardware operation, even through another entry.
     assert!(platform.transport(0).is_err());
-    assert!(platform.management_lease(0).is_err());
+    assert!(platform.omcc_session(0).is_err());
+    assert!(platform.begin_business(0).is_err());
     assert!(platform.channel(0, 1200).is_err());
     assert!(platform.exchange_channel(0, 1200).is_err());
     assert!(events.lock().unwrap().is_empty());
@@ -345,18 +384,21 @@ fn non_h3c_backend_drives_transport_resources_leases_and_runtime_without_enum_di
         frame.to_bytes()
     );
     assert!(transport.receive().unwrap().is_none());
-    let mut lease = platform.management_lease(72).unwrap();
-    lease.set_business_grant_floor(100).unwrap();
-    lease.set_management_grant_floor(200).unwrap();
+    let omcc = platform.omcc_session(72).unwrap();
+    drop(omcc);
+    let mut tx = platform.begin_business(72).unwrap();
+    tx.prepare_business_alloc().unwrap();
+    tx.configure_grant_floors(Some(200), Some(100)).unwrap();
     let channel = platform.channel(72, 1200).unwrap();
     assert_eq!(platform.exchange_channel(72, 1201).unwrap(), 901);
     platform
-        .send_ploam(&PloamFrame::assign_alloc_id(72))
+        .send_ploam(&PloamFrame::configure_omcc_port_id(72))
         .unwrap();
     drop(channel);
-    drop(lease);
-    let mut committed = platform.management_lease(72).unwrap();
-    committed.disarm().unwrap();
+    drop(tx);
+    let mut committed = platform.begin_business(72).unwrap();
+    committed.prepare_business_alloc().unwrap();
+    committed.commit().unwrap();
     drop(committed);
     crate::platform::runtime::run_selected(platform).unwrap();
     platform.backend().health_diagnostic(platform).unwrap();
@@ -375,7 +417,10 @@ fn non_h3c_backend_drives_transport_resources_leases_and_runtime_without_enum_di
         [
             "transport:72",
             "send",
-            "lease:72",
+            "omcc:72",
+            "omcc_drop",
+            "business_tx:72",
+            "prepare_alloc",
             "business:100",
             "management:200",
             "channel:72:1200",
@@ -383,7 +428,9 @@ fn non_h3c_backend_drives_transport_resources_leases_and_runtime_without_enum_di
             "ploam:72",
             "restore",
             "rollback",
-            "lease:72",
+            "business_tx:72",
+            "prepare_alloc",
+            "commit",
             "committed",
             "run",
             "health",

@@ -16,8 +16,6 @@ pub mod omci;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 pub mod optical;
 #[cfg(feature = "platform-tianyi-tyfza1")]
-mod port_gate;
-#[cfg(feature = "platform-tianyi-tyfza1")]
 pub(crate) mod runtime;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 mod ubus;

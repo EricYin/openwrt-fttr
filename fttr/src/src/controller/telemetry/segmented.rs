@@ -62,12 +62,12 @@ impl Upload {
 
     pub fn verify(&mut self, deadline: Instant) -> io::Result<()> {
         self.prepare(deadline)?;
-        // Exact comparison on the decoded value (byte-width MibDataSync,
-        // schema size 1) is intentional: any counter movement inside the
-        // window (including the 255→0 wrap) must reject the whole snapshot. The
-        // only theoretical hole — exactly 256 increments landing back on the
-        // observed byte — is indistinguishable at byte width, and a window with
-        // 256 MIB changes deserves a re-upload anyway.
+        // ITU-T G.988 §9.1.3 (ME 2 ONU Data) & §11.2.9: MibDataSync is an 8-bit
+        // counter that increments 1..=255 and wraps 255 -> 1 (`0` is reserved for
+        // MIB reset). Comparing exact equality rejects the snapshot on any change
+        // during the upload window (including a reset to 0 or normal 255 -> 1 wrap).
+        // The only theoretical alias — exactly 255 normal increments landing back
+        // on the starting value — is indistinguishable at 8-bit width.
         if mib_sync(&mut self.session)? != self.sync {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

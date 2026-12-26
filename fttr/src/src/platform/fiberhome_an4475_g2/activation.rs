@@ -53,13 +53,13 @@ pub const STATIS_DS_GEM_EN_TAB: u32 = 0x767;
 /// `SWITCH_CFG_GEMPORT_BITMAP` (reg ID `0x18c`, 64 x 64-bit entries, base address `0xb01`).
 pub const SWITCH_CFG_GEMPORT_BITMAP: u32 = 0xb01;
 
-pub const PLOAM_MSG_ASSIGN_ONU_ID: u8 = 0x03;
-pub const PLOAM_MSG_RANGING_TIME: u8 = 0x04;
-pub const PLOAM_MSG_DEACTIVATE_ONU_ID: u8 = 0x05;
-pub const PLOAM_MSG_ACK: u8 = 0x09;
-pub const PLOAM_MSG_ASSIGN_ALLOC_ID: u8 = 0x0a;
-pub const PLOAM_MSG_CONFIGURE_PORT_ID: u8 = 0x0e;
-pub const PLOAM_MSG_BER_INTERVAL: u8 = 0x12;
+pub const PLOAM_MSG_ASSIGN_ONU_ID: u8 = fttr_core::ploam::PLOAM_ASSIGN_ONU_ID;
+pub const PLOAM_MSG_RANGING_TIME: u8 = fttr_core::ploam::PLOAM_ASSIGN_DELAY;
+pub const PLOAM_MSG_DEACTIVATE_ONU_ID: u8 = fttr_core::ploam::PLOAM_DEACTIVATE_ONU_ID;
+pub const PLOAM_MSG_ACK: u8 = fttr_core::ploam::PLOAM_UPSTREAM_ACK;
+pub const PLOAM_MSG_ASSIGN_ALLOC_ID: u8 = fttr_core::ploam::PLOAM_ASSIGN_ALLOC_ID;
+pub const PLOAM_MSG_CONFIGURE_PORT_ID: u8 = fttr_core::ploam::PLOAM_CONFIGURE_PORT_ID;
+pub const PLOAM_MSG_BER_INTERVAL: u8 = fttr_core::ploam::PLOAM_BER_INTERVAL;
 pub const DEFAULT_BER_INTERVAL: u32 = 28_800_000;
 pub const PLOAM_DEFAULT_REPEAT: u8 = 3;
 pub const MAX_PLOAM_FILTER_SLOTS: u8 = 4;
@@ -77,36 +77,29 @@ pub fn eqd_from_ranging(raw_ranging_time: u32, is_2p5g: bool) -> u32 {
     }
 }
 
-/// Builds a 12-byte downstream GPON `Assign_ONU-ID` (`0x03`) PLOAM frame
+/// Builds a 12-byte downstream GPON `Assign_ONU-ID` (`0x03`, G.984.3 §9.2.3.3) PLOAM frame
 /// matching `fslstack_gpon_assign_onu_id`.
 pub fn assign_onu_id_ploam(onu_id: u8, serial_number: &[u8; 8]) -> [u8; 12] {
-    let mut frame = [0u8; 12];
-    frame[0] = 0xff;
-    frame[1] = PLOAM_MSG_ASSIGN_ONU_ID;
-    frame[2] = onu_id;
-    frame[3..11].copy_from_slice(serial_number);
-    frame
+    let mut vendor = [0u8; 4];
+    let mut sn = [0u8; 4];
+    vendor.copy_from_slice(&serial_number[..4]);
+    sn.copy_from_slice(&serial_number[4..]);
+    fttr_core::ploam::PloamFrame::assign_onu_id(onu_id, vendor, sn).to_bytes_without_crc()
 }
 
-/// Builds a 12-byte downstream GPON `Deactivate_ONU-ID` (`0x05`) PLOAM frame
+/// Builds a 12-byte downstream GPON `Deactivate_ONU-ID` (`0x05`, G.984.3 §9.2.3.5) PLOAM frame
 /// matching `fslstack_gpon_deactive_onu`.
 pub fn deactivate_onu_ploam(onu_id: u8) -> [u8; 12] {
-    let mut frame = [0u8; 12];
-    frame[0] = onu_id;
-    frame[1] = PLOAM_MSG_DEACTIVATE_ONU_ID;
-    frame
+    fttr_core::ploam::PloamFrame::deactivate_onu_id(onu_id).to_bytes_without_crc()
 }
 
-/// Builds a 12-byte downstream GPON `Ranging_Time` (`0x04`) PLOAM frame.
+/// Builds a 12-byte downstream GPON `Ranging_Time` (`0x04`, G.984.3 §9.2.3.4) PLOAM frame.
 pub fn ranging_time_ploam(onu_id: u8, eqd: u32) -> [u8; 12] {
-    let mut frame = [0u8; 12];
-    frame[0] = onu_id;
-    frame[1] = PLOAM_MSG_RANGING_TIME;
-    frame[3..7].copy_from_slice(&eqd.to_be_bytes());
-    frame
+    fttr_core::ploam::PloamFrame::assign_delay(onu_id, eqd).to_bytes_without_crc()
 }
 
-/// Builds a 12-byte downstream GPON `Configure_Port_ID` (`0x0e`) PLOAM frame.
+/// Builds a 12-byte downstream GPON `Configure_Port-ID` (`0x0E`, G.984.3 §9.2.3.14) PLOAM frame,
+/// appending FSL's 2-byte tracking sequence in reserved payload bytes `3..5` (wire bytes `5..7`).
 pub fn configure_port_id_ploam(
     onu_id: u8,
     gem_port_id: u16,
@@ -119,19 +112,15 @@ pub fn configure_port_id_ploam(
             "GEM Port-ID exceeds 12-bit GPON range",
         ));
     }
-    let mut frame = [0u8; 12];
-    frame[0] = onu_id;
-    frame[1] = PLOAM_MSG_CONFIGURE_PORT_ID;
-    frame[2] = u8::from(activate);
-    frame[3] = (gem_port_id >> 4) as u8;
-    frame[4] = ((gem_port_id & 0xf) << 4) as u8;
+    let mut frame = fttr_core::ploam::PloamFrame::configure_port_id(onu_id, gem_port_id, activate)
+        .to_bytes_without_crc();
     frame[5..7].copy_from_slice(&sequence.to_be_bytes());
     Ok(frame)
 }
 
-/// Builds a 12-byte downstream GPON `Assign_Alloc-ID` (`0x0a`) PLOAM frame
+/// Builds a 12-byte downstream GPON `Assign_Alloc-ID` (`0x0A`, G.984.3 §9.2.3.10) PLOAM frame
 /// matching `fslstack_gpon_assign_alloc_id` (`alloc_type = 1` for GEM payload,
-/// `0xff` to deallocate).
+/// `0xff` to deallocate), appending FSL's 2-byte sequence in reserved wire bytes `5..7`.
 pub fn assign_alloc_id_ploam(
     onu_id: u8,
     alloc_id: u16,
@@ -144,24 +133,16 @@ pub fn assign_alloc_id_ploam(
             "Alloc-ID exceeds 12-bit GPON range",
         ));
     }
-    let mut frame = [0u8; 12];
-    frame[0] = onu_id;
-    frame[1] = PLOAM_MSG_ASSIGN_ALLOC_ID;
-    frame[2] = (alloc_id >> 4) as u8;
-    frame[3] = ((alloc_id & 0xf) << 4) as u8;
-    frame[4] = if enable { 1 } else { 0xff };
+    let mut frame = fttr_core::ploam::PloamFrame::assign_alloc_id(onu_id, alloc_id, enable)
+        .to_bytes_without_crc();
     frame[5..7].copy_from_slice(&sequence.to_be_bytes());
     Ok(frame)
 }
 
-/// Builds a 12-byte downstream GPON `BER_Interval` (`0x12`) PLOAM frame
+/// Builds a 12-byte downstream GPON `BER_Interval` (`0x12`, G.984.3 §9.2.3.18) PLOAM frame
 /// matching `fslstack_gpon_send_ber_interval_msg`.
 pub fn ber_interval_ploam(onu_id: u8, interval: u32) -> [u8; 12] {
-    let mut frame = [0u8; 12];
-    frame[0] = onu_id;
-    frame[1] = PLOAM_MSG_BER_INTERVAL;
-    frame[2..6].copy_from_slice(&interval.to_be_bytes());
-    frame
+    fttr_core::ploam::PloamFrame::ber_interval(onu_id, interval).to_bytes_without_crc()
 }
 
 /// Converts a protocol ONU-ID to the 7-bit internal hardware `onu_index`

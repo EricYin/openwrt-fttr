@@ -1,12 +1,17 @@
 //! Generic standard G.988 OMCI transparent bridge profile.
 use super::inventory::BridgeInventory;
 use crate::controller::business as me;
-use crate::controller::business::{assign_tcont, create_verified_lenient, verify};
-use crate::platform::{context::PlatformContext, openwrt::onu_lock::lock_onu};
+use crate::controller::business::{
+    assign_tcont, create_or_reconcile, verify, ProvisionSession, ReconcilePolicy,
+};
+use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
-use crate::pon_engine::omci::error::{is_absent, is_omci_result, result_code};
+use crate::pon_engine::omci::error::{
+    is_absent, is_attribute_failed_or_unknown, is_explicitly_unsupported, is_instance_exists,
+    is_omci_result, omci_result,
+};
+use crate::pon_engine::omci::qos::{resolve_gem_queues, GemQueuePlan};
 use crate::pon_engine::omci::OmciSession;
-use crate::pon_engine::ploam::PloamFrame;
 use std::{
     io,
     sync::{
@@ -90,27 +95,28 @@ fn configure_profile(
     configure_evto: Option<fn(&mut OmciSession, u16) -> io::Result<()>>,
     management_start: crate::controller::management::StartState,
 ) -> io::Result<()> {
-    let resources = platform.resources().onu(id)?;
-    let _lock = lock_onu(id)?;
-    let mut session = OmciSession::new(platform.transport(id)?);
-    session.guard_registration(move || crate::controller::service::operation_confirmed(id));
-    if let Some(token) = cancellation.clone() {
-        session.cancel_when(token);
-    }
+    let mut provision = ProvisionSession::open(platform, id, cancellation.clone())?;
+    let resources = provision.resources;
     let still_active = || {
         !cancellation
             .as_ref()
             .is_some_and(|token| token.load(Ordering::Acquire))
             && crate::controller::service::operation_confirmed(id)
     };
-    let mut lease = platform.management_lease(id)?;
-    let _channel = platform.channel(id, 0)?;
+    let alloc_prep = provision.prepare_business_alloc()?;
+    println!(
+        "GENERIC_BUSINESS_ALLOC_PREPARED id={id} alloc={:04x} mode={alloc_prep:?}",
+        resources.alloc_id
+    );
     if let Some((management, business)) = floors {
-        lease.set_management_grant_floor(management)?;
-        lease.set_business_grant_floor(business)?;
+        let floor_effect = provision.configure_grant_floors(Some(management), Some(business))?;
+        println!(
+            "GENERIC_GRANT_FLOORS id={id} management={management} business={business} effect={floor_effect:?}"
+        );
     }
 
     let port = resources.gem_id;
+    let session = &mut provision.session;
 
     // Discover before writes: entity IDs are device-owned, not template constants.
     let mib = session.upload_mib()?;
@@ -121,8 +127,17 @@ fn configure_profile(
         .collect();
     let inventory = BridgeInventory::from_mib(&mib, resources.alloc_id, &owned_allocs)?;
     let tcont_inst = inventory.tcont;
+    // Resolve G.988 §9.1.1 / §9.2.3 / §9.2.10–§9.2.11 ME 268 upstream TM pointer
+    // (ME 277 Priority Queue in modes 0/2; ME 262 T-CONT in mode 1) and downstream
+    // queue pointer from the uploaded MIB (with targeted GET fallback when needed).
+    let queue_plan = resolve_gem_queues(&mib, Some(session), tcont_inst, &inventory.endpoints)?;
     println!(
-        "GENERIC_BRIDGE_INVENTORY id={id} tcont={tcont_inst:04x} endpoints={:?} factory_ports={} factory_evtos={} used_port_nums={:?}",
+        "GENERIC_BRIDGE_INVENTORY id={id} tcont={tcont_inst:04x} tm_mode={:?} upstream_tm={:04x} ({:?}) downstream_pq={:04x} ({:?}) endpoints={:?} factory_ports={} factory_evtos={} used_port_nums={:?}",
+        queue_plan.traffic_management_option,
+        queue_plan.upstream_tm_pointer,
+        queue_plan.upstream_resolution,
+        queue_plan.downstream_queue_pointer,
+        queue_plan.downstream_resolution,
         inventory.endpoints,
         inventory.ports.len(),
         inventory.evtos.len(),
@@ -153,16 +168,10 @@ fn configure_profile(
         let _ = session.delete(84, gem);
     }
 
-    // Restore the initial, protocol-defined allocation before business setup.
-    for _ in 0..3 {
-        let _ = platform.send_ploam(&PloamFrame::assign_alloc_id(id));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
     // SN registration does not acknowledge logical credentials; keep ONU-G
     // read-only so its identity survives provisioning.
-    let vendor_frame = session.get(256, 0, 0x8000)?;
-    let vendor_bytes = vendor_frame.payload.get(3..7).unwrap_or(b"UNKN").to_vec();
+    let vendor_bytes = provision.read_vendor_id()?;
+    let session = &mut provision.session;
     println!(
         "GENERIC_BRIDGE_START id={id} vendor={:?}",
         String::from_utf8_lossy(&vendor_bytes)
@@ -171,7 +180,7 @@ fn configure_profile(
     // Set ONU-G credential status=1 if supported; ignore explicit OMCI rejections
     // in SN mode, but do not swallow transport timeouts or disconnects.
     if let Err(error) = retry_on_timeout(
-        &mut session,
+        session,
         1,
         OMCI_BUSY_RETRY_PAUSE,
         &still_active,
@@ -191,7 +200,7 @@ fn configure_profile(
     // pauses (TimedOut) must be retried and, if persistent, fail provisioning so
     // the ONU is never marked Verified with an unassigned T-CONT (Alloc-ID=255).
     let tcont_assigned = assign_tcont_or_skip(
-        &mut session,
+        session,
         tcont_inst,
         resources.alloc_id,
         TCONT_TIMEOUT_RETRIES,
@@ -202,7 +211,7 @@ fn configure_profile(
     // GAL Ethernet profile (ME 272): reuse a factory profile only when the ONU
     // actively rejects creation/replacement with an OMCI result code.
     create_profile_or_reuse(
-        &mut session,
+        session,
         272,
         1,
         &me::gal(),
@@ -215,13 +224,13 @@ fn configure_profile(
 
     // MAC Bridge Service Profile (ME 45)
     let bridge_inst = probe_bridge_instance(
-        &mut session,
+        session,
         PROFILE_TIMEOUT_RETRIES,
         OMCI_BUSY_RETRY_PAUSE,
         &still_active,
     )?;
     create_profile_or_reuse(
-        &mut session,
+        session,
         45,
         bridge_inst,
         &me::bridge_profile(),
@@ -232,11 +241,11 @@ fn configure_profile(
         "GENERIC_BRIDGE_PROFILE_REUSED",
     )?;
 
-    // GEM Port Network CTP (ME 268) & GEM IW TP (ME 266)
+    // GEM Port Network CTP (ME 268) & GEM IW TP (ME 266) using resolved G.988 pointers.
     create_gem_port(
-        &mut session,
+        session,
         port,
-        tcont_inst,
+        &queue_plan,
         bridge_inst,
         1,
         inventory.gem_ctps.contains_key(&port),
@@ -257,17 +266,30 @@ fn configure_profile(
             .find(|number| !inventory.used_port_numbers.contains(number))
             .unwrap_or(6),
     };
-    create_verified_lenient(
-        &mut session,
+    let ani_owner = [(3, V::number(5)), (4, V::number(port.into()))];
+    let ani_outcome = create_or_reconcile(
+        session,
         47,
         port,
         &me::bridge_port(bridge_inst, ani_port_num, 5, port),
         &[1, 2, 3, 4],
+        ReconcilePolicy::ReplaceIfOwned {
+            identifying: &ani_owner,
+        },
     )?;
+    if !ani_outcome.is_fully_verified() {
+        println!("GENERIC_ANI_BP_OUTCOME instance={port:04x} outcome={ani_outcome:?}");
+    }
 
-    // Optional VLAN Tagging Filter Data (ME 84)
-    if let Err(error) = create_verified_lenient(&mut session, 84, port, &me::vlan_filter(), &[1, 2])
-    {
+    // Optional VLAN Tagging Filter Data (ME 84), exclusively keyed to this slot's GEM ID.
+    if let Err(error) = create_or_reconcile(
+        session,
+        84,
+        port,
+        &me::vlan_filter(),
+        &[1, 2],
+        ReconcilePolicy::ReplaceVerifiedSlotOwned,
+    ) {
         if !is_omci_result(&error) {
             return Err(error);
         }
@@ -301,8 +323,8 @@ fn configure_profile(
                         io::Error::new(io::ErrorKind::AlreadyExists, "no free bridge port number")
                     })?;
                 let instance = 0x200u16 + u16::from(port_num);
-                create_verified_lenient(
-                    &mut session,
+                let bp_outcome = create_or_reconcile(
+                    session,
                     47,
                     instance,
                     &me::bridge_port(
@@ -312,7 +334,13 @@ fn configure_profile(
                         endpoint,
                     ),
                     &[1, 2, 3, 4],
+                    ReconcilePolicy::PreserveExisting,
                 )?;
+                if !bp_outcome.is_fully_verified() {
+                    println!(
+                        "GENERIC_UNI_BP_OUTCOME instance={instance:04x} outcome={bp_outcome:?}"
+                    );
+                }
                 used_port_numbers.push(port_num);
                 instance
             }
@@ -328,19 +356,25 @@ fn configure_profile(
                 instance
             }
             None => {
-                create_verified_lenient(
-                    &mut session,
+                let evto_outcome = create_or_reconcile(
+                    session,
                     171,
                     bp_inst,
                     &me::evto(if is_veip { 10 } else { 2 }, endpoint),
                     &[1, 7],
+                    ReconcilePolicy::PreserveExisting,
                 )?;
+                if !evto_outcome.is_fully_verified() {
+                    println!(
+                        "GENERIC_EVTO_CREATE_OUTCOME instance={bp_inst:04x} outcome={evto_outcome:?}"
+                    );
+                }
                 bp_inst
             }
         };
         match session.set_attributes(171, evto_inst, &[(5, V::number(1))]) {
             Ok(()) => {
-                let _ = verify(&mut session, 171, evto_inst, 0x0800, &[1]);
+                let _ = verify(session, 171, evto_inst, 0x0800, &[1]);
             }
             Err(error) if is_omci_result(&error) => {
                 println!("GENERIC_EVTO_DOWNSTREAM_MODE_SKIPPED instance={evto_inst:04x}: {error}")
@@ -351,9 +385,22 @@ fn configure_profile(
             session.with_timeout(std::time::Duration::from_secs(30), |session| {
                 configure_evto(session, evto_inst)
             })?;
-        } else if let Err(error) = session
-            .with_timeout(std::time::Duration::from_secs(30), |session| {
-                apply_transparent_evto_table(session, evto_inst)
+        } else if let Err(error) =
+            session.with_timeout(std::time::Duration::from_secs(30), |session| {
+                match me::apply_transparent_evto_table(
+                    session,
+                    evto_inst,
+                    me::EvtoTablePolicy::PreserveExisting,
+                )? {
+                    me::EvtoOutcome::AppliedTransparent { .. }
+                    | me::EvtoOutcome::MergedTransparent { .. } => {
+                        println!("GENERIC_EVTO_TRANSPARENT_OK instance={evto_inst:04x}");
+                    }
+                    me::EvtoOutcome::PreservedExisting { .. } => {
+                        println!("GENERIC_EXISTING_EVTO_PRESERVED instance={evto_inst:04x}");
+                    }
+                }
+                Ok(())
             })
         {
             if matches!(
@@ -366,7 +413,7 @@ fn configure_profile(
         }
         if is_veip {
             crate::controller::management::bootstrap_with_start(
-                &mut session,
+                session,
                 id,
                 endpoint,
                 management_start,
@@ -381,12 +428,12 @@ fn configure_profile(
             &[(1, V::number(resources.alloc_id.into()))],
         )?;
     }
-    verify(&mut session, 256, 0, 0x8000, &vendor_bytes)?;
+    provision.verify_vendor_id(&vendor_bytes)?;
     println!(
         "GENERIC_BRIDGE_SERVICE_READBACK_OK gem={port:04x} endpoints={:?}; data evidence still required",
         inventory.endpoints
     );
-    lease.disarm()?;
+    provision.commit()?;
     println!("GENERIC_LEASE_PERSISTED id={id}");
     Ok(())
 }
@@ -488,10 +535,27 @@ fn create_profile_or_reuse(
                 "GENERIC_PROFILE_RETRY class={class} instance={instance:04x} retry={retry}/{max_retries}: {err}"
             );
         },
-        |session| create_verified_lenient(session, class, instance, attributes, read_indices),
+        // Factory/probed profiles (ME 45, ME 272) must NEVER be deleted on mismatch.
+        |session| {
+            create_or_reconcile(
+                session,
+                class,
+                instance,
+                attributes,
+                read_indices,
+                ReconcilePolicy::PreserveExisting,
+            )
+        },
     ) {
-        Ok(()) => Ok(()),
-        Err(error) if is_omci_result(&error) => {
+        Ok(outcome) => {
+            if !outcome.is_fully_verified() {
+                println!(
+                    "GENERIC_PROFILE_OUTCOME class={class} instance={instance:04x} outcome={outcome:?}"
+                );
+            }
+            Ok(())
+        }
+        Err(error) if is_omci_result(&error) || error.kind() == io::ErrorKind::InvalidData => {
             println!("{reused_tag} instance={instance:04x}: {error}");
             Ok(())
         }
@@ -535,35 +599,37 @@ fn probe_bridge_instance(
     }
 }
 
-/// ME 268 for a third-party ONU. The upstream traffic-management pointer
-/// (attribute 4) must reference the T-CONT that carries the GEM port: a zero
-/// pointer is rejected with result 3 (parameter error, attribute mask 0x1000)
-/// by ITU-T conformant OMCI implementations, e.g. Lantiq/Huawei based ONTs
-/// ("SBC validation error (mask 0x1000)" in the ONU daemon log). With the
-/// T-CONT pointer the ONU treats the upstream attribute as redundant and
-/// accepts the CREATE.
+/// ITU-T G.988 §9.2.3 ME 268 (`GEM port network CTP`) creation and in-place reconciliation.
+///
+/// Uses the G.988-resolved [`GemQueuePlan`]:
+/// - Creates new CTPs with `plan.upstream_tm_pointer` (attr 4) and
+///   `plan.downstream_queue_pointer` (attr 7).
+/// - On existing CTPs, preserves already-compatible upstream/downstream queue pointers
+///   belonging to the same T-CONT / UNI, repairs incompatible pointers in place, and
+///   verifies attributes `[1, 2, 3, 4]` (+ attr 7 when readable).
 fn ensure_gem_ctp(
     session: &mut OmciSession,
     port: u16,
-    tcont: u16,
+    plan: &GemQueuePlan,
     uploaded: bool,
 ) -> io::Result<()> {
-    let attributes = me::gem_ctp(port, tcont, tcont);
-    let expected = &attributes[..3]; // Port-ID, T-CONT and direction.
+    let tcont = plan.tcont_id;
+    let upstream_tm = plan.upstream_tm_pointer;
+    let downstream_pq = plan.downstream_queue_pointer;
+    let attributes = me::gem_ctp_full(port, tcont, upstream_tm, downstream_pq);
+    let expected_core = &attributes[..3]; // attr 1 (PortId), 2 (TContPointer), 3 (Direction)
+    let expected_with_tm = &attributes[..4]; // + attr 4 (TrafficManagementPointerForUpstream)
+
     if !uploaded {
         // Some permissive ONUs instantiate a zero-filled CTP on GET. Deleting
         // it can disable hardware GEM 0, which may be the OMCC itself.
         match session.create_attributes(268, port, &attributes) {
             Ok(()) => {
-                return match session.verify_attributes(268, port, expected) {
-                    Err(error) if is_absent(&error) || result_code(&error) == Some(9) => {
-                        println!("CREATE_ACCEPTED_WITHOUT_READBACK class=268 instance={port:04x}");
-                        Ok(())
-                    }
-                    result => result,
-                };
+                verify_gem_ctp_readback(session, port, expected_with_tm, expected_core)?;
+                verify_gem_ctp_downstream(session, port, plan)?;
+                return Ok(());
             }
-            Err(error) if result_code(&error) == Some(7) => {}
+            Err(error) if is_instance_exists(&error) => {}
             Err(error) => return Err(error),
         }
     }
@@ -575,77 +641,175 @@ fn ensure_gem_ctp(
             .iter()
             .any(|a| a.definition.index == *index && a.value == *value)
     };
-    if differs(&expected[0]) {
+    if differs(&expected_core[0]) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("GEM CTP {port:04x} has a different Port-ID; refusing to modify it"),
         ));
     }
-    let changes: Vec<_> = expected[1..]
+    let mut changes: Vec<_> = expected_core[1..]
         .iter()
         .filter(|a| differs(a))
         .cloned()
         .collect();
+
+    // Check attr 4 (TrafficManagementPointerForUpstream): preserve any already-valid
+    // queue pointer belonging to this T-CONT; repair incompatible pointers to `upstream_tm`.
+    let mut tm_readable = false;
+    let mut expected_tm_after_set = upstream_tm;
+    match session.read_attributes(268, port, &[4]) {
+        Ok(block) => {
+            tm_readable = true;
+            match block
+                .attributes
+                .first()
+                .and_then(|a| a.value.unsigned())
+                .and_then(|v| u16::try_from(v).ok())
+            {
+                Some(current_tm) if plan.is_compatible_upstream_tm(current_tm) => {
+                    expected_tm_after_set = current_tm;
+                }
+                _ => {
+                    changes.push((4, V::number(upstream_tm.into())));
+                    println!(
+                        "GEM_UPSTREAM_TM_REPAIR_PENDING instance={port:04x} tcont={tcont:04x} upstream_tm={upstream_tm:04x}"
+                    );
+                }
+            }
+        }
+        Err(error) if is_explicitly_unsupported(&error) => {
+            println!("GEM_UPSTREAM_TM_UNREADABLE instance={port:04x}: {error}");
+        }
+        Err(error) => return Err(error),
+    }
+
+    // Check attr 7 (PriorityQueuePointerForDownStream): preserve any compatible
+    // downstream pointer; repair incompatible pointers to `downstream_pq`.
+    let mut ds_readable = false;
+    match session.read_attributes(268, port, &[7]) {
+        Ok(block) => {
+            ds_readable = true;
+            let compatible = block
+                .attributes
+                .first()
+                .and_then(|a| a.value.unsigned())
+                .and_then(|v| u16::try_from(v).ok())
+                .is_some_and(|current_ds| plan.is_compatible_downstream_queue(current_ds));
+            if !compatible {
+                changes.push((7, V::number(downstream_pq.into())));
+                println!(
+                    "GEM_DOWNSTREAM_PQ_REPAIR_PENDING instance={port:04x} downstream_pq={downstream_pq:04x}"
+                );
+            }
+        }
+        Err(error) if is_explicitly_unsupported(&error) => {
+            println!("GEM_DOWNSTREAM_PQ_UNREADABLE instance={port:04x}: {error}");
+        }
+        Err(error) => return Err(error),
+    }
+
     if !changes.is_empty() {
         session.set_attributes(268, port, &changes)?;
-        session.verify_attributes(268, port, expected)?;
+        let expected_with_effective_tm = [
+            expected_core[0].clone(),
+            expected_core[1].clone(),
+            expected_core[2].clone(),
+            (4, V::number(expected_tm_after_set.into())),
+        ];
+        if tm_readable {
+            verify_gem_ctp_readback(session, port, &expected_with_effective_tm, expected_core)?;
+        } else {
+            session.verify_attributes(268, port, expected_core)?;
+        }
+        if ds_readable {
+            verify_gem_ctp_downstream(session, port, plan)?;
+        }
     }
     Ok(())
+}
+
+fn verify_gem_ctp_downstream(
+    session: &mut OmciSession,
+    port: u16,
+    plan: &GemQueuePlan,
+) -> io::Result<()> {
+    match session.read_attributes(268, port, &[7]) {
+        Ok(block) => {
+            let actual = block
+                .attributes
+                .first()
+                .and_then(|a| a.value.unsigned())
+                .and_then(|v| u16::try_from(v).ok());
+            if actual.is_some_and(|ptr| plan.is_compatible_downstream_queue(ptr)) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "GEM CTP {port:04x} attr 7 readback {actual:?} incompatible with {:?}",
+                        plan.compatible_downstream_queue_pointers
+                    ),
+                ))
+            }
+        }
+        Err(error) if is_explicitly_unsupported(&error) => {
+            println!("GEM_CTP_DOWNSTREAM_READBACK_UNSUPPORTED instance={port:04x}: {error}");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_gem_ctp_readback(
+    session: &mut OmciSession,
+    port: u16,
+    expected_with_tm: &[(u8, V)],
+    expected_core: &[(u8, V)],
+) -> io::Result<()> {
+    match session.verify_attributes(268, port, expected_with_tm) {
+        Ok(()) => Ok(()),
+        Err(error) if is_attribute_failed_or_unknown(&error) => {
+            // If only attr 4 (mask 0x1000) is unsupported/failed, still verify core [1, 2, 3].
+            let problem = omci_result(&error).map_or(0, |r| r.problem_mask());
+            if problem == 0x1000 {
+                println!(
+                    "GEM_CTP_READBACK_CORE_ONLY class=268 instance={port:04x} (attr 4 unreadable)"
+                );
+                return session.verify_attributes(268, port, expected_core);
+            }
+            println!("CREATE_ACCEPTED_WITHOUT_READBACK class=268 instance={port:04x} ({error})");
+            Ok(())
+        }
+        Err(error) if is_absent(&error) => {
+            println!("CREATE_ACCEPTED_WITHOUT_READBACK class=268 instance={port:04x}");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn create_gem_port(
     session: &mut OmciSession,
     instance: u16,
-    tcont: u16,
+    plan: &GemQueuePlan,
     bridge: u16,
     gal: u16,
     uploaded: bool,
 ) -> io::Result<()> {
-    ensure_gem_ctp(session, instance, tcont, uploaded)?;
-    // Earlier firmware created this GEM port with TM pointer 0. Repair it when
-    // the ONU lets us read the attribute; ignore ONUs that reject the mask.
-    match session.get(268, instance, 0x1000) {
-        Ok(frame) if frame.payload[3..5] != tcont.to_be_bytes() => {
-            session.set_attributes(268, instance, &[(4, V::number(tcont.into()))])?;
-            println!("GEM_UPSTREAM_TM_REPAIRED instance={instance:04x} tcont={tcont:04x}");
-        }
-        Ok(_) => {}
-        Err(_) => {}
-    }
-    create_verified_lenient(
+    ensure_gem_ctp(session, instance, plan, uploaded)?;
+    let iw_owner = [(1, V::number(instance.into()))];
+    let iw_outcome = create_or_reconcile(
         session,
         266,
         instance,
         &me::gem_iw(instance, bridge, gal),
         &[1, 2, 3, 4, 7],
-    )
-}
-
-fn apply_transparent_evto_table(session: &mut OmciSession, instance: u16) -> io::Result<()> {
-    let before = session.get_table(171, instance, 0x0400)?;
-    if before.is_empty() {
-        let mut expected = Vec::new();
-        for (outer, inner) in [
-            (0xf8000000u32, 0xf8000000u32),
-            (0xf8000000, 0xe8000000),
-            (0xe8000000, 0xe8000000),
-        ] {
-            let row: Vec<u8> = [outer, inner, 0x000f0000, 0x000f0000]
-                .into_iter()
-                .flat_map(u32::to_be_bytes)
-                .collect();
-            session.set_attributes(171, instance, &[(6, V::octets(&row))])?;
-            expected.extend(row);
-        }
-        if session.get_table(171, instance, 0x0400)? != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "EVTO default table readback differs",
-            ));
-        }
-        println!("GENERIC_EVTO_TRANSPARENT_OK instance={instance:04x}");
-    } else {
-        println!("GENERIC_EXISTING_EVTO_PRESERVED instance={instance:04x}");
+        ReconcilePolicy::ReplaceIfOwned {
+            identifying: &iw_owner,
+        },
+    )?;
+    if !iw_outcome.is_fully_verified() {
+        println!("GENERIC_GEM_IW_OUTCOME instance={instance:04x} outcome={iw_outcome:?}");
     }
     Ok(())
 }
@@ -873,29 +1037,100 @@ mod tests {
     }
 
     const CREATE: &[u8] = &[0x01, 0, 0x80, 0, 3, 0x80, 0];
-    const GET: &[u8] = &[0xe0, 0];
-    const VALID: &[u8] = &[0, 0xe0, 0, 0x01, 0, 0x80, 0, 3];
+    const GET_CORE: &[u8] = &[0xe0, 0];
+    const GET_WITH_TM: &[u8] = &[0xf0, 0];
+    const GET_TM_ONLY: &[u8] = &[0x10, 0];
+    const GET_DS_ONLY: &[u8] = &[0x02, 0];
+    const VALID_CORE: &[u8] = &[0, 0xe0, 0, 0x01, 0, 0x80, 0, 3];
+    const VALID_WITH_TM: &[u8] = &[0, 0xf0, 0, 0x01, 0, 0x80, 0, 3, 0x80, 0];
+    const VALID_TM_8000: &[u8] = &[0, 0x10, 0, 0x80, 0];
+    const VALID_DS_ZERO: &[u8] = &[0, 0x02, 0, 0x00, 0];
 
-    fn provision(uploaded: bool, exchanges: &[Exchange]) -> io::Result<()> {
+    fn test_plan(
+        tcont: u16,
+        upstream_tm: u16,
+        compatible_upstream: &[u16],
+        downstream_pq: u16,
+        compatible_downstream: &[u16],
+    ) -> GemQueuePlan {
+        use crate::pon_engine::omci::qos::{
+            DownstreamQueueResolution, TrafficManagementOption, UpstreamTmResolution,
+        };
+        GemQueuePlan {
+            traffic_management_option: TrafficManagementOption::RateControlled,
+            tcont_id: tcont,
+            upstream_tm_pointer: upstream_tm,
+            compatible_upstream_tm_pointers: compatible_upstream.iter().copied().collect(),
+            upstream_resolution: UpstreamTmResolution::RateControlledTcont(tcont),
+            downstream_queue_pointer: downstream_pq,
+            compatible_downstream_queue_pointers: compatible_downstream.iter().copied().collect(),
+            downstream_resolution: DownstreamQueueResolution::NullBridged { reason: "test" },
+        }
+    }
+
+    fn provision_with_plan(
+        plan: &GemQueuePlan,
+        uploaded: bool,
+        exchanges: &[Exchange],
+    ) -> io::Result<()> {
         let remaining = Arc::new(Mutex::new(exchanges.iter().copied().collect()));
         let mut session = OmciSession::new(Script {
             remaining: Arc::clone(&remaining),
             response: None,
         });
-        let result = ensure_gem_ctp(&mut session, 0x0100, 0x8000, uploaded);
+        let result = ensure_gem_ctp(&mut session, 0x0100, plan, uploaded);
         assert!(remaining.lock().unwrap().is_empty());
         result
     }
 
+    fn provision_with_tm(
+        tcont: u16,
+        upstream_tm: u16,
+        uploaded: bool,
+        exchanges: &[Exchange],
+    ) -> io::Result<()> {
+        let plan = test_plan(tcont, upstream_tm, &[upstream_tm], 0, &[0]);
+        provision_with_plan(&plan, uploaded, exchanges)
+    }
+
+    fn provision(uploaded: bool, exchanges: &[Exchange]) -> io::Result<()> {
+        provision_with_tm(0x8000, 0x8000, uploaded, exchanges)
+    }
+
     #[test]
     fn absent_ctp_is_created_before_any_get() {
-        provision(false, &[(0x44, CREATE, &[0]), (0x49, GET, VALID)]).unwrap();
+        provision(
+            false,
+            &[
+                (0x44, CREATE, &[0]),
+                (0x49, GET_WITH_TM, VALID_WITH_TM),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+            ],
+        )
+        .unwrap();
     }
 
     #[test]
     fn existing_ctp_is_reused_with_or_without_upload_entry() {
-        provision(true, &[(0x49, GET, VALID)]).unwrap();
-        provision(false, &[(0x44, CREATE, &[7]), (0x49, GET, VALID)]).unwrap();
+        provision(
+            true,
+            &[
+                (0x49, GET_CORE, VALID_CORE),
+                (0x49, GET_TM_ONLY, VALID_TM_8000),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+            ],
+        )
+        .unwrap();
+        provision(
+            false,
+            &[
+                (0x44, CREATE, &[7]),
+                (0x49, GET_CORE, VALID_CORE),
+                (0x49, GET_TM_ONLY, VALID_TM_8000),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+            ],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -903,9 +1138,135 @@ mod tests {
         provision(
             true,
             &[
-                (0x49, GET, &[0, 0xe0, 0, 0x01, 0, 0x80, 1, 3]),
+                (0x49, GET_CORE, &[0, 0xe0, 0, 0x01, 0, 0x80, 1, 3]),
+                (0x49, GET_TM_ONLY, VALID_TM_8000),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
                 (0x48, &[0x40, 0, 0x80, 0], &[0]),
-                (0x49, GET, VALID),
+                (0x49, GET_WITH_TM, VALID_WITH_TM),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn distinct_tcont_and_priority_queue_pointers_are_created_and_repaired_to_queue() {
+        // SG631Z-C style: T-CONT 0x8001, resolved upstream priority queue 0x8000.
+        // CREATE must write attr 2 = 0x8001 and attr 4 = 0x8000.
+        provision_with_tm(
+            0x8001,
+            0x8000,
+            false,
+            &[
+                (0x44, &[0x01, 0, 0x80, 1, 3, 0x80, 0], &[0]),
+                (
+                    0x49,
+                    GET_WITH_TM,
+                    &[0, 0xf0, 0, 0x01, 0, 0x80, 1, 3, 0x80, 0],
+                ),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+            ],
+        )
+        .unwrap();
+
+        // If an existing CTP wrongly has attr 4 = 0x8001 (the T-CONT), repair writes 0x8000.
+        provision_with_tm(
+            0x8001,
+            0x8000,
+            true,
+            &[
+                (0x49, GET_CORE, &[0, 0xe0, 0, 0x01, 0, 0x80, 1, 3]),
+                (0x49, GET_TM_ONLY, &[0, 0x10, 0, 0x80, 1]),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+                (0x48, &[0x10, 0, 0x80, 0], &[0]),
+                (
+                    0x49,
+                    GET_WITH_TM,
+                    &[0, 0xf0, 0, 0x01, 0, 0x80, 1, 3, 0x80, 0],
+                ),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn compatible_existing_upstream_and_downstream_queues_are_preserved_without_set() {
+        let plan = test_plan(
+            0x8001,
+            0x8000,
+            &[0x8000, 0x8002],
+            0x0001,
+            &[0, 0x0001, 0x0003],
+        );
+        provision_with_plan(
+            &plan,
+            true,
+            &[
+                (0x49, GET_CORE, &[0, 0xe0, 0, 0x01, 0, 0x80, 1, 3]),
+                (0x49, GET_TM_ONLY, &[0, 0x10, 0, 0x80, 2]),
+                (0x49, GET_DS_ONLY, &[0, 0x02, 0, 0x00, 3]),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn incompatible_downstream_queue_attr7_is_repaired_and_verified() {
+        let plan = test_plan(0x8001, 0x8000, &[0x8000], 0x0001, &[0, 0x0001]);
+        provision_with_plan(
+            &plan,
+            true,
+            &[
+                (0x49, GET_CORE, &[0, 0xe0, 0, 0x01, 0, 0x80, 1, 3]),
+                (0x49, GET_TM_ONLY, VALID_TM_8000),
+                (0x49, GET_DS_ONLY, &[0, 0x02, 0, 0x00, 9]),
+                (0x48, &[0x02, 0, 0x00, 1], &[0]),
+                (
+                    0x49,
+                    GET_WITH_TM,
+                    &[0, 0xf0, 0, 0x01, 0, 0x80, 1, 3, 0x80, 0],
+                ),
+                (0x49, GET_DS_ONLY, &[0, 0x02, 0, 0x00, 1]),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn transient_busy_on_attr4_is_propagated_instead_of_ignored() {
+        static GET_6_BUSY: [u8; 32] = {
+            let mut buf = [0u8; 32];
+            buf[0] = 6; // DeviceBusy
+            buf
+        };
+        let err = provision(
+            true,
+            &[
+                (0x49, GET_CORE, VALID_CORE),
+                (0x49, GET_TM_ONLY, &GET_6_BUSY),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(crate::pon_engine::omci::error::result_code(&err), Some(6));
+    }
+
+    #[test]
+    fn unreadable_attr4_on_verify_falls_back_to_core_readback() {
+        static GET_9_ATTR4: [u8; 32] = {
+            let mut buf = [0u8; 32];
+            buf[0] = 9;
+            buf[28] = 0x10;
+            buf[29] = 0x00;
+            buf
+        };
+        provision(
+            false,
+            &[
+                (0x44, CREATE, &[0]),
+                (0x49, GET_WITH_TM, &GET_9_ATTR4),
+                (0x49, GET_CORE, VALID_CORE),
+                (0x49, GET_DS_ONLY, VALID_DS_ZERO),
             ],
         )
         .unwrap();
@@ -915,7 +1276,7 @@ mod tests {
     fn conflicting_port_id_is_not_written_or_deleted() {
         const CONFLICTS: &[&[u8]] = &[&[0, 0xe0, 0, 0, 0, 0, 0, 0], &[0, 0xe0, 0, 0, 2, 0, 0, 0]];
         for response in CONFLICTS {
-            let error = provision(true, &[(0x49, GET, response)]).unwrap_err();
+            let error = provision(true, &[(0x49, GET_CORE, response)]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
     }
@@ -923,6 +1284,6 @@ mod tests {
     #[test]
     fn unknown_class_is_not_a_create_collision() {
         let error = provision(false, &[(0x44, CREATE, &[4])]).unwrap_err();
-        assert_eq!(result_code(&error), Some(4));
+        assert_eq!(crate::pon_engine::omci::error::result_code(&error), Some(4));
     }
 }

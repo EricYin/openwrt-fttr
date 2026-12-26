@@ -5,7 +5,8 @@ use crate::{
     platform::{
         adapter::{PlatformAdapter, PlatformDescriptor},
         backend::{PlatformBackend, PlatformDiagnostics},
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{BusinessTransaction, OmccSessionGuard},
+        context::{ChannelGuard, PlatformContext},
         openwrt::wake::Wake,
         resources::Resources,
         runtime::SelectionError,
@@ -32,15 +33,24 @@ impl PlatformBackend for Hm2004Du {
             false,
         )
     }
-    fn transport(&self, id: u8, _epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>> {
+    fn registration_epoch(&self, id: u8) -> io::Result<Option<u64>> {
+        Ok(runtime::slot_epochs().current(id))
+    }
+    fn transport(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>> {
+        runtime::slot_epochs().check_optional(id, epoch)?;
         Ok(Box::new(omci::fmcs::FmcsTransport::open(id)?))
     }
-    fn management_lease(
+    fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>> {
+        omci::leases::open_omcc_session(id, epoch)
+    }
+    fn begin_business(
         &self,
         id: u8,
-        _epoch: Option<u64>,
-    ) -> io::Result<Box<dyn ManagementLease>> {
-        Ok(Box::new(omci::leases::StockOmccLease::open(id)?))
+        epoch: Option<u64>,
+    ) -> io::Result<Box<dyn BusinessTransaction>> {
+        Ok(Box::new(omci::leases::Hm2004BusinessTransaction::open(
+            id, epoch,
+        )?))
     }
     fn channel(&self, id: u8, channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
         Ok(Box::new(omci::leases::ChannelLease::open(id, channel)?))
@@ -48,7 +58,8 @@ impl PlatformBackend for Hm2004Du {
     fn exchange_channel(&self, id: u8, channel: u16) -> io::Result<u16> {
         fmcs::exchange_omci_channel(id, channel)
     }
-    fn send_ploam(&self, frame: &PloamFrame, _epoch: Option<u64>) -> io::Result<()> {
+    fn send_ploam(&self, frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()> {
+        runtime::slot_epochs().check_optional(frame.onu_id, epoch)?;
         fmcs::send_ploam_msg(&frame.to_bytes())
     }
     fn run(&self, platform: PlatformContext) -> Result<(), SelectionError> {
@@ -61,7 +72,10 @@ impl PlatformBackend for Hm2004Du {
     fn health_diagnostic(&self, platform: PlatformContext) -> io::Result<()> {
         health::diagnostic(platform)
     }
-    fn revoke_business(&self, id: u8, _epoch: Option<u64>) -> io::Result<()> {
+    fn revoke_business(&self, id: u8, epoch: Option<u64>) -> io::Result<()> {
+        if epoch.is_some() && runtime::slot_epochs().check_optional(id, epoch).is_err() {
+            return Ok(());
+        }
         super::vport::set_port_up(id, false)
     }
     fn watch(

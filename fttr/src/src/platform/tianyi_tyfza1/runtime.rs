@@ -14,7 +14,11 @@ use crate::{
     },
     ipc::{self, SubDevice},
     platform::{
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{
+            AllocPreparation, BusinessTransaction, BusinessTxState, CommittedBusinessEpochs,
+            EpochOmccGuard, GrantFloorEffect, OmccSessionGuard,
+        },
+        context::{ChannelGuard, PlatformContext},
         openwrt::network,
     },
     pon_engine::{
@@ -243,94 +247,114 @@ pub(super) fn receive_omci(id: u8, epoch: Option<u64>) -> io::Result<Option<Base
     Ok(hub.pop_rx(id))
 }
 
-const ASSIGN_ALLOC_PLOAM_REPEATS: usize = 3;
-const ASSIGN_ALLOC_SETTLE_DELAY: Duration = Duration::from_millis(5);
-
-fn commit_business(
-    modified: &mut bool,
-    disarmed: &mut bool,
-    configure: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    if !*modified {
-        // Mark before touching hardware so a failed partial write is revoked on Drop.
-        *modified = true;
-        configure()?;
-    }
-    *disarmed = true;
-    Ok(())
-}
-
-fn should_revoke_on_drop(modified: bool, disarmed: bool) -> bool {
-    modified && !disarmed
-}
-
-fn configure_business_datapath(id: u8, epoch: u64) -> io::Result<()> {
-    open_epoch(id, Some(epoch))?;
-    let res = super::active_resources().onu(id)?;
+/// Acquires the OLT hardware mutex FIRST and validates `live_slots` epoch INSIDE
+/// the same critical section (lock order: `olt -> live_slots`), eliminating the
+/// TOCTOU window between epoch check and hardware register write/revoke.
+fn with_olt_for_epoch<T>(
+    id: u8,
+    epoch: Option<u64>,
+    f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>,
+) -> io::Result<T> {
     with_olt(|olt| {
-        // Pango P2GL hardware MAC auto-transmits Assign_Alloc-ID during ranging;
-        // Cane Gen2 FPGA and UMM1001M ASIC need standard G.984.3 Assign_Alloc-ID
-        // (0x0A) for the slot's business Alloc-ID before enabling T-CONT 1 DBA.
-        if !olt.is_pango_gen1()? {
-            let frame = PloamFrame::gpon_assign_alloc_id(id, res.alloc_id, true);
-            for _ in 0..ASSIGN_ALLOC_PLOAM_REPEATS {
-                olt.send_ploam(&frame)?;
-            }
-            thread::sleep(ASSIGN_ALLOC_SETTLE_DELAY);
+        if let Some(exp) = epoch {
+            open_epoch(id, Some(exp))?;
         }
-        olt.activate_slot_dba(id)
+        f(olt)
     })
 }
 
-pub(crate) struct CaneManagementLease {
+const ASSIGN_ALLOC_PLOAM_REPEATS: usize = 3;
+const ASSIGN_ALLOC_SETTLE_DELAY: Duration = Duration::from_millis(5);
+
+pub(crate) fn open_omcc_session(
     id: u8,
-    epoch: u64,
-    business_modified: bool,
-    disarmed: bool,
+    expected: Option<u64>,
+) -> io::Result<Box<dyn OmccSessionGuard>> {
+    open_epoch(id, expected)?;
+    Ok(Box::new(EpochOmccGuard))
 }
 
-impl CaneManagementLease {
+fn prepare_cane_business_alloc(id: u8, epoch: u64) -> io::Result<AllocPreparation> {
+    let res = super::active_resources().onu(id)?;
+    with_olt_for_epoch(id, Some(epoch), |olt| {
+        // Pango P2GL hardware MAC auto-transmits Assign_Alloc-ID during ranging;
+        // Cane Gen2 FPGA and UMM1001M ASIC need standard G.984.3 §9.2.3.10
+        // Assign_Alloc-ID (0x0A) for the slot's business Alloc-ID before OMCI ME 262
+        // binding and T-CONT 1 DBA activation.
+        if olt.is_pango_gen1()? {
+            return Ok(AllocPreparation::HardwareManaged);
+        }
+        let frame = PloamFrame::assign_alloc_id(id, res.alloc_id, true);
+        for _ in 0..ASSIGN_ALLOC_PLOAM_REPEATS {
+            olt.send_ploam(&frame)?;
+        }
+        thread::sleep(ASSIGN_ALLOC_SETTLE_DELAY);
+        Ok(AllocPreparation::SoftwarePloamSent)
+    })
+}
+
+fn committed_business() -> &'static CommittedBusinessEpochs {
+    static COMMITTED: OnceLock<CommittedBusinessEpochs> = OnceLock::new();
+    COMMITTED.get_or_init(CommittedBusinessEpochs::new)
+}
+
+/// Tianyi TYFZA1 business provisioning transaction backed by [`BusinessTxState`].
+pub(crate) struct CaneBusinessTransaction {
+    id: u8,
+    epoch: u64,
+    state: BusinessTxState,
+}
+
+impl CaneBusinessTransaction {
     pub(crate) fn open(id: u8, expected: Option<u64>) -> io::Result<Self> {
         let epoch = open_epoch(id, expected)?;
+        let already_committed = committed_business().is_committed(id, epoch);
         Ok(Self {
             id,
             epoch,
-            business_modified: false,
-            disarmed: false,
+            state: BusinessTxState::with_existing_business(already_committed),
         })
     }
 }
 
-impl ManagementLease for CaneManagementLease {
-    fn set_business_grant_floor(&mut self, bytes: u16) -> io::Result<()> {
-        // Mark before touching hardware so partial configuration is cleaned up.
-        // A read-only management lease must not revoke persistent business.
-        self.business_modified = true;
-        if bytes == 0 {
-            revoke_business_for_epoch(self.id, Some(self.epoch))
-        } else {
-            configure_business_datapath(self.id, self.epoch)
-        }
+impl BusinessTransaction for CaneBusinessTransaction {
+    fn prepare_business_alloc(&mut self) -> io::Result<AllocPreparation> {
+        let id = self.id;
+        let epoch = self.epoch;
+        self.state
+            .prepare_once(|| prepare_cane_business_alloc(id, epoch))
     }
 
-    fn set_management_grant_floor(&mut self, _bytes: u16) -> io::Result<()> {
+    fn configure_grant_floors(
+        &mut self,
+        _management: Option<u16>,
+        _business: Option<u16>,
+    ) -> io::Result<GrantFloorEffect> {
+        // Validate epoch, but report honestly that Cane/UMM1001M/Pango do not
+        // implement numeric byte grant floors (never trigger premature DBA activation).
         open_epoch(self.id, Some(self.epoch))?;
-        Ok(())
+        Ok(GrantFloorEffect::UnsupportedByPlatform)
     }
 
-    fn disarm(&mut self) -> io::Result<()> {
-        commit_business(&mut self.business_modified, &mut self.disarmed, || {
-            configure_business_datapath(self.id, self.epoch)
+    fn commit(&mut self) -> io::Result<()> {
+        self.prepare_business_alloc()?;
+        let id = self.id;
+        let epoch = self.epoch;
+        self.state.commit_once(|| {
+            with_olt_for_epoch(id, Some(epoch), |olt| olt.activate_slot_dba(id))?;
+            committed_business().mark_committed(id, epoch);
+            Ok(())
         })
     }
 }
 
-impl Drop for CaneManagementLease {
+impl Drop for CaneBusinessTransaction {
     fn drop(&mut self) {
-        if should_revoke_on_drop(self.business_modified, self.disarmed)
-            && open_epoch(self.id, Some(self.epoch)).is_ok()
-        {
-            let _ = with_olt(|olt| olt.revoke_slot_business_dba(self.id));
+        if self.state.needs_rollback() {
+            let _ = with_olt_for_epoch(self.id, Some(self.epoch), |olt| {
+                olt.revoke_slot_business_dba(self.id)
+            });
+            self.state.mark_rolled_back();
         }
     }
 }
@@ -339,20 +363,25 @@ pub(crate) struct CaneChannelGuard;
 impl ChannelGuard for CaneChannelGuard {}
 
 pub(crate) fn send_ploam(frame: &PloamFrame, epoch: Option<u64>) -> io::Result<()> {
-    if let Some(exp) = epoch {
-        open_epoch(frame.onu_id, Some(exp))?;
-    }
-    with_olt(|olt| olt.send_ploam(frame))
+    with_olt_for_epoch(frame.onu_id, epoch, |olt| olt.send_ploam(frame))
 }
 
 pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
-    if let Some(exp) = epoch {
-        if open_epoch(id, Some(exp)).is_err() {
-            return Ok(());
+    let result = with_olt_for_epoch(id, epoch, |olt| {
+        let _ = vport::set_port_up(id, false);
+        olt.revoke_slot_business_dba(id)
+    })
+    .or_else(|err| {
+        if epoch.is_some() && err.kind() == io::ErrorKind::NotConnected {
+            Ok(())
+        } else {
+            Err(err)
         }
+    });
+    if result.is_ok() {
+        committed_business().clear(id, epoch);
     }
-    let _ = vport::set_port_up(id, false);
-    with_olt(|olt| olt.revoke_slot_business_dba(id))
+    result
 }
 
 /// Attempts to locate and stream the Cane FPGA bitstream if the FPGA is not
@@ -2239,47 +2268,36 @@ mod tests {
     }
 
     #[test]
-    fn read_only_lease_does_not_revoke_business_on_drop() {
-        assert!(!should_revoke_on_drop(false, false));
-        assert!(should_revoke_on_drop(true, false));
-        assert!(!should_revoke_on_drop(true, true));
-    }
+    fn shared_business_tx_state_protects_pango_and_cane_lifecycles() {
+        let mut state = BusinessTxState::new();
+        assert!(!state.needs_rollback());
+        assert_eq!(
+            state
+                .prepare_once(|| Ok(AllocPreparation::HardwareManaged))
+                .unwrap(),
+            AllocPreparation::HardwareManaged
+        );
+        assert!(!state.needs_rollback());
 
-    #[test]
-    fn disarm_commits_business_once_and_prevents_drop_revocation() {
-        let (mut modified, mut disarmed) = (false, false);
+        // Failed commit stays armed for rollback; successful commit disarms rollback.
+        let mut failing = BusinessTxState::new();
+        assert!(failing
+            .commit_once(|| Err(io::Error::other("injected write failure")))
+            .is_err());
+        assert!(failing.needs_rollback());
+
+        let mut committed = BusinessTxState::new();
         let mut calls = 0usize;
-        commit_business(&mut modified, &mut disarmed, || {
-            calls += 1;
-            Ok(())
-        })
-        .unwrap();
+        committed
+            .commit_once(|| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        committed
+            .commit_once(|| panic!("second commit must be idempotent"))
+            .unwrap();
         assert_eq!(calls, 1);
-        assert!(modified);
-        assert!(disarmed);
-        assert!(!should_revoke_on_drop(modified, disarmed));
-    }
-
-    #[test]
-    fn failed_business_commit_stays_armed_for_drop_cleanup() {
-        let (mut modified, mut disarmed) = (false, false);
-        let error = commit_business(&mut modified, &mut disarmed, || {
-            Err(io::Error::other("injected write failure"))
-        });
-        assert!(error.is_err());
-        assert!(modified);
-        assert!(!disarmed);
-        assert!(should_revoke_on_drop(modified, disarmed));
-    }
-
-    #[test]
-    fn already_modified_business_disarms_without_reconfiguration() {
-        let (mut modified, mut disarmed) = (true, false);
-        commit_business(&mut modified, &mut disarmed, || {
-            panic!("unexpected reconfiguration")
-        })
-        .unwrap();
-        assert!(disarmed);
-        assert!(!should_revoke_on_drop(modified, disarmed));
+        assert!(!committed.needs_rollback());
     }
 }

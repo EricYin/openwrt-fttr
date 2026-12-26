@@ -4,6 +4,7 @@ pub mod error;
 pub mod generated;
 pub mod messages;
 pub mod mib;
+pub mod qos;
 pub mod schema;
 pub mod session;
 pub mod tables;

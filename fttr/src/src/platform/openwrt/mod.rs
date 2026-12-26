@@ -15,6 +15,11 @@ pub mod network;
 pub mod npu;
 pub mod onu_lock;
 pub mod packet;
+#[cfg(any(
+    feature = "platform-fiberhome-an4475-g2",
+    feature = "platform-tianyi-tyfza1"
+))]
+pub(crate) mod port_gate;
 pub(crate) mod ppe_config;
 pub mod service;
 #[cfg(any(

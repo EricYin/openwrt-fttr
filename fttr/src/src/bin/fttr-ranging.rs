@@ -67,13 +67,10 @@ fn main() -> io::Result<()> {
     let mut unicast = false;
     let mut measured = None;
     let mut ranged: Option<Instant> = None;
-    // Send Assign_Alloc-ID with Alloc-ID=ONU-ID and type 1 (GPON).
-    // Its exact acknowledgement is an independent O5 response.
-    let mut alloc_payload = [0u8; 10];
-    alloc_payload[0] = 1;
-    alloc_payload[1] = id >> 4;
-    alloc_payload[2] = id << 4;
-    let alloc = PloamFrame::new(id, 0x0e, alloc_payload).to_bytes();
+    // Send Configure_Port-ID (0x0E, G.984.3 §9.2.3.14) activating OMCC Port-ID=ONU-ID.
+    // Its exact upstream Acknowledge (0x09, §9.2.4.9) is an independent O5 response.
+    let alloc_frame = PloamFrame::configure_omcc_port_id(id);
+    let alloc = alloc_frame.to_bytes();
     let mut raw = 0;
     let mut valid = 0;
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -146,12 +143,10 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
             if ranged.is_some()
-                && frame.onu_id == id
-                && frame.message_id == 9
-                && frame.payload[0] == 0x0e
-                && frame.payload[1..] == alloc[..9]
+                && openwrt_fttr::pon_engine::ploam::PloamAck::from_frame(&frame)
+                    .is_some_and(|ack| ack.matches_downstream(&alloc_frame))
             {
-                println!("POST_RANGING_ALLOC_ACK id={id}: exact Assign_Alloc-ID acknowledgement");
+                println!("POST_RANGING_ALLOC_ACK id={id}: exact Configure_Port-ID acknowledgement");
                 println!("RESULT ranging_complete=true raw={raw} valid={valid}");
                 return Ok(());
             }

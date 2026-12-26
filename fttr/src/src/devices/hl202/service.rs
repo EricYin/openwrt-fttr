@@ -1,7 +1,9 @@
 //! Verified HL202 service configuration; verify each accepted write by GET.
 use crate::controller::business as me;
-use crate::controller::business::{assign_tcont, create_gem, create_verified, verify};
-use crate::platform::{context::PlatformContext, openwrt::onu_lock::lock_onu};
+use crate::controller::business::{
+    assign_tcont, create_gem, create_verified, verify, ProvisionSession,
+};
+use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
 use crate::pon_engine::omci::{error::is_unknown_instance, OmciSession};
 use crate::pon_engine::ploam::PloamFrame;
@@ -131,36 +133,23 @@ pub fn configure(
             "registration cancelled before configuration",
         ));
     }
-    // Declared before all hardware leases: released only after their Drop.
-    let _operation_lock = lock_onu(id)?;
-    if supervised && !crate::controller::service::operation_confirmed(id) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "ONU went offline before OMCC setup",
-        ));
-    }
-    let mut session = OmciSession::new(platform.transport(id)?);
-    if supervised {
-        session.guard_registration(move || crate::controller::service::operation_confirmed(id));
-    }
-    if let Some(token) = cancellation {
-        session.cancel_when(token);
-    }
-    let mut lease = platform.management_lease(id)?;
-    let port = platform.resources().onu(id)?.gem_id;
-    let _channel = platform.channel(id, 0)?;
+    let mut provision = ProvisionSession::open_with_guard(platform, id, supervised, cancellation)?;
+    let port = provision.resources.gem_id;
+    let alloc = provision.resources.alloc_id;
+    provision.prepare_business_alloc()?;
     if restore_initial {
-        // Assign ONU-ID, not the data T-CONT Alloc-ID.
-        // Explicit recovery of earlier diagnostics; require a real GET below.
+        // Re-activate default OMCC GEM Port-ID (G.984.3 §9.2.3.14 Configure_Port-ID 0x0E),
+        // not the data T-CONT Alloc-ID. Explicit recovery of earlier diagnostics;
+        // require a real GET below.
         for _ in 0..3 {
-            platform.send_ploam(&PloamFrame::assign_alloc_id(id))?;
+            platform.send_ploam(&PloamFrame::configure_omcc_port_id(id))?;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     let mut channel = 0;
     // Alloc-ID is retained by the ONU when a diagnostic lease exits, while
     // the host mapping is restored. Recover the existing channel before SET.
-    match session.get(256, 0, 0x8000) {
+    match provision.session.get(256, 0, 0x8000) {
         Ok(frame) if &frame.payload[3..7] == b"H3CT" => {}
         Ok(_) => {
             return Err(io::Error::new(
@@ -171,37 +160,27 @@ pub fn configure(
         Err(e) if e.kind() == io::ErrorKind::TimedOut => {
             platform.exchange_channel(id, port)?;
             channel = port;
-            verify(&mut session, 256, 0, 0x8000, b"H3CT")?;
+            provision.verify_vendor_id(b"H3CT")?;
             println!("EXISTING_ALLOC_CHANNEL_RECOVERED channel={port:04x}");
         }
         Err(e) => return Err(e),
     }
-    let equipment = session.get(257, 0, 0x8000)?;
-    let equipment = &equipment.payload[3..23];
-    let end = equipment
-        .iter()
-        .position(|byte| *byte == 0 || *byte == 0xff)
-        .unwrap_or(equipment.len());
-    if std::str::from_utf8(&equipment[..end]).map(str::trim) != Ok("HL202-DU-C") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "HL202 profile requires verified HL202-DU-C equipment identity",
-        ));
-    }
+    provision.verify_equipment_id("HL202-DU-C", "HL202-DU-C")?;
+    let session = &mut provision.session;
     // Authorization is performed by the adapter entry before business writes.
     crate::omci_auth::admit(id, || Ok(()))?;
     // Assign the platform-owned Alloc-ID to the model's T-CONT 0x8000.
     // Create GAL profile 1 and bridge profile 1 first.
-    create_verified(&mut session, 272, 1, &me::gal(), &[1])?;
-    create_verified(&mut session, 45, 1, &me::bridge_profile(), &[1, 2, 3])?;
-    assign_tcont(&mut session, 0x8000, platform.resources().onu(id)?.alloc_id)?;
+    create_verified(session, 272, 1, &me::gal(), &[1])?;
+    create_verified(session, 45, 1, &me::bridge_profile(), &[1, 2, 3])?;
+    assign_tcont(session, 0x8000, alloc)?;
     // Use the platform-owned GEM-ID, bidirectional, with queue pointers 0.
     // Bind MAC-bridged GEM interworking option 1 to bridge 1/GAL 1.
-    create_gem(&mut session, port, port, 0x8000, 1, 1)?;
-    retire_previous_ani(platform, &mut session, port)?;
+    create_gem(session, port, port, 0x8000, 1, 1)?;
+    retire_previous_ani(platform, session, port)?;
     // First Ethernet UNI from the actual MIB is 0x0101, not ONU-ID.
     create_verified(
-        &mut session,
+        session,
         47,
         1,
         &me::bridge_port(1, 1, 1, 0x101),
@@ -211,7 +190,7 @@ pub fn configure(
         session.set_attributes(47, port, &[(2, V::number(6))])?;
     }
     create_verified(
-        &mut session,
+        session,
         47,
         port,
         &me::bridge_port(1, 6, 5, port),
@@ -220,7 +199,7 @@ pub fn configure(
     for index in 2..=4u16 {
         let pointer = 0x100 + index;
         create_verified(
-            &mut session,
+            session,
             47,
             index,
             &me::bridge_port(1, index as u8, 1, pointer),
@@ -229,9 +208,9 @@ pub fn configure(
     }
     // Bridge the MIB-discovered VEIP using TP type 11.
     session.set_attributes(47, port, &[(2, V::number(6))])?;
-    verify(&mut session, 47, port, 0x4000, &[6])?;
+    verify(session, 47, port, 0x4000, &[6])?;
     create_verified(
-        &mut session,
+        session,
         47,
         5,
         &me::bridge_port(1, 5, 11, 0x401),
@@ -241,7 +220,7 @@ pub fn configure(
         let association = if index == 5 { 10 } else { 2 };
         let pointer = if index == 5 { 0x401u16 } else { 0x100 + index };
         create_verified(
-            &mut session,
+            session,
             171,
             index,
             &me::evto(association, pointer),
@@ -249,39 +228,22 @@ pub fn configure(
         )?;
         // Use downstream transparent forwarding; do not guess a VLAN rule.
         session.set_attributes(171, index, &[(5, V::number(1))])?;
-        verify(&mut session, 171, index, 0x0800, &[1])?;
+        verify(session, 171, index, 0x0800, &[1])?;
         if transparent {
-            let before = session.get_table(171, index, 0x0400)?;
-            if before.is_empty() {
-                let mut expected = Vec::new();
-                for (outer, inner) in [
-                    (0xf8000000u32, 0xf8000000u32),
-                    (0xf8000000, 0xe8000000),
-                    (0xe8000000, 0xe8000000),
-                ] {
-                    let mut row = Vec::new();
-                    for word in [outer, inner, 0x000f0000, 0x000f0000] {
-                        row.extend(word.to_be_bytes());
-                    }
-                    session.set_attributes(171, index, &[(6, V::octets(&row))])?;
-                    expected.extend(row);
+            match me::apply_transparent_evto_table(
+                session,
+                index,
+                me::EvtoTablePolicy::PreserveExisting,
+            )? {
+                me::EvtoOutcome::AppliedTransparent { bytes }
+                | me::EvtoOutcome::MergedTransparent { bytes, .. } => {
+                    println!(
+                        "EVTO_TRANSPARENT_DEFAULTS_READBACK_OK instance={index} bytes={bytes}"
+                    );
                 }
-                let actual = session.get_table(171, index, 0x0400)?;
-                if actual != expected {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "EVTO default rows readback differs",
-                    ));
+                me::EvtoOutcome::PreservedExisting { bytes } => {
+                    println!("EVTO_EXISTING_TABLE_PRESERVED instance={index} bytes={bytes}");
                 }
-                println!(
-                    "EVTO_TRANSPARENT_DEFAULTS_READBACK_OK instance={index} bytes={}",
-                    actual.len()
-                );
-            } else {
-                println!(
-                    "EVTO_EXISTING_TABLE_PRESERVED instance={index} bytes={}",
-                    before.len()
-                );
             }
         }
     }
@@ -291,10 +253,10 @@ pub fn configure(
     // This HL202 rejects GET of the entry-count attribute (mask 0x2000,
     // result 9 with unsupported-mask 0x2000). Validate the supported list
     // and forward-operation attributes; do not treat the rejected GET as success.
-    create_verified(&mut session, 84, port, &me::vlan_filter(), &[1, 2])?;
+    create_verified(session, 84, port, &me::vlan_filter(), &[1, 2])?;
     println!("STOCK_ANI_VLAN_FILTER_READBACK_OK instance={port:04x}; entry-count GET unsupported");
     println!("RESULT OMCI_service_entities_readback=true data_plane_verified=false");
-    crate::controller::management::bootstrap(&mut session, id, 0x401);
+    crate::controller::management::bootstrap(session, id, 0x401);
     for (class, instance, mask) in [
         (329, 0x401, 0xc000),
         (11, 0x101, 0x0c00),
@@ -313,7 +275,7 @@ pub fn configure(
     if let Some(seconds) = seconds {
         // T-CONT 0x8000 has already been verified above. Do not reassign the
         // initial/OMCC Alloc-ID to the business Alloc-ID just to hold the lease.
-        verify(&mut session, 256, 0, 0x8000, b"H3CT")?;
+        verify(session, 256, 0, 0x8000, b"H3CT")?;
         println!("SERVICE_OMCI_READBACK_OK channel={channel:04x}");
         println!("STOCK_DATA_ALLOC_ID {port:04x}; holding verified OMCC setup for {seconds}s");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
@@ -322,11 +284,11 @@ pub fn configure(
                 std::time::Duration::from_secs(5)
                     .min(until.saturating_duration_since(std::time::Instant::now())),
             );
-            verify(&mut session, 256, 0, 0x8000, b"H3CT")?;
+            verify(session, 256, 0, 0x8000, b"H3CT")?;
             println!("OMCC_HEARTBEAT_OK channel={channel:04x}; data plane still requires packet evidence");
         }
     }
-    lease.disarm()?;
+    provision.commit()?;
     println!("HL202_LEASE_PERSISTED id={id}");
     Ok(())
 }

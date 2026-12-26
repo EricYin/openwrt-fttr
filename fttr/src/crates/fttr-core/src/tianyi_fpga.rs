@@ -1693,13 +1693,12 @@ impl<B: CaneBus> CaneOlt<B> {
         let mut bytes = frame.to_bytes();
         if self.is_pango_gen1()? {
             // Pango P2GL hardware MAC automatically transmits standard G.984.3
-            // Assign_Alloc-ID (`0x0e`) and Configure_Port-ID (`0x0a`) during
-            // hardware ranging (`0x4008a`/`0x4008b`); stock `libponrelay.so`
-            // never injects `0x0e` via `0x40007..0x4000a`. Moreover,
-            // `PloamFrame::assign_alloc_id` uses the H3C/Cane byte layout
-            // (`[type, alloc_hi, alloc_lo]`), which confuses standard GPON ONUs
-            // if sent raw through Pango's G.984.3 PLOAM transmitter.
-            if bytes[1] == 0x0e {
+            // Configure_Port-ID (`0x0E`, §9.2.3.14) and Assign_Alloc-ID (`0x0A`,
+            // §9.2.3.10) during hardware ranging (`0x4008a`/`0x4008b`); stock
+            // `libponrelay.so` never injects `0x0E` via `0x40007..0x4000a`.
+            // Skip redundant software `0x0E` injections on Pango Gen1 so we do
+            // not disturb the hardware-managed OMCC port assignment.
+            if bytes[1] == crate::ploam::PLOAM_CONFIGURE_PORT_ID {
                 return Ok(());
             }
             if frame.onu_id < MAX_SLOTS {
@@ -1921,10 +1920,11 @@ pub(crate) mod tests {
         olt.activate_slot_dba(0).unwrap();
         assert_eq!(olt.read_reg(0x4047f).unwrap() & PANGO_DBA_HOLD_BIT, 0);
 
-        // Pango Gen1 skips non-G.984.3 Assign_Alloc-ID (0x0e) PLOAM injection because
-        // hardware MAC auto-transmits Assign_Alloc-ID during ranging.
+        // Pango Gen1 skips software Configure_Port-ID (0x0E) PLOAM injection because
+        // hardware MAC auto-transmits OMCC port activation during ranging.
         olt.bus_mut().regs.insert(REG_PLOAM_TX_W0, 0);
-        olt.send_ploam(&PloamFrame::assign_alloc_id(0)).unwrap();
+        olt.send_ploam(&PloamFrame::configure_omcc_port_id(0))
+            .unwrap();
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W0).unwrap(), 0);
 
         // Deactivate pulses hold bit, clears ONU_Status, sends Deactivate_ONU-ID (0x05)
@@ -2022,7 +2022,7 @@ pub(crate) mod tests {
     #[test]
     fn ploam_tx_packs_three_big_endian_words() {
         let mut olt = CaneOlt::new(MockCaneBus::new_ready());
-        let frame = PloamFrame::new(2, 0x0a, [0x10, 0x90, 0x01, 0, 0, 0, 0, 0, 0, 0]);
+        let frame = PloamFrame::assign_alloc_id(2, 0x109, true);
         olt.send_ploam(&frame).unwrap();
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W0).unwrap(), 0x020a_1090);
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W1).unwrap(), 0x0100_0000);
@@ -2182,7 +2182,7 @@ pub(crate) mod tests {
         );
 
         olt.bus_mut().writes.clear();
-        olt.send_ploam(&PloamFrame::gpon_assign_alloc_id(0, 257, true))
+        olt.send_ploam(&PloamFrame::assign_alloc_id(0, 257, true))
             .unwrap();
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W0).unwrap(), 0x000a_1010);
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W1).unwrap(), 0x0100_0000);

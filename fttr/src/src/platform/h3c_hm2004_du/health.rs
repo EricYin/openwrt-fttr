@@ -126,7 +126,7 @@ pub(crate) fn watch(
             id,
             seconds: 60,
             watch: true,
-            stock_omcc: true,
+            stock_omcc: false,
             ieee1905: true,
             ..Options::default()
         },
@@ -203,8 +203,13 @@ fn run(
     } else {
         None
     };
+    let _omcc = if watch {
+        Some(platform.omcc_session(id)?)
+    } else {
+        None
+    };
     let _trial = if options.stock_omcc {
-        Some(platform.management_lease(id)?)
+        Some(super::omci::leases::StockOmccLease::open(id)?)
     } else {
         None
     };

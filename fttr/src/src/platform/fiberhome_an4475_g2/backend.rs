@@ -4,7 +4,8 @@ use crate::{
     platform::{
         adapter::{PlatformAdapter, PlatformDescriptor},
         backend::{PlatformBackend, PlatformDiagnostics},
-        context::{ChannelGuard, ManagementLease, PlatformContext},
+        business_tx::{BusinessTransaction, OmccSessionGuard},
+        context::{ChannelGuard, PlatformContext},
         resources::Resources,
         runtime::SelectionError,
     },
@@ -41,8 +42,16 @@ impl PlatformBackend for An4475G2 {
         Ok(Box::new(runtime::FslOmciTransport::new(id, epoch)?))
     }
 
-    fn management_lease(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn ManagementLease>> {
-        Ok(Box::new(runtime::FslManagementLease::open(id, epoch)?))
+    fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>> {
+        runtime::open_omcc_session(id, epoch)
+    }
+
+    fn begin_business(
+        &self,
+        id: u8,
+        epoch: Option<u64>,
+    ) -> io::Result<Box<dyn BusinessTransaction>> {
+        Ok(Box::new(runtime::FslBusinessTransaction::open(id, epoch)?))
     }
 
     fn channel(&self, _id: u8, _channel: u16) -> io::Result<Box<dyn ChannelGuard>> {
