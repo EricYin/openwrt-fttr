@@ -45,11 +45,6 @@ struct fmcs_ploam_msg {
 	__u32 len;
 };
 
-struct fmcs_carrier_req {
-	__u32 port;
-	__u32 carrier;
-};
-
 #define FMCS_IOC_WRITE_FPGA_REG  _IOW(FMCS_IOC_MAGIC, 0, struct fmcs_reg_op)
 #define FMCS_IOC_READ_FPGA_REG   _IOWR(FMCS_IOC_MAGIC, 1, struct fmcs_reg_op)
 #define FMCS_IOC_WRITE_BOSA_REG  _IOW(FMCS_IOC_MAGIC, 2, struct fmcs_bosa_op)
@@ -57,7 +52,7 @@ struct fmcs_carrier_req {
 #define FMCS_IOC_DEV_ATTR_MODIFY _IOW(FMCS_IOC_MAGIC, 4, struct fmcs_attr_op)
 #define FMCS_IOC_RECV_PLOAM      _IOR(FMCS_IOC_MAGIC, 5, struct fmcs_ploam_msg)
 #define FMCS_IOC_SEND_PACKET     _IOW(FMCS_IOC_MAGIC, 6, struct fmcs_ploam_msg)
-#define FMCS_IOC_SET_CARRIER     _IOW(FMCS_IOC_MAGIC, 7, struct fmcs_carrier_req)
+/* Command 7 (FMCS_IOC_SET_CARRIER) retired: fttrN ports are standard 802.1Q VLANs. */
 #define FMCS_IOC_GET_FPGA_STATUS _IOR(FMCS_IOC_MAGIC, 8, __u32)
 /* Local extension: addr=ONU-ID 0..15, val=0 (default) or 0x100+ID.
  * Exchanges the Ethernet OMCI channel; returns the previous val.
@@ -138,18 +133,6 @@ enum fmcs_fpga_status {
 #define FMCS_SPI_CMD_READ_REQ     0xA0
 #define FMCS_SPI_CMD_READ_RESP    0x50
 
-#define FMCS_MAX_FTTR_PORTS 16
-
-/* Number of downstream fttrX netdevs created at probe time. */
-#ifndef FMCS_ACTIVE_FTTR_PORTS
-#define FMCS_ACTIVE_FTTR_PORTS FMCS_MAX_FTTR_PORTS
-#endif
-#if FMCS_ACTIVE_FTTR_PORTS < 1 || FMCS_ACTIVE_FTTR_PORTS > FMCS_MAX_FTTR_PORTS
-#error "FMCS_ACTIVE_FTTR_PORTS must be between 1 and FMCS_MAX_FTTR_PORTS"
-#endif
-
-#define FMCS_FPGA_TRANSPORT_VID_BASE 0x100
-#define FMCS_PORT_TO_FPGA_VID(port)  ((u16)(FMCS_FPGA_TRANSPORT_VID_BASE + (port) - 1))
 #define FMCS_PLOAM_RX_DEPTH 64
 #define FMCS_PLOAM_RX_BUDGET 16
 
@@ -173,15 +156,13 @@ struct fmcs_priv {
 	struct cdev cdev;
 	struct class *class;
 
-	/* Virtual Net Devices */
+	/* Virtual Control Net Devices */
 	struct net_device *omci_dev;
 	u16 omci_channel[16];
 	struct net_device *ploam_dev;
-	struct net_device *fttr_devs[FMCS_MAX_FTTR_PORTS];
-	/* Published after all lower/upper links exist; protected by RTNL/RCU. */
+	/* Physical FTTR SerDes link (fttr0), protected by RTNL/RCU. */
 	struct net_device __rcu *fttr_lower;
 	struct notifier_block fttr_netdev_nb;
-	struct fmcs_bridge_offload *bridge_offload;
 
 	/* Synchronization */
 	struct mutex lock;
@@ -220,13 +201,6 @@ int fmcs_spi_recv_ploam(struct fmcs_priv *priv, u8 *data, size_t *len);
 
 int fmcs_netdevs_init(struct fmcs_priv *priv);
 void fmcs_netdevs_exit(struct fmcs_priv *priv);
-int fmcs_fttr_set_carrier(struct fmcs_priv *priv, unsigned int port, bool carrier);
-int fmcs_bridge_init(struct fmcs_priv *priv);
-void fmcs_bridge_exit(struct fmcs_priv *priv);
-void fmcs_bridge_unbind(struct fmcs_priv *priv, struct net_device *lower);
-int fmcs_bridge_setup_tc(struct fmcs_priv *priv, enum tc_setup_type type, void *data);
-bool fmcs_bridge_port_enabled(struct fmcs_priv *priv, unsigned int port);
-bool fmcs_bridge_pair_enabled(struct fmcs_priv *priv, unsigned int src, unsigned int dst);
 void fmcs_rx_omci_frame(struct fmcs_priv *priv, const u8 *data, size_t len);
 void fmcs_rx_ploam_frame(struct fmcs_priv *priv, const u8 *data, size_t len);
 

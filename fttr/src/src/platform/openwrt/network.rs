@@ -18,12 +18,6 @@ use std::{
 const NET: &str = "/sys/class/net";
 const RECEIPTS: &str = "/var/run/fttr-downstream";
 
-#[derive(Clone, Copy)]
-pub(crate) enum PortActivation {
-    OpticalGate,
-    BridgeService,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct Intent {
     bridge: String,
@@ -100,7 +94,6 @@ impl Intent {
 }
 
 struct Downstream {
-    activation: PortActivation,
     resources: &'static Resources,
     verify_port: fn(&str, u8) -> bool,
     ready: Arc<AtomicBool>,
@@ -118,14 +111,12 @@ const RECONCILE_ACTIVE_INTERVAL: Duration = Duration::from_secs(3);
 const RECONCILE_STEADY_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) fn start(
-    activation: PortActivation,
     resources: &'static Resources,
     verify_port: fn(&str, u8) -> bool,
     ready: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
 ) {
     let service = SERVICE.get_or_init(|| Downstream {
-        activation,
         resources,
         verify_port,
         ready,
@@ -183,13 +174,6 @@ pub(crate) fn wake() {
     }
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "platform-fiberhome-an4475-g2",
-        feature = "platform-tianyi-tyfza1"
-    )),
-    allow(dead_code)
-)]
 pub(crate) fn remove_downstream_receipts(ifaces: &[&str]) {
     let _guard = SERVICE
         .get()
@@ -323,7 +307,6 @@ fn apply_port(
     selected: bool,
     bridge: &str,
     network: &io::Result<String>,
-    activate: bool,
 ) -> io::Result<bool> {
     let mut changed = false;
     let current = master(iface);
@@ -394,11 +377,6 @@ fn apply_port(
             }
         }
     }
-    if selected && activate && !external && owns_membership(iface, bridge) {
-        if bring_up(iface)? {
-            changed = true;
-        }
-    }
     Ok(changed)
 }
 
@@ -443,13 +421,7 @@ impl Downstream {
             if !self.ready.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
                 break;
             }
-            match apply_port(
-                iface,
-                intent.selects(number),
-                &intent.bridge,
-                &network,
-                matches!(self.activation, PortActivation::BridgeService),
-            ) {
+            match apply_port(iface, intent.selects(number), &intent.bridge, &network) {
                 Ok(port_changed) => changed |= port_changed,
                 Err(error) => {
                     port_errors.insert(iface, error.to_string());

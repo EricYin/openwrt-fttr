@@ -8,18 +8,11 @@ pub fn set(
     wan_downstream: Option<bool>,
     onu_bridge: Option<bool>,
 ) -> io::Result<()> {
-    let Some(model) = super::active_admission_model() else {
+    let Some(_model) = super::active_admission_model() else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "selected platform has no NPU implementation",
         ));
     };
-    fttr_core::npu_settings::set(
-        model,
-        enabled,
-        bridge,
-        wan_upstream,
-        wan_downstream,
-        onu_bridge,
-    )
+    fttr_core::npu_settings::set(enabled, bridge, wan_upstream, wan_downstream, onu_bridge)
 }

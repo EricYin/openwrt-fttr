@@ -1798,7 +1798,6 @@ async fn run_async(platform: PlatformContext) {
     let hardware_ready = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
     network::start(
-        network::PortActivation::OpticalGate,
         &RESOURCES,
         vport::is_downstream_port,
         hardware_ready.clone(),

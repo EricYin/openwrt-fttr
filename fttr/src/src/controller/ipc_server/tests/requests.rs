@@ -612,6 +612,8 @@ fn optical_quiesce_cancels_ranging_and_live_onus_even_when_carrier_fails() {
         pending_cleanup: &mut pending_cleanup,
         services: &mut services,
         engine: &engine,
+        #[cfg(feature = "npu")]
+        npu: None,
     };
     let mut lowered = Vec::new();
 

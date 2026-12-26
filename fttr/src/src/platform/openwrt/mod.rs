@@ -17,6 +17,11 @@ pub mod onu_lock;
 pub mod packet;
 pub(crate) mod ppe_config;
 pub mod service;
+#[cfg(any(
+    feature = "platform-h3c-hm2004-du",
+    feature = "platform-fiberhome-an4475-g2"
+))]
+pub(crate) mod vport;
 pub(crate) mod wake;
 
 pub use netifd::NetifdClient;

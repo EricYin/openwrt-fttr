@@ -62,7 +62,7 @@ impl PlatformBackend for Hm2004Du {
         health::diagnostic(platform)
     }
     fn revoke_business(&self, id: u8, _epoch: Option<u64>) -> io::Result<()> {
-        fmcs::set_fttr_carrier(u32::from(id), false)
+        super::vport::set_port_up(id, false)
     }
     fn watch(
         &self,

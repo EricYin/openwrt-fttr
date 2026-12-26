@@ -53,6 +53,7 @@ define Package/openwrt-fttr/config
     bool "H3C HM2004-DU platform backend"
     depends on TARGET_airoha_an7581
     select PACKAGE_kmod-h3c-fmcs
+    select PACKAGE_ip-full
 
   config FTTR_PLATFORM_FIBERHOME_AN4475_G2
     bool "FiberHome AN4475-G2 platform backend"

@@ -38,9 +38,10 @@ impl Service {
     }
 
     pub(crate) fn start(platform: crate::platform::context::PlatformContext) -> Self {
-        let model = admission_model_for(platform.id())
+        let _model = admission_model_for(platform.id())
             .expect("NPU service started on unsupported platform");
-        let admission = Arc::new(Mutex::new(Admission::for_model(model)));
+        let max_port = platform.resources().onu_ids.len();
+        let admission = Arc::new(Mutex::new(Admission::new()));
         let service = Self(admission.clone());
         // Revoke stale admission before discovery, including after daemon restart.
         if let Err(error) = admission.lock().unwrap().withdraw() {
@@ -60,7 +61,7 @@ impl Service {
                 let result = tokio::select! {
                     biased;
                     _ = crate::runtime::cancelled() => break,
-                    result = reconciler::reconcile(&admission, &mut reconciler) => result,
+                    result = reconciler::reconcile(&admission, &mut reconciler, max_port) => result,
                 };
                 match result {
                     Ok(next_interval) => {
@@ -108,26 +109,6 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn stopped_service_cannot_be_rearmed_by_an_inflight_poll() {
-        let path = std::env::temp_dir().join(format!("fttr-npu-{}", std::process::id()));
-        let dir_path = std::env::temp_dir().join(format!("fttr-npu-dir-{}", std::process::id()));
-        fs::write(&path, "3\n").unwrap();
-        fs::write(&dir_path, "7\n").unwrap();
-        let service = Service(Arc::new(Mutex::new(Admission {
-            model: NpuAdmissionModel::PortMask,
-            path: path.clone(),
-            directions_path: dir_path.clone(),
-            stopped: false,
-        })));
-        service.stop();
-        service.0.lock().unwrap().set(3).unwrap();
-        assert_eq!(reconciler::text(&path).unwrap(), "0");
-        assert_eq!(reconciler::text(&dir_path).unwrap(), "0");
-        let _ = fs::remove_file(path);
-        let _ = fs::remove_file(dir_path);
-    }
-
-    #[test]
     fn direction_only_stopped_service_stays_withdrawn() {
         let dir_path =
             std::env::temp_dir().join(format!("fttr-npu-dironly-{}", std::process::id()));
@@ -145,11 +126,12 @@ mod tests {
     fn admission_model_mapping_matches_platforms() {
         assert_eq!(
             admission_model_for(PlatformId::H3cHm2004Du),
-            Some(NpuAdmissionModel::PortMask)
+            Some(NpuAdmissionModel::DirectionOnly)
         );
         assert_eq!(
             admission_model_for(PlatformId::FiberhomeAn4475G2),
             Some(NpuAdmissionModel::DirectionOnly)
         );
+        assert_eq!(admission_model_for(PlatformId::TianyiTyfza1), None);
     }
 }

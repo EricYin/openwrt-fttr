@@ -21,12 +21,12 @@ mod dataplane;
 pub(crate) mod health;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 mod mac;
-#[cfg(all(feature = "npu", feature = "platform-h3c-hm2004-du"))]
-pub mod offload;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub(crate) mod runtime;
 #[cfg(feature = "platform-h3c-hm2004-du")]
 mod status;
+#[cfg(feature = "platform-h3c-hm2004-du")]
+pub(crate) mod vport;
 
 #[cfg(feature = "platform-h3c-hm2004-du")]
 pub use fttr_core::h3c_resources::{ONU_COUNT, RESOURCES};

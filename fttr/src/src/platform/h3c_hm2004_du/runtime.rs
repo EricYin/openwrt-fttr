@@ -39,6 +39,8 @@ pub(crate) struct RuntimeOptics<'a> {
     pub pending_cleanup: &'a mut BTreeSet<u8>,
     pub services: &'a mut super::service::Services,
     pub engine: &'a Mutex<PonEngine>,
+    #[cfg(feature = "npu")]
+    pub npu: Option<&'a crate::npu::ServiceHandle>,
 }
 
 impl RuntimeOptics<'_> {
@@ -86,7 +88,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
             hardware_ready.store(false, Ordering::Release);
         })?;
         bosa::set_optical_tx_enable(false)?;
-        initialize_runtime_services()?;
+        initialize_runtime_services(self.stopping)?;
         // Allow OpticalActor to complete set_tx/reconcile/readback verification.
         // Shared hardware_ready stays false until OpticalActor returns success.
         self.ready = true;
@@ -113,7 +115,11 @@ impl OpticalBackend for RuntimeOptics<'_> {
         !self.pending_cleanup.is_empty()
     }
     fn quiesce(&mut self) -> io::Result<()> {
-        self.quiesce_with(|id| bosa::set_fttr_carrier(u32::from(id), false))
+        #[cfg(feature = "npu")]
+        if let Some(npu) = self.npu {
+            npu.withdraw();
+        }
+        self.quiesce_with(|id| super::vport::set_port_up(id, false))
     }
     fn set_tx(&mut self, enabled: bool) -> io::Result<()> {
         bosa::set_optical_tx_enable(enabled)
@@ -130,13 +136,6 @@ impl OpticalBackend for RuntimeOptics<'_> {
 }
 
 use crate::platform::openwrt::network;
-
-fn is_downstream_port(iface: &str, _: u8) -> bool {
-    // FMCS links its driver-created netdevs as uppers of the shared NNI.
-    // Exclude standard VLAN devices (e.g. leftovers from another platform).
-    std::path::Path::new(&format!("/sys/class/net/fttr0/upper_{iface}")).exists()
-        && !std::path::Path::new(&format!("/proc/net/vlan/{iface}")).exists()
-}
 
 /// Capped retry cadence for recovering from `OpticalState::Unknown`.
 struct RecoveryBackoff {
@@ -735,7 +734,8 @@ fn initialize_fpga(
     result
 }
 
-fn initialize_runtime_services() -> io::Result<()> {
+fn initialize_runtime_services(stopping: &AtomicBool) -> io::Result<()> {
+    super::vport::prepare_nni_and_ports(stopping)?;
     bosa::configure_discovery_timing()?;
     let (tx, fec) = super::pon_mac::desired();
     let applied = super::mac::set_downstream(tx, fec);
@@ -761,7 +761,7 @@ fn initialize_hardware(stopping: &AtomicBool) -> io::Result<OpticalState> {
     restore_optical_state(
         crate::optical::load_enabled(),
         stopping,
-        initialize_runtime_services,
+        || initialize_runtime_services(stopping),
         bosa::set_optical_tx_enable,
     )
 }
@@ -785,6 +785,8 @@ async fn run_async(platform: PlatformContext) {
     };
     #[cfg(feature = "npu")]
     let npu = crate::npu::Service::start(platform);
+    #[cfg(feature = "npu")]
+    let npu_handle = npu.handle();
     #[cfg(feature = "acs")]
     crate::acs::start_from_env();
 
@@ -798,9 +800,8 @@ async fn run_async(platform: PlatformContext) {
     let hardware_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
     network::start(
-        network::PortActivation::BridgeService,
         super::active_resources(),
-        is_downstream_port,
+        super::vport::is_downstream_port,
         hardware_ready.clone(),
         stopping.clone(),
     );
@@ -908,6 +909,8 @@ async fn run_async(platform: PlatformContext) {
                         pending_cleanup: &mut pending_cleanup,
                         services: &mut services,
                         engine: &pon_engine_ploam,
+                        #[cfg(feature = "npu")]
+                        npu: Some(&npu_handle),
                     };
                     for request in optical_receiver.try_iter().take(2) {
                         let is_firmware_recovery =
@@ -1375,7 +1378,7 @@ async fn run_async(platform: PlatformContext) {
                     online.remove(&id);
                     services.stop(id);
                     pon_engine_ploam.lock().unwrap().mark_offline(id);
-                    let _ = bosa::set_fttr_carrier(id as u32, false);
+                    let _ = super::vport::set_port_up(id, false);
                     pending_cleanup.insert(id);
                     println!("[-] ONU {id} online evidence expired; independent cleanup scheduled");
                 }
@@ -1388,8 +1391,8 @@ async fn run_async(platform: PlatformContext) {
                     let id = session.id;
                     println!("[-] ONU {id} activation expired (confirmed={}); revoke O5/EqD and re-register", session.confirmed);
                     pon_engine_ploam.lock().unwrap().mark_offline(id);
-                    if let Err(e) = bosa::set_fttr_carrier(id as u32, false) {
-                        eprintln!("[-] ONU {id} carrier disable: {e}");
+                    if let Err(e) = super::vport::set_port_up(id, false) {
+                        eprintln!("[-] ONU {id} port down: {e}");
                     }
                     ranging = None;
                     pending_cleanup.insert(id);
@@ -1420,6 +1423,8 @@ async fn run_async(platform: PlatformContext) {
     };
     #[cfg(feature = "npu")]
     npu.stop();
+    stopping.store(true, Ordering::Release);
+    network::wake();
     crate::runtime::request_stop();
     let optical =
         crate::runtime::spawn_blocking(move || shutdown.request(OpticalCommand::Shutdown));
@@ -1431,12 +1436,20 @@ async fn run_async(platform: PlatformContext) {
         Ok(Ok(Ok(_))) => (),
         result => eprintln!("[-] Optical shutdown not confirmed: {result:?}"),
     }
+    if let Err(error) = super::vport::bring_all_ports_down() {
+        eprintln!("[-] Shutdown VPORT bring-down: {error}");
+    }
     crate::controller::mqtt_bridge::shutdown();
     crate::controller::acs_bridge::shutdown();
     #[cfg(feature = "smartlink")]
     crate::smartlink::service::stop_runtime();
     #[cfg(feature = "acs")]
     crate::acs::shutdown();
+    if !restart && !crate::runtime::is_restart_shutdown() {
+        if let Err(error) = super::vport::remove_ports() {
+            eprintln!("[-] Shutdown VPORT removal: {error}");
+        }
+    }
     if restart {
         std::process::exit(1);
     }

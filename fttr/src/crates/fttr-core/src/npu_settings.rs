@@ -1,9 +1,7 @@
 //! Persisted offload settings shared by the CLI and native controller.
-use fttr_api::NpuAdmissionModel;
 use std::{io, path::Path};
 
 pub fn set(
-    model: NpuAdmissionModel,
     enabled: bool,
     bridge: Option<&str>,
     wan_upstream: Option<bool>,
@@ -52,28 +50,7 @@ pub fn set(
     }
     uci.commit("fttr").map_err(io::Error::other)?;
     if !enabled {
-        match model {
-            NpuAdmissionModel::PortMask => {
-                withdraw(
-                    Path::new(crate::npu_admission::MASK),
-                    Path::new(crate::npu_admission::DIRECTIONS),
-                )?;
-            }
-            NpuAdmissionModel::DirectionOnly => {
-                withdraw_direction_only(Path::new(crate::npu_admission::DIRECTIONS))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn withdraw(mask: &Path, directions: &Path) -> io::Result<()> {
-    let mut admission = crate::npu_admission::Admission::new_with_directions(mask, directions);
-    admission.withdraw()?;
-    if admission.current()? != 0 || admission.current_mode(true)? != 0 {
-        return Err(io::Error::other(
-            "Saved, but driver withdrawal is not confirmed",
-        ));
+        withdraw_direction_only(Path::new(crate::npu_admission::DIRECTIONS))?;
     }
     Ok(())
 }
@@ -97,7 +74,6 @@ mod tests {
     fn simultaneous_wan_and_bridge_modes_are_permitted() {
         for (upstream, downstream) in [(true, false), (false, true), (true, true)] {
             let result = set(
-                NpuAdmissionModel::DirectionOnly,
                 true,
                 Some("br-lan"),
                 Some(upstream),
@@ -108,25 +84,6 @@ mod tests {
                 assert!(!error.to_string().contains("exclusive port modes"));
             }
         }
-    }
-
-    #[test]
-    fn disabling_withdraws_routed_as_well_as_bridge_admission() {
-        let dir = std::env::temp_dir().join(format!("fttr-npu-disable-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bridge = dir.join("bridge_offload_mask");
-        let routed = dir.join("routed_offload_mask");
-        let directions = dir.join("fttr_offload_directions");
-        std::fs::write(&bridge, "0\n").unwrap();
-        std::fs::write(&routed, "11\n").unwrap();
-        std::fs::write(&directions, "7\n").unwrap();
-        withdraw(&bridge, &directions).unwrap();
-        assert_eq!(std::fs::read_to_string(&routed).unwrap().trim(), "0");
-        assert_eq!(std::fs::read_to_string(&directions).unwrap().trim(), "0");
-        std::fs::write(&bridge, "11\n").unwrap();
-        withdraw(&bridge, &directions).unwrap();
-        assert_eq!(std::fs::read_to_string(&bridge).unwrap().trim(), "0");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

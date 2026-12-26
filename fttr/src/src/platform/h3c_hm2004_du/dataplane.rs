@@ -21,11 +21,9 @@ pub(super) fn data_path(
     inventory: Option<OnuOmciInventory>,
 ) -> DataPathStatus {
     let mut status = data_path_from(Path::new("/sys/class/net"), id, registration, inventory);
-    collect_offload(
+    crate::platform::openwrt::ppe_config::collect_direction_offload(
         &mut status,
-        id,
-        Path::new("/sys/module/h3c_fmcs/parameters/routed_offload_mask"),
-        Path::new("/sys/module/h3c_fmcs/parameters/bridge_offload_mask"),
+        Path::new("/sys/module/airoha_eth/parameters/fttr_offload_directions"),
         Path::new("/sys/kernel/debug/ppe/config"),
     );
     status
@@ -151,70 +149,6 @@ fn counter(path: &Path) -> (Option<u64>, MeasurementEvidence) {
             MeasurementEvidence::unavailable(source, unit, format!("read_failed: {error}")),
         ),
     }
-}
-
-fn collect_offload(
-    status: &mut DataPathStatus,
-    id: u8,
-    mask_path: &Path,
-    bridge_path: &Path,
-    ppe_path: &Path,
-) {
-    let enabled = |path: &Path| {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u16>().ok())
-            .and_then(|mask| (id < 16).then(|| mask & (1u16 << id) != 0))
-    };
-    let engine = fs::read_to_string(ppe_path)
-        .ok()
-        .and_then(|raw| crate::platform::openwrt::ppe_config::parse_ppe_engine_config(&raw));
-    let attached = engine.map(|cfg| cfg.attached);
-    status.offload.routed_enabled = enabled(mask_path);
-    status.offload.bridge_enabled = enabled(bridge_path);
-    status.offload.enabled = match (status.offload.routed_enabled, status.offload.bridge_enabled) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
-    };
-    status.offload.engine_attached = attached;
-    status.offload.engine_path = engine.and_then(|cfg| cfg.path);
-    for (field, value, path) in [
-        (
-            "offload_routed_enabled",
-            status.offload.routed_enabled,
-            mask_path,
-        ),
-        (
-            "offload_bridge_enabled",
-            status.offload.bridge_enabled,
-            bridge_path,
-        ),
-        ("offload_engine_attached", attached, ppe_path),
-    ] {
-        let evidence = match value {
-            Some(value) => MeasurementEvidence::observed(
-                path.display().to_string(),
-                "boolean",
-                value.to_string(),
-            ),
-            None => MeasurementEvidence::unavailable(
-                path.display().to_string(),
-                "boolean",
-                "unreadable_or_invalid_offload_state",
-            ),
-        };
-        status.measurements.insert(field.into(), evidence);
-    }
-    status.offload.forwarding_verified = None;
-    status.measurements.insert(
-        "offload_forwarding_proof".into(),
-        MeasurementEvidence::unavailable(
-            "per-flow PPE hardware hit evidence",
-            "forwarding_proof",
-            "not_verified; policy_and_global_engine_state_do_not_prove_per_onu_hardware_forwarding",
-        ),
-    );
 }
 
 fn rate(current: Option<u64>, previous: Option<u64>, elapsed: Duration) -> Option<f64> {
@@ -453,19 +387,21 @@ mod tests {
 
     #[test]
     fn offload_policy_and_attachment_are_not_hardware_hit_proof() {
+        use crate::platform::openwrt::ppe_config::collect_direction_offload;
+
         let root = std::env::temp_dir().join(format!("network-offload-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        let mask = root.join("mask");
-        let bridge = root.join("bridge");
-        fs::write(&bridge, "0\n").unwrap();
+        let directions = root.join("fttr_offload_directions");
         let ppe = root.join("ppe");
         let mut status = collect(&root, 1, "test");
-        collect_offload(&mut status, 1, &mask, &bridge, &ppe);
+        collect_direction_offload(&mut status, &directions, &ppe);
         assert_eq!(status.offload.enabled, None);
         assert_eq!(status.offload.engine_attached, None);
-        fs::write(&mask, "2\n").unwrap();
+        fs::write(&directions, "3\n").unwrap();
         fs::write(&ppe, "npu_attached: 1\nppe0_flow_cfg: ffffffff\n").unwrap();
-        collect_offload(&mut status, 1, &mask, &bridge, &ppe);
+        collect_direction_offload(&mut status, &directions, &ppe);
+        assert_eq!(status.offload.routed_enabled, Some(true));
+        assert_eq!(status.offload.bridge_enabled, Some(false));
         assert_eq!(status.offload.enabled, Some(true));
         assert_eq!(status.offload.engine_attached, Some(true));
         assert_eq!(
@@ -476,23 +412,24 @@ mod tests {
         assert!(status.measurements["offload_forwarding_proof"]
             .reason
             .is_some());
-        collect_offload(&mut status, 2, &mask, &bridge, &ppe);
-        assert_eq!(status.offload.enabled, Some(false));
-        fs::write(&bridge, "4\n").unwrap();
-        collect_offload(&mut status, 2, &mask, &bridge, &ppe);
+        fs::write(&directions, "4\n").unwrap();
+        collect_direction_offload(&mut status, &directions, &ppe);
         assert_eq!(status.offload.routed_enabled, Some(false));
         assert_eq!(status.offload.bridge_enabled, Some(true));
         assert_eq!(status.offload.enabled, Some(true));
-        collect_offload(&mut status, 16, &mask, &bridge, &ppe);
-        assert_eq!(status.offload.enabled, None);
-        fs::write(&mask, "65536\n").unwrap();
+        fs::write(&directions, "0\n").unwrap();
+        collect_direction_offload(&mut status, &directions, &ppe);
+        assert_eq!(status.offload.routed_enabled, Some(false));
+        assert_eq!(status.offload.bridge_enabled, Some(false));
+        assert_eq!(status.offload.enabled, Some(false));
+        fs::write(&directions, "8\n").unwrap();
         fs::write(&ppe, "npu_attached: invalid\n").unwrap();
-        collect_offload(&mut status, 1, &mask, &bridge, &ppe);
+        collect_direction_offload(&mut status, &directions, &ppe);
         assert_eq!(status.offload.enabled, None);
         assert_eq!(status.offload.engine_attached, None);
         assert_eq!(status.offload.engine_path, None);
         fs::write(&ppe, "npu_attached: 0\nppe_initialized: 1\n").unwrap();
-        collect_offload(&mut status, 1, &mask, &bridge, &ppe);
+        collect_direction_offload(&mut status, &directions, &ppe);
         assert_eq!(status.offload.engine_attached, Some(true));
         assert_eq!(
             status.offload.engine_path,

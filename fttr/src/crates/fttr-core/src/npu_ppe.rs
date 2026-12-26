@@ -1,4 +1,4 @@
-//! Airoha PPE observations shared across HM2004-DU (PortMask) and AN4475-G2 (DirectionOnly).
+//! Airoha PPE observations shared across HM2004-DU and AN4475-G2 (DirectionOnly).
 use fttr_api::{NpuAdmissionModel, NpuStatus, PpeFlowEntry};
 use std::{fs, path::Path};
 
@@ -255,68 +255,7 @@ fn discover_live_bridge_ports(net_path: &Path, bridge: &str, count: usize) -> Ve
     ports
 }
 
-/// Collect hardware NPU and offload status for `PortMask` platforms (H3C HM2004-DU).
-pub fn status_from(
-    config_path: &Path,
-    ppe_debug_path: &Path,
-    module_params_path: &Path,
-) -> NpuStatus {
-    let mut status = new_status(NpuAdmissionModel::PortMask);
-
-    populate_uci_config(&mut status, config_path);
-    let flow_stats_enabled = populate_ppe_config(&mut status, ppe_debug_path);
-
-    if let Ok(val) = fs::read_to_string(module_params_path.join("bridge_offload_mask")) {
-        if let Ok(mask) = val.trim().parse::<u16>() {
-            status.bridge_offload_mask = mask;
-            status.mask_valid = true;
-        }
-    }
-    if !status.mask_valid {
-        status
-            .errors
-            .push("bridge_offload_mask: read or parse failed".into());
-    }
-
-    if let Ok(val) = fs::read_to_string(module_params_path.join("routed_offload_mask")) {
-        if let Ok(mask) = val.trim().parse::<u16>() {
-            status.routed_offload_mask = mask;
-            status.routed_mask_valid = true;
-        }
-    }
-    if !status.routed_mask_valid {
-        status
-            .errors
-            .push("routed_offload_mask: read or parse failed".into());
-    }
-    let mut mask = 0;
-    if (status.wan_upstream || status.wan_downstream) && status.routed_mask_valid {
-        mask |= status.routed_offload_mask;
-    }
-    if status.onu_bridge && status.mask_valid {
-        mask |= status.bridge_offload_mask;
-    }
-    for i in 0..16 {
-        if mask & (1 << i) != 0 {
-            status.active_ports.push(format!("fttr{}", i + 1));
-        }
-    }
-
-    if let Ok(val) = fs::read_to_string(module_params_path.join("bridge_offload_debug")) {
-        status.bridge_offload_debug = val.trim().eq_ignore_ascii_case("y") || val.trim() == "1";
-        status.debug_valid = matches!(val.trim(), "Y" | "y" | "N" | "n" | "0" | "1");
-    }
-    if !status.debug_valid {
-        status
-            .errors
-            .push("bridge_offload_debug: read or parse failed".into());
-    }
-
-    populate_ppe_flows(&mut status, ppe_debug_path, flow_stats_enabled);
-    status
-}
-
-/// Collect hardware NPU and offload status for `DirectionOnly` platforms (FiberHome AN4475-G2).
+/// Collect hardware NPU and offload status using `fttr_offload_directions`.
 pub fn status_from_direction_only(
     config_path: &Path,
     ppe_debug_path: &Path,
@@ -362,17 +301,6 @@ pub fn status_from_direction_only(
     status
 }
 
-pub fn populate_optional_direction_mask(status: &mut NpuStatus, airoha_params_path: &Path) {
-    if let Ok(val) = fs::read_to_string(airoha_params_path.join("fttr_offload_directions")) {
-        if let Ok(mask) = val.trim().parse::<u8>() {
-            if mask <= 7 {
-                status.direction_mask = mask;
-                status.direction_mask_valid = true;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,7 +333,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         fs::write(dir.join("config"), "npu_attached: 1\n").unwrap();
-        let mut legacy = new_status(NpuAdmissionModel::PortMask);
+        let mut legacy = new_status(NpuAdmissionModel::DirectionOnly);
         assert_eq!(populate_ppe_config(&mut legacy, &dir), None);
         assert!(legacy.engine_valid && legacy.engine_attached);
         assert_eq!(
@@ -452,81 +380,15 @@ mod tests {
         assert_eq!(large.packets_exact, "9007199254740993");
         assert_eq!(large.bytes_exact, "18446744073709551615");
         let absent = Path::new("/nonexistent-fttr-npu-status-test");
-        let status = status_from(absent, absent, absent);
-        assert!(!status.config_valid && !status.engine_valid && !status.mask_valid);
+        let status = status_from_direction_only(absent, absent, absent, absent, 16);
+        assert!(!status.config_valid && !status.engine_valid && !status.direction_mask_valid);
         assert!(!status.flows_valid && !status.entries_valid && !status.counters_valid);
         assert!(!status.hooks_valid && !status.fw4_hooks_ready);
         assert!(!status.errors.is_empty());
     }
 
     #[test]
-    fn status_from_aggregates_ppe_and_config() {
-        let dir = std::env::temp_dir().join(format!("fttr-npu-status-{}", std::process::id()));
-        let cfg_path = dir.join("fttr");
-        let ppe_dir = dir.join("ppe");
-        let mod_dir = dir.join("params");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&ppe_dir).unwrap();
-        fs::create_dir_all(&mod_dir).unwrap();
-
-        fs::write(
-            &cfg_path,
-            "config offload 'offload'\n option enabled '1'\n option bridge 'br-lan'\n",
-        )
-        .unwrap();
-        fs::write(ppe_dir.join("config"), "npu_attached: 1\n").unwrap();
-        fs::write(
-            ppe_dir.join("entries"),
-            "00001 UNB L2B eth=a->b\n00002 BND IPv4 5T orig=a->b\n00003 FIN IPv4 5T orig=b->a\n",
-        )
-        .unwrap();
-        fs::write(
-            ppe_dir.join("bind"),
-            "003b0 BND IPv4 5T orig=192.168.1.1:1->192.168.1.2:2 packets=10 bytes=1000\n003b1 BND IPv4 5T orig=192.168.1.2:2->192.168.1.1:1 packets=20 bytes=2000\n",
-        )
-        .unwrap();
-        fs::write(mod_dir.join("bridge_offload_mask"), "14\n").unwrap();
-        fs::write(mod_dir.join("routed_offload_mask"), "0\n").unwrap();
-        fs::write(mod_dir.join("bridge_offload_debug"), "Y\n").unwrap();
-
-        let s = status_from(&cfg_path, &ppe_dir, &mod_dir);
-        assert!(s.supported);
-        assert_eq!(s.admission_model, Some(NpuAdmissionModel::PortMask));
-        assert!(s.engine_attached);
-        assert_eq!(s.engine_path, Some(fttr_api::NpuEnginePath::NpuAttached));
-        assert!(s.bridge_offload_enabled);
-        assert_eq!(s.bridge_offload_mask, 14);
-        assert_eq!(s.active_ports, vec!["fttr2", "fttr3", "fttr4"]);
-        assert!(s.bridge_offload_debug);
-        assert_eq!(s.total_entries, 3);
-        assert_eq!(s.bound_entries, 2);
-        assert_eq!(s.total_packets, 30);
-        assert_eq!(s.total_bytes, 3000);
-        assert!(
-            s.config_valid
-                && s.engine_valid
-                && s.mask_valid
-                && s.flows_valid
-                && s.entries_valid
-                && s.counters_valid
-        );
-
-        fs::write(
-            &cfg_path,
-            "config offload 'offload'\n\toption enabled '0'\n\toption bridge 'br-fttr'\n\toption wan_upstream '1'\n\toption wan_downstream '1'\n\toption onu_bridge '0'\n",
-        )
-        .unwrap();
-        fs::write(mod_dir.join("routed_offload_mask"), "9\n").unwrap();
-        let s2 = status_from(&cfg_path, &ppe_dir, &mod_dir);
-        assert!(!s2.bridge_offload_enabled);
-        assert_eq!(s2.bridge, "br-fttr");
-        assert!(s2.wan_upstream && s2.wan_downstream && !s2.onu_bridge);
-        assert_eq!(s2.active_ports, vec!["fttr1", "fttr4"]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn status_from_direction_only_reports_truthful_an4475_state() {
+    fn status_from_direction_only_reports_truthful_state() {
         let dir = std::env::temp_dir().join(format!("fttr-npu-dir-only-{}", std::process::id()));
         let cfg_path = dir.join("fttr");
         let ppe_dir = dir.join("ppe");

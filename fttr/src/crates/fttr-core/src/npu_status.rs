@@ -1,24 +1,15 @@
 //! Synchronous NPU status collection, independent of daemon scheduling.
 use crate::{command, npu_hooks, npu_ppe as ppe};
-use fttr_api::{NpuAdmissionModel, NpuStatus};
+use fttr_api::NpuStatus;
 use std::{io, path::Path, time::Duration};
 
-fn check_hooks(status: &NpuStatus, model: NpuAdmissionModel) -> io::Result<bool> {
+fn check_hooks(status: &NpuStatus) -> io::Result<bool> {
     let routed = status.wan_upstream || status.wan_downstream;
     let bridge = status.onu_bridge;
     let mut all_ready = true;
     if routed {
-        match model {
-            NpuAdmissionModel::PortMask => {
-                if !status.routed_mask_valid {
-                    return Err(io::Error::other("routed port mask unavailable"));
-                }
-            }
-            NpuAdmissionModel::DirectionOnly => {
-                if !status.direction_mask_valid {
-                    return Err(io::Error::other("FTTR direction mask unavailable"));
-                }
-            }
+        if !status.direction_mask_valid {
+            return Err(io::Error::other("FTTR direction mask unavailable"));
         }
         let json = command::run_sync(
             "nft",
@@ -45,17 +36,8 @@ fn check_hooks(status: &NpuStatus, model: NpuAdmissionModel) -> io::Result<bool>
         }
     }
     if bridge {
-        match model {
-            NpuAdmissionModel::PortMask => {
-                if !status.mask_valid {
-                    return Err(io::Error::other("bridge port mask unavailable"));
-                }
-            }
-            NpuAdmissionModel::DirectionOnly => {
-                if !status.direction_mask_valid {
-                    return Err(io::Error::other("FTTR direction mask unavailable"));
-                }
-            }
+        if !status.direction_mask_valid {
+            return Err(io::Error::other("FTTR direction mask unavailable"));
         }
         let json = command::run_sync(
             "nft",
@@ -89,30 +71,16 @@ fn check_hooks(status: &NpuStatus, model: NpuAdmissionModel) -> io::Result<bool>
     Ok(all_ready)
 }
 
-pub fn status_for_model(model: NpuAdmissionModel, onu_port_count: usize) -> NpuStatus {
-    let mut status = match model {
-        NpuAdmissionModel::PortMask => {
-            let mut status = ppe::status_from(
-                Path::new("/etc/config/fttr"),
-                Path::new("/sys/kernel/debug/ppe"),
-                Path::new("/sys/module/h3c_fmcs/parameters"),
-            );
-            ppe::populate_optional_direction_mask(
-                &mut status,
-                Path::new("/sys/module/airoha_eth/parameters"),
-            );
-            status
-        }
-        NpuAdmissionModel::DirectionOnly => ppe::status_from_direction_only(
-            Path::new("/etc/config/fttr"),
-            Path::new("/sys/kernel/debug/ppe"),
-            Path::new("/sys/module/airoha_eth/parameters"),
-            Path::new("/sys/class/net"),
-            onu_port_count,
-        ),
-    };
+pub fn status(onu_port_count: usize) -> NpuStatus {
+    let mut status = ppe::status_from_direction_only(
+        Path::new("/etc/config/fttr"),
+        Path::new("/sys/kernel/debug/ppe"),
+        Path::new("/sys/module/airoha_eth/parameters"),
+        Path::new("/sys/class/net"),
+        onu_port_count,
+    );
 
-    match check_hooks(&status, model) {
+    match check_hooks(&status) {
         Ok(ready) => {
             status.hooks_valid = true;
             status.fw4_hooks_ready = ready;

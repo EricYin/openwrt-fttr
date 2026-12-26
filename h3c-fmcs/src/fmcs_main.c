@@ -204,7 +204,7 @@ static long fmcs_dev_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	if (!priv)
 		return -ENODEV;
 
-	if (cmd != FMCS_IOC_GET_FPGA_STATUS && cmd != FMCS_IOC_SET_CARRIER &&
+	if (cmd != FMCS_IOC_GET_FPGA_STATUS &&
 	    cmd != FMCS_IOC_FPGA_BEGIN && cmd != FMCS_IOC_FPGA_WRITE &&
 	    cmd != FMCS_IOC_FPGA_FINISH && cmd != FMCS_IOC_FPGA_ABORT) {
 		int st = atomic_read(&priv->fpga_status);
@@ -331,15 +331,6 @@ static long fmcs_dev_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case FMCS_IOC_FPGA_ABORT:
 		ret = fmcs_fpga_stream_abort(priv, file);
 		break;
-	case FMCS_IOC_SET_CARRIER: {
-		struct fmcs_carrier_req req;
-		if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
-			ret = -EFAULT;
-			break;
-		}
-		ret = fmcs_fttr_set_carrier(priv, req.port, !!req.carrier);
-		break;
-	}
 	default:
 		ret = -EINVAL;
 		break;

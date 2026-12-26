@@ -169,7 +169,7 @@ fn handle_offload(args: &[String]) {
                 )
             ))]
             let status = offload_platform()
-                .map(|(model, count)| fttr_core::npu_status::status_for_model(model, count))
+                .map(|(_, count)| fttr_core::npu_status::status(count))
                 .unwrap_or_default();
             #[cfg(not(all(
                 feature = "npu",
@@ -207,64 +207,40 @@ fn handle_offload(args: &[String]) {
                 } else {
                     status.active_ports.join(", ")
                 };
-                if status.admission_model == Some(fttr_api::NpuAdmissionModel::DirectionOnly) {
-                    let mask = status.direction_mask;
-                    let dirs: Vec<_> = [
-                        (1, "ONU -> external"),
-                        (2, "external -> ONU"),
-                        (4, "ONU -> ONU"),
-                    ]
-                    .into_iter()
-                    .filter_map(|(bit, name)| (mask & bit != 0).then_some(name))
-                    .collect();
-                    let dir = offload_reading(
-                        format!(
-                            "0x{mask:x} ({})",
-                            if dirs.is_empty() {
-                                "none".into()
-                            } else {
-                                dirs.join(", ")
-                            }
-                        ),
-                        status.direction_mask_valid,
-                    );
-                    println!(
-                        "    Bridge: {} | Direction mask: {} | Eligible ports: {}",
-                        offload_reading(&status.bridge, status.config_valid),
-                        dir,
-                        offload_reading(
-                            &active_ports,
-                            status.direction_mask_valid && status.config_valid
-                        )
-                    );
-                    println!(
-                        "    PPE debug: {} | Hooks ready: {}",
-                        flag(status.bridge_offload_debug, status.debug_valid),
-                        flag(status.fw4_hooks_ready, status.hooks_valid)
-                    );
-                } else {
-                    println!(
-                        "    Bridge: {} | Mask: {} | Active ports: {}",
-                        offload_reading(&status.bridge, status.config_valid),
-                        offload_reading(
-                            format!("0x{:04x}", status.bridge_offload_mask),
-                            status.mask_valid
-                        ),
-                        offload_reading(
-                            &active_ports,
-                            status.mask_valid || status.routed_mask_valid
-                        )
-                    );
-                    println!(
-                        "    Routed mask: {} | Driver debug: {} | Hooks ready: {}",
-                        offload_reading(
-                            format!("0x{:04x}", status.routed_offload_mask),
-                            status.routed_mask_valid
-                        ),
-                        flag(status.bridge_offload_debug, status.debug_valid),
-                        flag(status.fw4_hooks_ready, status.hooks_valid)
-                    );
-                }
+                let mask = status.direction_mask;
+                let dirs: Vec<_> = [
+                    (1, "ONU -> external"),
+                    (2, "external -> ONU"),
+                    (4, "ONU -> ONU"),
+                ]
+                .into_iter()
+                .filter_map(|(bit, name)| (mask & bit != 0).then_some(name))
+                .collect();
+                let dir = offload_reading(
+                    format!(
+                        "0x{mask:x} ({})",
+                        if dirs.is_empty() {
+                            "none".into()
+                        } else {
+                            dirs.join(", ")
+                        }
+                    ),
+                    status.direction_mask_valid,
+                );
+                println!(
+                    "    Bridge: {} | Direction mask: {} | Eligible ports: {}",
+                    offload_reading(&status.bridge, status.config_valid),
+                    dir,
+                    offload_reading(
+                        &active_ports,
+                        status.direction_mask_valid && status.config_valid
+                    )
+                );
+                println!(
+                    "    PPE debug: {} | Hooks ready: {}",
+                    flag(status.bridge_offload_debug, status.debug_valid),
+                    flag(status.fw4_hooks_ready, status.hooks_valid)
+                );
                 println!(
                     "    FOE entries: total {} | bound {}",
                     offload_reading(status.total_entries, status.entries_valid),
@@ -334,9 +310,7 @@ fn handle_offload(args: &[String]) {
                         "selected platform has no NPU implementation",
                     )
                 })
-                .and_then(|(model, _)| {
-                    fttr_core::npu_settings::set(model, enabled, bridge, None, None, None)
-                });
+                .and_then(|_| fttr_core::npu_settings::set(enabled, bridge, None, None, None));
             #[cfg(not(all(
                 feature = "npu",
                 any(

@@ -1,6 +1,5 @@
-//! Platform-aware Airoha NPU/PPE admission and fw4 hook reconciliation.
+//! Unified Airoha NPU/PPE direction admission and fw4 hook reconciliation.
 use super::command;
-use fttr_api::NpuAdmissionModel;
 use std::{
     fs, io,
     path::Path,
@@ -8,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use fttr_core::npu_admission::{Admission, DIRECTIONS, MASK};
+pub use fttr_core::npu_admission::{Admission, DIRECTIONS};
 pub const NET: &str = "/sys/class/net";
 pub const POLL_FAST: Duration = Duration::from_secs(2);
 pub const POLL_STEADY: Duration = Duration::from_secs(10);
@@ -20,18 +19,8 @@ pub struct Topology {
     pub routed: bool,
     pub onu_bridge: bool,
     pub direction_mask: u8,
-    pub mask: u16,
     // Includes ifindex, MTU, MAC and learning: even same-mask changes must drain.
     pub ports: Vec<(String, Vec<String>)>,
-}
-
-impl Topology {
-    pub fn target_token(&self, model: NpuAdmissionModel) -> u16 {
-        match model {
-            NpuAdmissionModel::PortMask => self.mask,
-            NpuAdmissionModel::DirectionOnly => u16::from(self.direction_mask),
-        }
-    }
 }
 
 pub(crate) fn text(path: impl AsRef<Path>) -> io::Result<String> {
@@ -100,15 +89,11 @@ impl Policy {
     }
 }
 
-pub fn topology(policy: &Policy, net: &Path, mask: &Path) -> io::Result<Topology> {
-    topology_for_model(NpuAdmissionModel::PortMask, policy, net, mask)
-}
-
-pub fn topology_for_model(
-    model: NpuAdmissionModel,
+pub fn topology_for_ports(
     policy: &Policy,
     net: &Path,
-    gate_path: &Path,
+    directions_path: &Path,
+    max_port: usize,
 ) -> io::Result<Topology> {
     let bridge = policy.bridge.as_str();
     let requested_directions = policy.directions();
@@ -117,7 +102,6 @@ pub fn topology_for_model(
         routed: requested_directions & 3 != 0,
         onu_bridge: requested_directions & 4 != 0,
         direction_mask: 0,
-        mask: 0,
         ports: Vec::new(),
     };
     let valid_bridge = !bridge.is_empty()
@@ -128,14 +112,7 @@ pub fn topology_for_model(
     if !valid_bridge || requested_directions == 0 || !policy.firewall_offload {
         return Ok(topology);
     }
-    let gate_ready = match model {
-        NpuAdmissionModel::PortMask => {
-            (!topology.routed || gate_path.with_file_name("routed_offload_mask").exists())
-                && (!topology.onu_bridge || gate_path.exists())
-        }
-        NpuAdmissionModel::DirectionOnly => gate_path.exists(),
-    };
-    if !gate_ready
+    if !directions_path.exists()
         || text(net.join("fttr0/carrier")).ok().as_deref() != Some("1")
         || text(net.join(bridge).join("bridge/vlan_filtering"))
             .ok()
@@ -144,10 +121,6 @@ pub fn topology_for_model(
     {
         return Ok(topology);
     }
-    let max_port = match model {
-        NpuAdmissionModel::PortMask => 16,
-        NpuAdmissionModel::DirectionOnly => 128,
-    };
     for port in 1..=max_port {
         let name = format!("fttr{port}");
         let path = net.join(&name);
@@ -162,15 +135,9 @@ pub fn topology_for_model(
             .iter()
             .map(|field| text(path.join(field)))
             .collect::<io::Result<Vec<_>>>()?;
-        if port <= 16 {
-            topology.mask |= 1 << (port - 1);
-        }
         topology.ports.push((name, identity));
     }
-    if topology.ports.is_empty() {
-        topology.mask = 0;
-        topology.direction_mask = 0;
-    } else {
+    if !topology.ports.is_empty() {
         let mut effective = 0u8;
         if topology.routed {
             effective |= requested_directions & 3;
@@ -212,17 +179,8 @@ fn policy_files(config: &Path, delta: &Path) -> io::Result<Vec<Option<Vec<u8>>>>
 
 impl Reconciler {
     /// Two unchanged observations after withdrawal, also on kernel invalidation.
-    pub fn observe(&mut self, topology: Topology, current: u16) -> bool {
-        self.observe_for_model(NpuAdmissionModel::PortMask, topology, current)
-    }
-
-    pub fn observe_for_model(
-        &mut self,
-        model: NpuAdmissionModel,
-        topology: Topology,
-        current: u16,
-    ) -> bool {
-        let target = topology.target_token(model);
+    pub fn observe(&mut self, topology: Topology, current: u8) -> bool {
+        let target = topology.direction_mask;
         if self.last.as_ref() != Some(&topology) || (self.armed && current != target) {
             self.last = Some(topology);
             self.stable = 0;
@@ -231,18 +189,17 @@ impl Reconciler {
             return false;
         }
         self.stable = self.stable.saturating_add(1);
-        self.last.as_ref().unwrap().target_token(model) != 0 && self.stable >= 2
+        self.last.as_ref().unwrap().direction_mask != 0 && self.stable >= 2
     }
 
     fn can_skip(
         &self,
-        model: NpuAdmissionModel,
         topology: &Topology,
-        current: u16,
+        current: u8,
         files: &[Option<Vec<u8>>],
         now: Instant,
     ) -> bool {
-        let target = topology.target_token(model);
+        let target = topology.direction_mask;
         self.armed
             && current != 0
             && current == target
@@ -254,21 +211,6 @@ impl Reconciler {
 }
 
 pub use fttr_core::npu_hooks::{hooks_ready, routed_hooks_ready, text_offload_flag};
-
-fn current_token(adm: &Admission, routed: bool, onu_bridge: bool) -> io::Result<u16> {
-    match adm.model {
-        NpuAdmissionModel::DirectionOnly => Ok(u16::from(adm.current_directions()?)),
-        NpuAdmissionModel::PortMask => {
-            let r = if routed { adm.current_mode(true)? } else { 0 };
-            let b = if onu_bridge {
-                adm.current_mode(false)?
-            } else {
-                0
-            };
-            Ok(r | b)
-        }
-    }
-}
 
 async fn check_nft_flowtables(topology: &Topology) -> bool {
     let mut ready = true;
@@ -348,50 +290,25 @@ async fn check_nft_flowtables(topology: &Topology) -> bool {
     ready
 }
 
-/// Reconcile NPU admission state for either `PortMask` (HM2004-DU) or `DirectionOnly` (AN4475-G2).
+/// Reconcile NPU direction admission state for FTTR VLAN bridge/routed platforms.
 pub async fn reconcile(
     admission: &Mutex<Admission>,
     state: &mut Reconciler,
+    max_port: usize,
 ) -> io::Result<Duration> {
     let net = Path::new(NET);
-    let (model, gate_path) = {
-        let adm = admission.lock().unwrap();
-        let gate = match adm.model {
-            NpuAdmissionModel::PortMask => adm.path.clone(),
-            NpuAdmissionModel::DirectionOnly => adm.directions_path.clone(),
-        };
-        (adm.model, gate)
-    };
-    let cached_routed = state
-        .cache
-        .as_ref()
-        .is_some_and(|cache| cache.policy.directions() & 3 != 0);
-    let cached_bridge = state
-        .cache
-        .as_ref()
-        .is_some_and(|cache| cache.policy.directions() & 4 != 0);
-    let current_mask = {
-        let adm = admission.lock().unwrap();
-        current_token(&adm, cached_routed, cached_bridge)?
-    };
+    let directions_path = admission.lock().unwrap().directions_path.clone();
+    let current_mask = admission.lock().unwrap().current_directions()?;
     let files = policy_files(Path::new("/etc/config"), Path::new("/tmp/.uci"))?;
 
     if let Some(cache) = &state.cache {
-        if model == NpuAdmissionModel::PortMask {
-            let policy_dirs = if cache.files == files {
-                cache.policy.directions()
-            } else {
-                0
-            };
-            admission.lock().unwrap().set_directions(policy_dirs)?;
-        }
-        let live = topology_for_model(model, &cache.policy, net, &gate_path)?;
-        if state.can_skip(model, &live, current_mask, &files, Instant::now()) {
+        let live = topology_for_ports(&cache.policy, net, &directions_path, max_port)?;
+        if state.can_skip(&live, current_mask, &files, Instant::now()) {
             return Ok(POLL_STEADY);
         }
         if state.armed
             && (state.last.as_ref() != Some(&live)
-                || current_mask != live.target_token(model)
+                || current_mask != live.direction_mask
                 || cache.files != files)
         {
             admission.lock().unwrap().withdraw()?;
@@ -404,17 +321,7 @@ pub async fn reconcile(
         *state = Reconciler::default();
         return Ok(POLL_FAST);
     }
-    let topology = topology_for_model(model, &policy, net, &gate_path)?;
-    if model == NpuAdmissionModel::PortMask {
-        let mut adm = admission.lock().unwrap();
-        if !topology.routed {
-            adm.set_routed(0)?;
-        }
-        if !topology.onu_bridge {
-            adm.set(0)?;
-        }
-        adm.set_directions(policy.directions())?;
-    }
+    let topology = topology_for_ports(&policy, net, &directions_path, max_port)?;
     let verified = state
         .cache
         .as_ref()
@@ -425,43 +332,16 @@ pub async fn reconcile(
         files,
         verified,
     });
-    let current = {
-        let adm = admission.lock().unwrap();
-        current_token(&adm, topology.routed, topology.onu_bridge)?
-    };
+    let current = admission.lock().unwrap().current_directions()?;
 
-    if !state.observe_for_model(model, topology.clone(), current) {
-        let mut adm = admission.lock().unwrap();
-        match model {
-            NpuAdmissionModel::DirectionOnly => adm.withdraw()?,
-            NpuAdmissionModel::PortMask => {
-                if topology.routed {
-                    adm.set_routed(0)?;
-                }
-                if topology.onu_bridge {
-                    adm.set(0)?;
-                }
-            }
-        }
+    if !state.observe(topology.clone(), current) {
+        admission.lock().unwrap().withdraw()?;
         return Ok(POLL_FAST);
     }
 
     let topology = state.last.as_ref().unwrap();
     if !check_nft_flowtables(topology).await {
-        {
-            let mut adm = admission.lock().unwrap();
-            match model {
-                NpuAdmissionModel::DirectionOnly => adm.withdraw()?,
-                NpuAdmissionModel::PortMask => {
-                    if topology.routed {
-                        adm.set_routed(0)?;
-                    }
-                    if topology.onu_bridge {
-                        adm.set(0)?;
-                    }
-                }
-            }
-        }
+        admission.lock().unwrap().withdraw()?;
         state.armed = false;
         if !state.reload_requested {
             state.reload_requested = true;
@@ -478,12 +358,9 @@ pub async fn reconcile(
 
     state.reload_requested = false;
     let cache = state.cache.as_ref().unwrap();
-    let current_check = {
-        let adm = admission.lock().unwrap();
-        current_token(&adm, topology.routed, topology.onu_bridge)?
-    };
+    let current_check = admission.lock().unwrap().current_directions()?;
     if policy_files(Path::new("/etc/config"), Path::new("/tmp/.uci"))? != cache.files
-        || topology_for_model(model, &cache.policy, net, &gate_path)? != *topology
+        || topology_for_ports(&cache.policy, net, &directions_path, max_port)? != *topology
         || current_check != current
     {
         admission.lock().unwrap().withdraw()?;
@@ -492,22 +369,10 @@ pub async fn reconcile(
         state.stable = 0;
         return Ok(POLL_FAST);
     }
-    {
-        let mut adm = admission.lock().unwrap();
-        match model {
-            NpuAdmissionModel::DirectionOnly => {
-                adm.set_directions(topology.direction_mask)?;
-            }
-            NpuAdmissionModel::PortMask => {
-                if topology.routed {
-                    adm.set_routed(topology.mask)?;
-                }
-                if topology.onu_bridge && !topology.ports.is_empty() {
-                    adm.set(topology.mask)?;
-                }
-            }
-        }
-    }
+    admission
+        .lock()
+        .unwrap()
+        .set_directions(topology.direction_mask)?;
     state.armed = true;
     state.cache.as_mut().unwrap().verified = Instant::now();
     Ok(POLL_STEADY)
@@ -522,7 +387,9 @@ mod tests {
         let mut policy = Policy::default();
         assert_eq!(policy.directions(), 4);
         policy.wan_upstream = true;
-        assert!(topology(&policy, Path::new("/unused"), Path::new("/unused")).is_ok());
+        assert!(
+            topology_for_ports(&policy, Path::new("/unused"), Path::new("/unused"), 16).is_ok()
+        );
         policy.onu_bridge = false;
         assert_eq!(policy.directions(), 1);
         policy.wan_downstream = true;
@@ -537,7 +404,6 @@ mod tests {
             routed: false,
             onu_bridge: true,
             direction_mask: 4,
-            mask: 3,
             ports: vec![
                 ("fttr1".into(), vec![identity.into()]),
                 ("fttr2".into(), vec![]),
@@ -546,49 +412,27 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_and_same_mask_identity_changes_require_settling() {
-        let mut state = Reconciler::default();
-        assert!(!state.observe(pair("old"), 0));
-        assert!(!state.observe(pair("old"), 0));
-        assert!(state.observe(pair("old"), 0));
-        state.armed = true;
-        assert!(!state.observe(pair("old"), 0));
-        assert!(!state.observe(pair("old"), 0));
-        assert!(state.observe(pair("old"), 0));
-        assert!(!state.observe(pair("new"), 3));
-        assert!(!state.observe(pair("new"), 0));
-        assert!(state.observe(pair("new"), 0));
-        let mut disabled = pair("new");
-        disabled.mask = 0;
-        assert!(!state.observe(disabled, 3));
-        state.armed = true;
-        state.last = Some(pair("old"));
-        assert!(!state.observe(pair("old"), 7));
-    }
-
-    #[test]
-    fn direction_only_reconciler_settles_and_detects_kernel_revocation() {
+    fn reconciler_settles_and_detects_kernel_revocation() {
         let mut state = Reconciler::default();
         let topo = Topology {
             bridge: "br-lan".into(),
             routed: true,
             onu_bridge: true,
             direction_mask: 7,
-            mask: 3,
             ports: vec![
                 ("fttr1".into(), vec!["11".into()]),
                 ("fttr2".into(), vec!["12".into()]),
             ],
         };
-        assert!(!state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo.clone(), 0));
-        assert!(!state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo.clone(), 0));
-        assert!(state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo.clone(), 0));
+        assert!(!state.observe(topo.clone(), 0));
+        assert!(!state.observe(topo.clone(), 0));
+        assert!(state.observe(topo.clone(), 0));
         state.armed = true;
-        assert!(!state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo.clone(), 0));
-        assert!(!state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo.clone(), 0));
-        assert!(state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo.clone(), 0));
+        assert!(!state.observe(topo.clone(), 0));
+        assert!(!state.observe(topo.clone(), 0));
+        assert!(state.observe(topo.clone(), 0));
         state.armed = true;
-        assert!(!state.observe_for_model(NpuAdmissionModel::DirectionOnly, topo, 3));
+        assert!(!state.observe(topo, 3));
     }
 
     #[test]
@@ -605,23 +449,16 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(state.can_skip(NpuAdmissionModel::PortMask, &pair("old"), 3, &files, now));
+        assert!(state.can_skip(&pair("old"), 4, &files, now));
         for mask in [0, 1, 7] {
-            assert!(!state.can_skip(NpuAdmissionModel::PortMask, &pair("old"), mask, &files, now));
+            assert!(!state.can_skip(&pair("old"), mask, &files, now));
         }
-        assert!(!state.can_skip(NpuAdmissionModel::PortMask, &pair("new"), 3, &files, now));
+        assert!(!state.can_skip(&pair("new"), 4, &files, now));
         let mut added = pair("old");
-        added.mask = 7;
         added.ports.push(("fttr3".into(), vec![]));
-        assert!(!state.can_skip(NpuAdmissionModel::PortMask, &added, 3, &files, now));
-        assert!(!state.can_skip(NpuAdmissionModel::PortMask, &pair("old"), 3, &[None], now));
-        assert!(!state.can_skip(
-            NpuAdmissionModel::PortMask,
-            &pair("old"),
-            3,
-            &files,
-            now + FULL_CHECK
-        ));
+        assert!(!state.can_skip(&added, 4, &files, now));
+        assert!(!state.can_skip(&pair("old"), 4, &[None], now));
+        assert!(!state.can_skip(&pair("old"), 4, &files, now + FULL_CHECK));
     }
 
     #[test]
@@ -697,10 +534,9 @@ mod tests {
     }
 
     #[test]
-    fn discovery_respects_policy_topology_and_direction_only_thresholds() {
+    fn discovery_respects_policy_topology_and_port_limits() {
         let root = std::env::temp_dir().join(format!("fttr-npu-topology-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let mask = root.join("mask");
         let directions = root.join("fttr_offload_directions");
         for (name, value) in [
             ("fttr0/carrier", "1"),
@@ -728,16 +564,7 @@ mod tests {
             #[cfg(not(unix))]
             let _ = fs::write(root.join(port).join("master"), "../br-lan");
         }
-        fs::write(&mask, "0").unwrap();
         fs::write(&directions, "0").unwrap();
-        let policy = Policy {
-            firewall_offload: true,
-            ..Default::default()
-        };
-        let discover = |policy: &Policy| topology(policy, &root, &mask).unwrap().mask;
-        assert_eq!(discover(&policy), 3);
-
-        // DirectionOnly: 2 ports with all directions requested => direction_mask 7.
         let all_policy = Policy {
             firewall_offload: true,
             wan_upstream: true,
@@ -745,17 +572,11 @@ mod tests {
             onu_bridge: true,
             ..Default::default()
         };
-        let d2 = topology_for_model(
-            NpuAdmissionModel::DirectionOnly,
-            &all_policy,
-            &root,
-            &directions,
-        )
-        .unwrap();
+        let d2 = topology_for_ports(&all_policy, &root, &directions, 16).unwrap();
         assert_eq!(d2.direction_mask, 7);
+        #[cfg(unix)]
+        assert_eq!(d2.ports.len(), 2);
 
-        // A high-numbered live port participates in direction-only admission,
-        // but never in the HM2004 16-bit hardware mask.
         for (field, value) in [
             ("carrier", "1"),
             ("brport/state", "3"),
@@ -772,100 +593,70 @@ mod tests {
         std::os::unix::fs::symlink("../br-lan", root.join("fttr128/master")).unwrap();
         #[cfg(unix)]
         {
-            let high = topology_for_model(
-                NpuAdmissionModel::DirectionOnly,
-                &all_policy,
-                &root,
-                &directions,
-            )
-            .unwrap();
+            let high = topology_for_ports(&all_policy, &root, &directions, 128).unwrap();
             assert!(high.ports.iter().any(|(name, _)| name == "fttr128"));
-            assert_eq!(high.mask, 3);
-            assert_eq!(topology(&policy, &root, &mask).unwrap().ports.len(), 2);
+            assert_eq!(
+                topology_for_ports(&all_policy, &root, &directions, 16)
+                    .unwrap()
+                    .ports
+                    .len(),
+                2
+            );
             fs::write(root.join("fttr128/brport/state"), "2").unwrap();
         }
 
         // A single forwarding port still permits both routed and bridge directions.
         fs::write(root.join("fttr2/brport/state"), "2").unwrap();
-        let d1 = topology_for_model(
-            NpuAdmissionModel::DirectionOnly,
-            &all_policy,
-            &root,
-            &directions,
-        )
-        .unwrap();
+        let d1 = topology_for_ports(&all_policy, &root, &directions, 16).unwrap();
         assert_eq!(d1.direction_mask, 7);
-        let bridge_only = topology_for_model(
-            NpuAdmissionModel::DirectionOnly,
-            &policy,
+        let bridge_only = topology_for_ports(
+            &Policy {
+                firewall_offload: true,
+                ..Default::default()
+            },
             &root,
             &directions,
+            16,
         )
         .unwrap();
         assert_eq!(bridge_only.direction_mask, 4);
         fs::write(root.join("fttr2/brport/state"), "3").unwrap();
 
-        let before = topology(&policy, &root, &mask).unwrap();
-        fs::write(root.join("fttr1/mtu"), "1400").unwrap();
-        let after = topology(&policy, &root, &mask).unwrap();
-        assert_eq!(before.mask, after.mask);
-        assert_ne!(before, after);
-        fs::write(root.join("fttr1/mtu"), "1500").unwrap();
+        #[cfg(unix)]
+        {
+            let before = topology_for_ports(&all_policy, &root, &directions, 16).unwrap();
+            fs::write(root.join("fttr1/mtu"), "1400").unwrap();
+            let after = topology_for_ports(&all_policy, &root, &directions, 16).unwrap();
+            assert_eq!(before.direction_mask, after.direction_mask);
+            assert_ne!(before, after);
+            fs::write(root.join("fttr1/mtu"), "1500").unwrap();
+        }
+        let discover = |policy: &Policy| {
+            topology_for_ports(policy, &root, &directions, 16)
+                .unwrap()
+                .direction_mask
+        };
         assert_eq!(
             discover(&Policy {
                 enabled: false,
-                ..policy.clone()
+                ..all_policy.clone()
             }),
             0
         );
         assert_eq!(
             discover(&Policy {
                 bridge: "../br-lan".into(),
-                ..policy.clone()
+                ..all_policy.clone()
             }),
             0
         );
         assert_eq!(discover(&Policy::default()), 0);
         fs::write(root.join("br-lan/bridge/vlan_filtering"), "1").unwrap();
-        assert_eq!(discover(&policy), 0);
+        assert_eq!(discover(&all_policy), 0);
         fs::write(root.join("br-lan/bridge/vlan_filtering"), "0").unwrap();
         fs::write(root.join("fttr0/carrier"), "0").unwrap();
-        assert_eq!(discover(&policy), 0);
-        let _ = fs::remove_dir_all(root);
-    }
+        assert_eq!(discover(&all_policy), 0);
 
-    #[test]
-    fn single_port_bridge_admission_is_admissible() {
-        let root = std::env::temp_dir().join(format!("fttr-npu-single-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let mask = root.join("mask");
-        let directions = root.join("fttr_offload_directions");
-        for (name, value) in [
-            ("fttr0/carrier", "1"),
-            ("br-lan/bridge/vlan_filtering", "0"),
-            ("fttr1/carrier", "1"),
-            ("fttr1/brport/state", "3"),
-            ("fttr1/brport/learning", "1"),
-            ("fttr1/ifindex", "11"),
-            ("fttr1/mtu", "1500"),
-            ("fttr1/address", "00:00:00:00:00:01"),
-        ] {
-            let path = root.join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, value).unwrap();
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("../br-lan", root.join("fttr1/master")).unwrap();
-        fs::write(&mask, "0").unwrap();
-        fs::write(&directions, "0").unwrap();
-        let policy = Policy {
-            firewall_offload: true,
-            ..Default::default()
-        };
-        let topo = topology(&policy, &root, &mask).unwrap();
-        assert_eq!(topo.mask, 1);
-        assert_eq!(topo.direction_mask, 4);
-        assert_eq!(topo.ports.len(), 1);
-        let _ = fs::remove_dir_all(root);
     }
 }
