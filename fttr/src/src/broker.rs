@@ -32,7 +32,7 @@ const MAX_PENDING_ARP_ADMISSIONS: usize = 8;
 const MAX_PENDING_ARP_PER_IP: usize = 2;
 const MAX_CONNECTIONS_PER_PEER_MAC: usize = 4;
 const MAX_CONNECTIONS_PER_PEER_IP: usize = 4;
-const MAX_ONBOARDING_CONNECTIONS_PER_ONU: usize = 2;
+const MAX_ONBOARDING_CONNECTIONS_PER_ONU: usize = 4;
 const MAX_LAN_CLIENT_ID_BYTES: usize = 64;
 const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const MAX_ONBOARDING_TELEMETRY_BYTES: usize = 512 * 1024;
@@ -83,14 +83,23 @@ fn configuration(addresses: &[SocketAddr]) -> rumqttd::Config {
             max_outgoing_packet_count: 16,
             max_segment_size: 4_194_304,
             max_segment_count: 2,
-            // Probes only need a few recent messages, not hours of history.
-            custom_segment: Some(HashMap::from([(
-                "/fttr/health/#".into(),
-                rumqttd::SegmentConfig {
-                    max_segment_size: 1024,
-                    max_segment_count: 2,
-                },
-            )])),
+            // Probes and unverified onboarding noop traffic only need tiny bounded rings.
+            custom_segment: Some(HashMap::from([
+                (
+                    "/fttr/health/#".into(),
+                    rumqttd::SegmentConfig {
+                        max_segment_size: 1024,
+                        max_segment_count: 2,
+                    },
+                ),
+                (
+                    "/fttr/subdev/unverified/#".into(),
+                    rumqttd::SegmentConfig {
+                        max_segment_size: 1024,
+                        max_segment_count: 2,
+                    },
+                ),
+            ])),
             ..Default::default()
         },
         v4: Some(
@@ -999,7 +1008,10 @@ fn sanitize_subscribe_packet(
         // subscription before telemetry verification completes. Rewrite those
         // filters to an isolated unrouted noop topic so SUBACK matches without
         // exposing broadcast commands or mesh inventory to an unverified peer.
-        if first_disallowed.is_none() && (has_legacy_main_devices || (has_allowed && has_cmd_all)) {
+        if first_disallowed.is_none()
+            && (has_legacy_main_devices || has_allowed)
+            && (!has_cmd_all || has_allowed)
+        {
             let isolated_noop = format!("/fttr/subdev/unverified/{bound_mac}/sub-noop");
             let mut new_body = Vec::with_capacity(body.len() + 32);
             new_body.extend_from_slice(&body[..2]);
@@ -1516,7 +1528,7 @@ async fn proxy_lan_connection(
                         client_limiter.log(
                             peer_addr,
                             "blocked",
-                            &format!("disallowed PUBLISH to '{topic}'"),
+                            &format!("disallowed PUBLISH to '{}'", sanitize_log_label(topic)),
                         );
                         break;
                     }
@@ -3651,5 +3663,13 @@ IP address       HW type     Flags       HW address            Mask     Device
         ]);
         let err = sanitize_subscribe_packet(&legacy_foreign, &candidate).unwrap_err();
         assert!(err.contains("/fttr/subdev/cmd/1A2B3C4DA222"), "{err}");
+
+        // Legacy main_devices bundled with cmd/all (no own-MAC filter) remains blocked.
+        let legacy_cmd_all = encode_sub_body(&[
+            ("lanhostmgr_ng/main_devices", 1),
+            ("/fttr/subdev/cmd/all", 0),
+        ]);
+        let err = sanitize_subscribe_packet(&legacy_cmd_all, &candidate).unwrap_err();
+        assert!(err.contains("/fttr/subdev/cmd/all"), "{err}");
     }
 }
