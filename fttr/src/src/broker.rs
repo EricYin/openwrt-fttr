@@ -938,68 +938,98 @@ fn rewrite_connect_client_id(
     )
 }
 
+fn sanitize_log_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars().take(64) {
+        if ch.is_ascii_graphic() || ch == ' ' {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    if raw.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+
 fn sanitize_subscribe_packet(
     body: &[u8],
     admission: &PeerAdmission,
-) -> Result<Option<Vec<u8>>, &'static str> {
+) -> Result<Option<Vec<u8>>, String> {
     if body.len() < 2 {
-        return Err("truncated SUBSCRIBE packet identifier");
+        return Err("truncated SUBSCRIBE packet identifier".into());
     }
     let mut pos = 2;
     let mut filters = Vec::new();
     let mut has_allowed = false;
     let mut has_cmd_all = false;
-    let mut has_other_disallowed = false;
+    let mut has_legacy_main_devices = false;
+    let mut first_disallowed: Option<&str> = None;
     while pos < body.len() {
-        let filter = read_mqtt_str(body, &mut pos)?;
+        let filter = read_mqtt_str(body, &mut pos).map_err(str::to_owned)?;
         if pos >= body.len() {
-            return Err("truncated SUBSCRIBE QoS byte");
+            return Err("truncated SUBSCRIBE QoS byte".into());
         }
         let qos = body[pos];
         if qos > 2 {
-            return Err("invalid SUBSCRIBE QoS");
+            return Err("invalid SUBSCRIBE QoS".into());
         }
         pos += 1;
         if lan_subscribe_allowed(filter, admission) {
             has_allowed = true;
         } else if filter == "/fttr/subdev/cmd/all" {
             has_cmd_all = true;
-        } else {
-            has_other_disallowed = true;
+        } else if filter == "lanhostmgr_ng/main_devices" {
+            has_legacy_main_devices = true;
+        } else if first_disallowed.is_none() {
+            first_disallowed = Some(filter);
         }
         filters.push((filter, qos));
     }
     if filters.is_empty() {
-        return Err("empty SUBSCRIBE payload");
+        return Err("empty SUBSCRIBE payload".into());
     }
-    if !has_cmd_all && !has_other_disallowed {
+    if !has_cmd_all && !has_legacy_main_devices && first_disallowed.is_none() {
         return Ok(None);
     }
     if let PeerAdmission::OnboardingCandidate { bound_mac, .. } = admission {
-        // Stock HL202 firmware batches `/fttr/subdev/cmd/all` with its own MAC
-        // topics in a single SUBSCRIBE frame. Rewrite `/fttr/subdev/cmd/all` to
-        // an isolated unrouted noop topic so SUBACK length matches without
-        // exposing broadcast commands to an unverified peer.
-        if !has_other_disallowed && has_allowed && has_cmd_all {
-            let isolated_noop = format!("/fttr/subdev/unverified/{bound_mac}/noop");
+        // Observed HL202 onboarding traffic may batch `/fttr/subdev/cmd/all`
+        // with its own MAC topics, or send a standalone `lanhostmgr_ng/main_devices`
+        // subscription before telemetry verification completes. Rewrite those
+        // filters to an isolated unrouted noop topic so SUBACK matches without
+        // exposing broadcast commands or mesh inventory to an unverified peer.
+        if first_disallowed.is_none() && (has_legacy_main_devices || (has_allowed && has_cmd_all)) {
+            let isolated_noop = format!("/fttr/subdev/unverified/{bound_mac}/sub-noop");
             let mut new_body = Vec::with_capacity(body.len() + 32);
             new_body.extend_from_slice(&body[..2]);
             for (filter, qos) in filters {
-                let target = if filter == "/fttr/subdev/cmd/all" {
-                    isolated_noop.as_str()
-                } else {
-                    filter
-                };
+                let target =
+                    if filter == "/fttr/subdev/cmd/all" || filter == "lanhostmgr_ng/main_devices" {
+                        isolated_noop.as_str()
+                    } else {
+                        filter
+                    };
                 let len = u16::try_from(target.len())
-                    .map_err(|_| "oversized isolated SUBSCRIBE topic")?;
+                    .map_err(|_| "oversized isolated SUBSCRIBE topic".to_owned())?;
                 new_body.extend_from_slice(&len.to_be_bytes());
                 new_body.extend_from_slice(target.as_bytes());
                 new_body.push(qos);
             }
-            return encode_mqtt_frame(0x82, &new_body).map(Some);
+            return encode_mqtt_frame(0x82, &new_body)
+                .map(Some)
+                .map_err(str::to_owned);
         }
     }
-    Err("disallowed LAN MQTT subscription topic")
+    let sample = first_disallowed.unwrap_or(if has_cmd_all {
+        "/fttr/subdev/cmd/all"
+    } else {
+        "lanhostmgr_ng/main_devices"
+    });
+    Err(format!(
+        "disallowed LAN MQTT subscription topic '{}'",
+        sanitize_log_label(sample)
+    ))
 }
 
 async fn read_into_buf(
@@ -1431,6 +1461,57 @@ async fn proxy_lan_connection(
                         client_limiter.log(peer_addr, "closed", "non-UTF-8 PUBLISH topic");
                         break;
                     };
+                    // Observed HL202 clients publish mesh inventory on
+                    // `lanhostmgr_ng/sub_devices` (QoS 1, RETAIN=1) right after
+                    // subscribing to `lanhostmgr_ng/main_devices`. Before onboarding
+                    // verification completes, never forward its payload or persist
+                    // RETAIN; rewrite QoS 1 to an empty unrouted noop PUBLISH so
+                    // rumqttd returns PUBACK cleanly.
+                    if let PeerAdmission::OnboardingCandidate { bound_mac, .. } = &admission {
+                        if topic == "lanhostmgr_ng/sub_devices" {
+                            if qos >= 2
+                                || header.remaining_len > MAX_ONBOARDING_TELEMETRY_BYTES + 256
+                            {
+                                client_limiter.log(
+                                    peer_addr,
+                                    "blocked",
+                                    "disallowed onboarding legacy mesh PUBLISH",
+                                );
+                                break;
+                            }
+                            if !matches!(
+                                read_into_buf(
+                                    &mut client_rx,
+                                    &mut buf,
+                                    frame_len,
+                                    Some(frame_deadline),
+                                )
+                                .await,
+                                Ok(true)
+                            ) {
+                                break;
+                            }
+                            if qos == 1 {
+                                let pid = [buf[topic_end], buf[topic_end + 1]];
+                                let noop = format!("/fttr/subdev/unverified/{bound_mac}/pub-noop");
+                                let mut new_body = Vec::with_capacity(2 + noop.len() + 2);
+                                new_body.extend_from_slice(&(noop.len() as u16).to_be_bytes());
+                                new_body.extend_from_slice(noop.as_bytes());
+                                new_body.extend_from_slice(&pid);
+                                let Ok(rewritten) = encode_mqtt_frame(0x32, &new_body) else {
+                                    break;
+                                };
+                                if write_all_deadline(&mut upstream_tx, &rewritten, frame_deadline)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            buf.drain(..frame_len);
+                            continue;
+                        }
+                    }
                     if !lan_publish_allowed(topic, &admission, &health_topic) {
                         client_limiter.log(
                             peer_addr,
@@ -1608,7 +1689,7 @@ async fn proxy_lan_connection(
                     let rewritten_sub = match sanitize_subscribe_packet(body, &admission) {
                         Ok(frame) => frame,
                         Err(reason) => {
-                            client_limiter.log(peer_addr, "blocked", reason);
+                            client_limiter.log(peer_addr, "blocked", &reason);
                             break;
                         }
                     };
@@ -3532,7 +3613,7 @@ IP address       HW type     Flags       HW address            Mask     Device
         let q3 = body[pos];
         pos += 1;
         assert_eq!(pos, body.len());
-        assert_eq!(t1, "/fttr/subdev/unverified/1A2B3C4DA111/noop");
+        assert_eq!(t1, "/fttr/subdev/unverified/1A2B3C4DA111/sub-noop");
         assert_eq!(q1, 0);
         assert_eq!(t2, "/fttr/subdev/cmd/1A2B3C4DA111");
         assert_eq!(q2, 0);
@@ -3545,5 +3626,30 @@ IP address       HW type     Flags       HW address            Mask     Device
             ("/fttr/subdev/cmd/1A2B3C4DA222", 0),
         ]);
         assert!(sanitize_subscribe_packet(&foreign, &candidate).is_err());
+
+        // Standalone legacy lanhostmgr_ng/main_devices is rewritten to isolated noop.
+        let legacy = encode_sub_body(&[("lanhostmgr_ng/main_devices", 1)]);
+        let rewritten = sanitize_subscribe_packet(&legacy, &candidate)
+            .unwrap()
+            .expect("legacy main_devices subscribe should rewrite to noop");
+        assert_eq!(rewritten[0], 0x82);
+        let mut idx = 1usize;
+        while (rewritten[idx] & 0x80) != 0 {
+            idx += 1;
+        }
+        let body = &rewritten[idx + 1..];
+        let mut pos = 2usize;
+        let topic = read_mqtt_str(body, &mut pos).unwrap();
+        assert_eq!(topic, "/fttr/subdev/unverified/1A2B3C4DA111/sub-noop");
+        assert_eq!(body[pos], 1);
+        assert_eq!(pos + 1, body.len());
+
+        // Legacy main_devices combined with foreign MAC remains blocked.
+        let legacy_foreign = encode_sub_body(&[
+            ("lanhostmgr_ng/main_devices", 1),
+            ("/fttr/subdev/cmd/1A2B3C4DA222", 0),
+        ]);
+        let err = sanitize_subscribe_packet(&legacy_foreign, &candidate).unwrap_err();
+        assert!(err.contains("/fttr/subdev/cmd/1A2B3C4DA222"), "{err}");
     }
 }
