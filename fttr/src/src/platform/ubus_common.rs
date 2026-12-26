@@ -84,6 +84,19 @@ pub(crate) fn upload_smartlink_cert(
     ))
 }
 
+pub(crate) fn onu_reboot(
+    request: OnuRebootRequest,
+    services: &service::States,
+    jobs: &fttr_jobs::Jobs,
+) -> Result<JobStartReply, i32> {
+    let command = crate::controller::onu_reboot::Command {
+        onu_id: request.onu_id,
+        serial: request.serial,
+        generation: request.generation,
+    };
+    crate::controller::onu_reboot::start_ubus(command, services, jobs)
+}
+
 fn topology_snapshot(
     cache: &Arc<Mutex<topology::Cache>>,
     engine: &Arc<Mutex<PonEngine>>,

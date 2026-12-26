@@ -1654,6 +1654,10 @@ fn ipc_handler(
                 result.unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
+        } else if let Some(request) = line.strip_prefix("OMCI_REBOOT ") {
+            let response = crate::controller::onu_reboot::handle_ipc(request, &services, &stream);
+            let _ = serde_json::to_writer(&mut stream, &response);
+            let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("OMCI_SNAPSHOT ") {
             let result =
                 serde_json::from_str::<crate::controller::attribute_probe::Command>(request)

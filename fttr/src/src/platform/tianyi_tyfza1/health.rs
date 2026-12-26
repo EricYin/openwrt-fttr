@@ -68,14 +68,20 @@ pub(super) fn watch(
         }
         if let Ok(request) = requests.try_recv() {
             collector.interrupt_upload();
+            if let inventory::WorkerRequest::Reboot(request) = request {
+                if crate::controller::onu_reboot::handle_worker(
+                    platform,
+                    request,
+                    cancellation.clone(),
+                ) {
+                    gate.close()?;
+                }
+                next_get = Instant::now();
+                continue;
+            }
             gate.close()?;
             match request {
-                #[cfg(feature = "platform-fiberhome-an4475-g2")]
-                inventory::WorkerRequest::Reboot(request) => {
-                    let _ = request.reply.send(
-                        serde_json::json!({"status":"not_sent", "error":"unsupported platform"}),
-                    );
-                }
+                inventory::WorkerRequest::Reboot(_) => unreachable!(),
                 inventory::WorkerRequest::Fec(request) => {
                     let result = fec::run(platform, &request, Some(cancellation.clone()));
                     let _ = request.reply.send(result);

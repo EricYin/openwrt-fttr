@@ -1,5 +1,8 @@
 //! Single-shot standard reboot dispatched through the owning ONU monitor.
-use crate::pon_engine::omci::{session::SingleShotError, OmciSession};
+use crate::pon_engine::omci::{
+    session::{OmciTransport, SingleShotError},
+    OmciSession,
+};
 use std::{
     os::unix::net::UnixStream,
     sync::{atomic::AtomicBool, Arc},
@@ -24,6 +27,30 @@ pub(crate) struct Request {
 
 fn not_sent(error: impl std::fmt::Display) -> serde_json::Value {
     serde_json::json!({"status":"not_sent", "error":error.to_string()})
+}
+
+pub(crate) fn handle_ipc(
+    request: &str,
+    states: &super::service::States,
+    peer: &UnixStream,
+) -> serde_json::Value {
+    match serde_json::from_str::<Command>(request) {
+        Ok(command) => dispatch(command, states, peer),
+        Err(error) => not_sent(error),
+    }
+}
+
+/// Execute one queued reboot request, reply to its caller, and report whether
+/// the OMCI Reboot request may have reached the ONU (`success` or `unknown`).
+pub(crate) fn handle_worker(
+    platform: crate::platform::context::PlatformContext,
+    request: Request,
+    cancellation: Arc<AtomicBool>,
+) -> bool {
+    let result = execute(platform, &request, cancellation);
+    let may_reboot = matches!(result["status"].as_str(), Some("success" | "unknown"));
+    let _ = request.reply.send(result);
+    may_reboot
 }
 
 pub(crate) fn dispatch(
@@ -213,14 +240,30 @@ pub(crate) fn execute(
     let id = command.onu_id;
     let serial = command.serial.clone();
     let generation = command.generation;
-    let mut session = OmciSession::new(transport);
-    session.guard_registration(move || {
+    execute_with_transport(transport, work.deadline, cancellation, move || {
         peer.as_ref()
             .is_none_or(super::attribute_probe::peer_connected)
             && super::attribute_probe::identity_current(&states, id, &serial, generation)
-    });
+    })
+}
+
+fn execute_with_transport<T, G>(
+    transport: T,
+    deadline: Instant,
+    cancellation: Arc<AtomicBool>,
+    is_current: G,
+) -> serde_json::Value
+where
+    T: OmciTransport + 'static,
+    G: Fn() -> bool + Send + Sync + 'static,
+{
+    if Instant::now() >= deadline || !is_current() {
+        return not_sent("request expired or ONU identity changed");
+    }
+    let mut session = OmciSession::new(transport);
+    session.guard_registration(is_current);
     session.cancel_when(cancellation);
-    session.finish_before(work.deadline);
+    session.finish_before(deadline);
     match session.reboot_once() {
         Ok(()) => serde_json::json!({"status":"success"}),
         Err(SingleShotError::NotSent(error)) => not_sent(error),
@@ -231,5 +274,146 @@ pub(crate) fn execute(
             "status":"unknown",
             "error":format!("{}; outcome unknown, do not retry blindly", error)
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pon_engine::omci::wire::BaselineFrame;
+    use std::sync::Mutex;
+
+    struct FakeTransport {
+        sent: Arc<Mutex<Vec<BaselineFrame>>>,
+        reply: Option<u8>,
+        next: Option<BaselineFrame>,
+    }
+
+    impl OmciTransport for FakeTransport {
+        fn send(&mut self, frame: &BaselineFrame) -> std::io::Result<()> {
+            self.sent.lock().unwrap().push(*frame);
+            if let Some(code) = self.reply {
+                let mut payload = [0; 32];
+                payload[0] = code;
+                self.next = Some(BaselineFrame::new(
+                    frame.transaction_id,
+                    0x39,
+                    frame.class_id,
+                    frame.instance_id,
+                    payload,
+                ));
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self) -> std::io::Result<Option<BaselineFrame>> {
+            Ok(self.next.take())
+        }
+    }
+
+    #[test]
+    fn handle_ipc_rejects_malformed_json_as_not_sent() {
+        let (peer, _other) = UnixStream::pair().unwrap();
+        let states = super::super::service::States::default();
+        let response = handle_ipc("{invalid", &states, &peer);
+        assert_eq!(response["status"], "not_sent");
+    }
+
+    #[test]
+    fn start_ubus_rejects_unconfirmed_identity() {
+        let states = super::super::service::States::default();
+        let jobs = fttr_jobs::Jobs::with_shutdown(Arc::new(AtomicBool::new(false)));
+        let reply = start_ubus(
+            Command {
+                onu_id: 1,
+                serial: "TEST00000001".into(),
+                generation: 7,
+            },
+            &states,
+            &jobs,
+        )
+        .unwrap();
+        assert!(matches!(reply, fttr_api::JobStartReply::Error(_)));
+    }
+
+    #[test]
+    fn execute_respects_deadline_identity_and_single_shot_outcomes() {
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Expired deadline must not transmit anything.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let res = execute_with_transport(
+            FakeTransport {
+                sent: sent.clone(),
+                reply: Some(0),
+                next: None,
+            },
+            Instant::now() - Duration::from_secs(1),
+            cancel.clone(),
+            || true,
+        );
+        assert_eq!(res["status"], "not_sent");
+        assert!(sent.lock().unwrap().is_empty());
+
+        // Stale identity must not transmit anything.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let res = execute_with_transport(
+            FakeTransport {
+                sent: sent.clone(),
+                reply: Some(0),
+                next: None,
+            },
+            Instant::now() + Duration::from_secs(5),
+            cancel.clone(),
+            || false,
+        );
+        assert_eq!(res["status"], "not_sent");
+        assert!(sent.lock().unwrap().is_empty());
+
+        // Accepted response sends exactly once with ONU-G Reboot (0x59).
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let res = execute_with_transport(
+            FakeTransport {
+                sent: sent.clone(),
+                reply: Some(0),
+                next: None,
+            },
+            Instant::now() + Duration::from_secs(5),
+            cancel.clone(),
+            || true,
+        );
+        assert_eq!(res["status"], "success");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(sent.lock().unwrap()[0].message_type, 0x59);
+
+        // Non-zero OMCI result code is reported as rejected.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let res = execute_with_transport(
+            FakeTransport {
+                sent: sent.clone(),
+                reply: Some(1),
+                next: None,
+            },
+            Instant::now() + Duration::from_secs(5),
+            cancel.clone(),
+            || true,
+        );
+        assert_eq!(res["status"], "rejected");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        // Missing response is uncertain and must never retry.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let res = execute_with_transport(
+            FakeTransport {
+                sent: sent.clone(),
+                reply: None,
+                next: None,
+            },
+            Instant::now() + Duration::from_millis(80),
+            cancel,
+            || true,
+        );
+        assert_eq!(res["status"], "unknown");
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }

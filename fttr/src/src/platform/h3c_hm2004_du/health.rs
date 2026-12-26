@@ -356,11 +356,13 @@ fn run(
         }
         if let Some(request) = requests.and_then(|requests| requests.try_recv().ok()) {
             match request {
-                #[cfg(feature = "platform-fiberhome-an4475-g2")]
                 super::inventory::WorkerRequest::Reboot(request) => {
-                    let _ = request.reply.send(
-                        serde_json::json!({"status":"not_sent", "error":"unsupported platform"}),
-                    );
+                    let cancel = cancellation
+                        .clone()
+                        .unwrap_or_else(|| std::sync::Arc::new(AtomicBool::new(false)));
+                    if crate::controller::onu_reboot::handle_worker(platform, request, cancel) {
+                        next_get = resume_after_omci(&mut last_get, &mut watchdog_start, false);
+                    }
                 }
                 super::inventory::WorkerRequest::OmciMailbox(request) => {
                     let _ = request.reply.send(Err(io::Error::other(

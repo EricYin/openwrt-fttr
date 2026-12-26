@@ -167,12 +167,7 @@ impl Handlers {
             .map_err(|_| UBUS_ERROR_INTERNAL)
     }
     fn onu_reboot(&self, request: OnuRebootRequest) -> Result<JobStartReply, i32> {
-        let command = crate::controller::onu_reboot::Command {
-            onu_id: request.onu_id,
-            serial: request.serial,
-            generation: request.generation,
-        };
-        crate::controller::onu_reboot::start_ubus(command, &self.services, &self.jobs)
+        ubus_common::onu_reboot(request, &self.services, &self.jobs)
     }
     fn restart_service(&self, _: EmptyRequest) -> Result<RestartReply, i32> {
         std::thread::Builder::new()

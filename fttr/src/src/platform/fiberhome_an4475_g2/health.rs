@@ -73,12 +73,11 @@ pub(super) fn watch(
             match request {
                 inventory::WorkerRequest::Reboot(request) => {
                     collector.interrupt_upload();
-                    let result = crate::controller::onu_reboot::execute(
+                    let _ = crate::controller::onu_reboot::handle_worker(
                         platform,
-                        &request,
+                        request,
                         cancellation.clone(),
                     );
-                    let _ = request.reply.send(result);
                     next_get = Instant::now();
                 }
                 inventory::WorkerRequest::OmciMailbox(request) => {
