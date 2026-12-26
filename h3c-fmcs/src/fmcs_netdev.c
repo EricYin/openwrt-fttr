@@ -14,9 +14,18 @@
 #include <linux/if_vlan.h>
 #include <linux/if_arp.h>
 #include <linux/rtnetlink.h>
+#include <linux/limits.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter_netdev.h>
 #include "fmcs.h"
 
-static rx_handler_result_t fmcs_handle_frame(struct sk_buff **pskb);
+#if !IS_ENABLED(CONFIG_NETFILTER_INGRESS)
+#error "h3c-fmcs requires CONFIG_NETFILTER_INGRESS to intercept OMCI before vlan_do_receive()"
+#endif
+
+static unsigned int fmcs_omci_ingress_hook(void *priv_ptr,
+					   struct sk_buff *skb,
+					   const struct nf_hook_state *state);
 
 /* Binding is by name only at discovery. Once bound, identity survives rename. */
 static struct net_device *fmcs_lower_get(struct fmcs_priv *priv)
@@ -39,7 +48,8 @@ static void fmcs_lower_unlink(struct fmcs_priv *priv)
 	if (!lower)
 		return;
 	rcu_assign_pointer(priv->fttr_lower, NULL);
-	netdev_rx_handler_unregister(lower);
+	nf_unregister_net_hook(&init_net, &priv->fttr_nf_hook);
+	priv->fttr_nf_hook.dev = NULL;
 	dev_put(lower);
 }
 
@@ -50,9 +60,23 @@ static int fmcs_lower_link(struct fmcs_priv *priv, struct net_device *lower)
 	ASSERT_RTNL();
 	if (lower->type != ARPHRD_ETHER || lower->mtu < ETH_MIN_MTU)
 		return -EINVAL;
-	ret = netdev_rx_handler_register(lower, fmcs_handle_frame, priv);
-	if (ret)
+	/*
+	 * Register at NF_NETDEV_INGRESS (priority INT_MIN) so PCP=1 OMCI
+	 * frames are intercepted strictly before vlan_do_receive() dispatches
+	 * or drops matching 802.1Q VID 0x100..0x10f frames on fttr1..fttr16.
+	 */
+	memset(&priv->fttr_nf_hook, 0, sizeof(priv->fttr_nf_hook));
+	priv->fttr_nf_hook.hook = fmcs_omci_ingress_hook;
+	priv->fttr_nf_hook.priv = priv;
+	priv->fttr_nf_hook.pf = NFPROTO_NETDEV;
+	priv->fttr_nf_hook.hooknum = NF_NETDEV_INGRESS;
+	priv->fttr_nf_hook.priority = INT_MIN;
+	priv->fttr_nf_hook.dev = lower;
+	ret = nf_register_net_hook(&init_net, &priv->fttr_nf_hook);
+	if (ret) {
+		priv->fttr_nf_hook.dev = NULL;
 		return ret;
+	}
 	dev_hold(lower);
 	rcu_assign_pointer(priv->fttr_lower, lower);
 	return 0;
@@ -241,33 +265,33 @@ void fmcs_rx_ploam_frame(struct fmcs_priv *priv, const u8 *data, size_t len)
 	netif_rx(skb);
 }
 
-static rx_handler_result_t fmcs_handle_frame(struct sk_buff **pskb)
+static unsigned int fmcs_omci_ingress_hook(void *priv_ptr,
+					   struct sk_buff *skb,
+					   const struct nf_hook_state *state)
 {
-	struct sk_buff *skb = *pskb;
-	struct fmcs_priv *priv;
+	struct fmcs_priv *priv = priv_ptr;
 	u16 vlan_tci, vlan_id, onu_id;
 	u8 omci_buf[56];
 	int mac_len;
 
-	/* Fast path: pass all non-OMCI traffic directly to standard Linux
-	 * 802.1Q VLAN subinterfaces (fttr1..fttr16) with zero copy.
+	/* Fast path: pass all non-OMCI traffic directly to flowtable / standard
+	 * Linux 802.1Q VLAN subinterfaces (fttr1..fttr16) with zero copy.
 	 */
 	if (unlikely(!skb_vlan_tag_present(skb) ||
 		     skb->vlan_proto != htons(ETH_P_8021Q)))
-		return RX_HANDLER_PASS;
+		return NF_ACCEPT;
 
 	vlan_tci = skb_vlan_tag_get(skb);
 	if (likely(((vlan_tci >> 13) & 0x07) != 1))
-		return RX_HANDLER_PASS;
+		return NF_ACCEPT;
 
-	priv = rcu_dereference(skb->dev->rx_handler_data);
 	vlan_id = vlan_tci & 0x0fff;
 	onu_id = vlan_id;
 	if (vlan_id >= 0x100 && vlan_id <= 0x10f &&
 	    READ_ONCE(priv->omci_channel[vlan_id - 0x100]) == vlan_id)
 		onu_id = vlan_id - 0x100;
 	if (onu_id > 15)
-		return RX_HANDLER_PASS;
+		return NF_ACCEPT;
 
 	/* Priority 1 (0x2000): OMCI response frame from sub-gateway.
 	 * No inner EtherType: the first two OMCI bytes occupy h_proto
@@ -276,10 +300,10 @@ static rx_handler_result_t fmcs_handle_frame(struct sk_buff **pskb)
 	if (!skb_mac_header_was_set(skb) ||
 	    skb_mac_header(skb) < skb->head ||
 	    skb_mac_header(skb) > skb->data)
-		goto consumed;
+		goto stolen;
 	mac_len = skb->data - skb_mac_header(skb);
 	if (mac_len != ETH_HLEN || skb->len < 46)
-		goto consumed;
+		goto stolen;
 
 	/*
 	 * Deliver 56-byte frame to molt_omci:
@@ -290,15 +314,14 @@ static rx_handler_result_t fmcs_handle_frame(struct sk_buff **pskb)
 	*(__be32 *)&omci_buf[0] = cpu_to_be32(3);
 	*(__be32 *)&omci_buf[4] = cpu_to_be32(onu_id);
 	if (skb_copy_bits(skb, 12 - mac_len, &omci_buf[8], 48))
-		goto consumed;
+		goto stolen;
 
 	pr_debug("fmcs: OMCI RX fttr0 onu_id %u len %zu\n", onu_id, sizeof(omci_buf));
 	fmcs_rx_omci_frame(priv, omci_buf, sizeof(omci_buf));
 
-consumed:
+stolen:
 	dev_kfree_skb_any(skb);
-	*pskb = NULL;
-	return RX_HANDLER_CONSUMED;
+	return NF_STOLEN;
 }
 
 int fmcs_netdevs_init(struct fmcs_priv *priv)

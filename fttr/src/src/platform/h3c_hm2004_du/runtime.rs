@@ -854,15 +854,16 @@ async fn run_async(platform: PlatformContext) {
     // One hardware owner performs initialization, transitions and PLOAM reception.
     {
         let pon_engine_ploam = pon_engine.clone();
+        let stopping_ploam = stopping.clone();
         let _ = thread::Builder::new()
             .name("ploam-loop".into())
             .stack_size(256 * 1024)
             .spawn(move || {
             println!("[+] Started background PLOAM discovery & reception loop.");
-            let initial = initialize_hardware(&stopping);
+            let initial = initialize_hardware(&stopping_ploam);
             let (ready, state) = match initial {
                 Ok(state) => (true, state),
-                Err(error) if stopping.load(Ordering::Acquire) => {
+                Err(error) if stopping_ploam.load(Ordering::Acquire) => {
                     // procd stop is a clean stop, not a fault.
                     eprintln!("[-] Hardware initialization interrupted by shutdown: {error}");
                     (false, OpticalState::Unknown)
@@ -903,7 +904,7 @@ async fn run_async(platform: PlatformContext) {
                     let mut backend = RuntimeOptics {
                         ready,
                         hardware_ready: &hardware_ready,
-                        stopping: &stopping,
+                        stopping: &stopping_ploam,
                         ranging: &mut ranging,
                         online: &mut online,
                         pending_cleanup: &mut pending_cleanup,
@@ -915,7 +916,7 @@ async fn run_async(platform: PlatformContext) {
                     for request in optical_receiver.try_iter().take(2) {
                         let is_firmware_recovery =
                             matches!(request.command, OpticalCommand::ApplyFpgaFirmware);
-                        let response = optics.dispatch(&request, &mut backend, &stopping);
+                        let response = optics.dispatch(&request, &mut backend, &stopping_ploam);
                         if is_firmware_recovery {
                             if response["status"] == "success" {
                                 ready = true;
@@ -930,7 +931,7 @@ async fn run_async(platform: PlatformContext) {
                             eprintln!("[-] Optical reply receiver unavailable: {error}");
                         }
                     }
-                    if ready && !stopping.load(Ordering::Acquire) && mac_poll.due() {
+                    if ready && !stopping_ploam.load(Ordering::Acquire) && mac_poll.due() {
                         if let Err(error) = optics.reconcile(&mut backend) {
                             eprintln!("[-] GPON controls: {error}");
                         }
@@ -942,7 +943,7 @@ async fn run_async(platform: PlatformContext) {
                      * Re-initialise autonomously with a capped backoff instead.
                      */
                     if ready
-                        && !stopping.load(Ordering::Acquire)
+                        && !stopping_ploam.load(Ordering::Acquire)
                         && optics.state == OpticalState::Unknown
                         && recovery.due()
                     {
@@ -964,7 +965,7 @@ async fn run_async(platform: PlatformContext) {
                 // when downstream GPON frames are administratively disabled.
                 if let Err(error) = temperature_compensation.poll(
                     Instant::now(),
-                    ready && !stopping.load(Ordering::Acquire) && optics.state == OpticalState::Enabled,
+                    ready && !stopping_ploam.load(Ordering::Acquire) && optics.state == OpticalState::Enabled,
                     &mut optical_calibration::Hardware,
                 ) {
                     // Record the failure and retry on the next cycle. Resetting the
@@ -976,7 +977,7 @@ async fn run_async(platform: PlatformContext) {
                     runtime.compensation.reason = "write_failed_retry".into();
                     runtime.compensation.error = Some(error.to_string());
                 }
-                if stopping.load(Ordering::Acquire) || !ready || !mac_allowed || optics.state != OpticalState::Enabled {
+                if stopping_ploam.load(Ordering::Acquire) || !ready || !mac_allowed || optics.state != OpticalState::Enabled {
                     #[cfg(feature = "device-hwtc")]
                     private_ploam.clear(&mut services.states.lock().unwrap());
                     thread::sleep(Duration::from_millis(10));

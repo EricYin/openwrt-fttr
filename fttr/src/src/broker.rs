@@ -38,7 +38,6 @@ const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const MAX_ONBOARDING_TELEMETRY_BYTES: usize = 512 * 1024;
 const MAX_ARP_TABLE_BYTES: u64 = 512 * 1024;
 const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const LAN_ONBOARDING_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 const LAN_FRAME_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const LAN_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LAN_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1125,7 +1124,6 @@ type PromoteFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 struct ProxyConfig {
     connect_timeout: Duration,
-    onboarding_verify_timeout: Duration,
     frame_timeout: Duration,
     revalidate_interval: Duration,
     log_limiter: Arc<GuardLogLimiter>,
@@ -1217,58 +1215,24 @@ async fn proxy_lan_connection(
     let promote_verified = config.promote_verified;
     let client_guard = config.peer_guard;
     let connect_timeout = config.connect_timeout;
-    let onboarding_verify_timeout = config.onboarding_verify_timeout;
     let frame_timeout = config.frame_timeout;
     let mut admission = admission;
     let client_to_server = async move {
         let mut buf = Vec::with_capacity(4096);
         let mut connected = false;
-        let now = tokio::time::Instant::now();
-        let connect_deadline = now + connect_timeout;
-        let onboarding_deadline = matches!(admission, PeerAdmission::OnboardingCandidate { .. })
-            .then_some(now + onboarding_verify_timeout);
+        let connect_deadline = tokio::time::Instant::now() + connect_timeout;
         let mut pending_client_id: Option<String> = None;
         let mut idle_timeout = LAN_DEFAULT_IDLE_TIMEOUT;
         let mut stream_chunk = [0u8; 8192];
 
         loop {
-            if client_flag.load(Ordering::Acquire) {
-                if let PeerAdmission::OnboardingCandidate { bound_mac, serial } = &admission {
-                    if let (Some(guard), Some(cid)) = (&client_guard, pending_client_id.take()) {
-                        if let Err(reason) = guard.claim_client_id(&cid) {
-                            client_limiter.log(peer_addr, "blocked", reason);
-                            break;
-                        }
-                    }
-                    admission = PeerAdmission::SubOnu {
-                        bound_mac: bound_mac.clone(),
-                        serial: serial.clone(),
-                    };
-                }
-            }
-            let active_onboarding_deadline =
-                if matches!(admission, PeerAdmission::OnboardingCandidate { .. }) {
-                    onboarding_deadline
-                } else {
-                    None
-                };
-            if let Some(ob_dl) = active_onboarding_deadline {
-                if tokio::time::Instant::now() >= ob_dl {
-                    client_limiter.log(peer_addr, "closed", "onboarding verification timed out");
-                    break;
-                }
-            }
+            // Mesh and telemetry may use different connections. A live candidate
+            // stays isolated while waiting for identity proof, subject to the same
+            // idle/frame deadlines, admission limits and source revalidation.
             let first_byte_deadline = if connected {
-                let idle_dl = tokio::time::Instant::now() + idle_timeout;
-                Some(match active_onboarding_deadline {
-                    Some(ob_dl) => idle_dl.min(ob_dl),
-                    None => idle_dl,
-                })
+                Some(tokio::time::Instant::now() + idle_timeout)
             } else {
-                Some(match active_onboarding_deadline {
-                    Some(ob_dl) => connect_deadline.min(ob_dl),
-                    None => connect_deadline,
-                })
+                Some(connect_deadline)
             };
             let header = match read_fixed_header(
                 &mut client_rx,
@@ -1281,20 +1245,7 @@ async fn proxy_lan_connection(
                 Ok(Some(header)) => header,
                 Ok(None) => break,
                 Err(reason) => {
-                    if buf.is_empty()
-                        && active_onboarding_deadline.is_some()
-                        && client_flag.load(Ordering::Acquire)
-                    {
-                        continue;
-                    }
-                    let msg = if active_onboarding_deadline
-                        .is_some_and(|ob_dl| tokio::time::Instant::now() >= ob_dl)
-                    {
-                        "onboarding verification timed out"
-                    } else {
-                        reason
-                    };
-                    client_limiter.log(peer_addr, "closed", msg);
+                    client_limiter.log(peer_addr, "closed", reason);
                     break;
                 }
             };
@@ -1313,18 +1264,6 @@ async fn proxy_lan_connection(
                     };
                 }
             }
-            let active_onboarding_deadline =
-                if matches!(admission, PeerAdmission::OnboardingCandidate { .. }) {
-                    onboarding_deadline
-                } else {
-                    None
-                };
-            if let Some(ob_dl) = active_onboarding_deadline {
-                if tokio::time::Instant::now() >= ob_dl {
-                    client_limiter.log(peer_addr, "closed", "onboarding verification timed out");
-                    break;
-                }
-            }
             let Ok(packet_type) = header.packet_type() else {
                 client_limiter.log(peer_addr, "closed", "invalid packet type");
                 break;
@@ -1340,14 +1279,10 @@ async fn proxy_lan_connection(
 
             // Single absolute deadline covering the ENTIRE frame (read + upstream write)
             // so per-chunk trickling can never extend a PUBLISH indefinitely.
-            let base_frame_deadline = if connected {
+            let frame_deadline = if connected {
                 tokio::time::Instant::now() + frame_timeout
             } else {
                 connect_deadline
-            };
-            let frame_deadline = match active_onboarding_deadline {
-                Some(ob_dl) => base_frame_deadline.min(ob_dl),
-                None => base_frame_deadline,
             };
             let frame_len = header.frame_length();
             match packet_type {
@@ -1884,7 +1819,6 @@ fn spawn_lan_guard(
                         health_topic,
                         ProxyConfig {
                             connect_timeout: LAN_CONNECT_TIMEOUT,
-                            onboarding_verify_timeout: LAN_ONBOARDING_VERIFY_TIMEOUT,
                             frame_timeout: LAN_FRAME_IO_TIMEOUT,
                             revalidate_interval: LAN_REVALIDATE_INTERVAL,
                             log_limiter: limiter,
@@ -1958,7 +1892,6 @@ fn spawn_lan_guard(
                     health_topic,
                     ProxyConfig {
                         connect_timeout: LAN_CONNECT_TIMEOUT,
-                        onboarding_verify_timeout: LAN_ONBOARDING_VERIFY_TIMEOUT,
                         frame_timeout: LAN_FRAME_IO_TIMEOUT,
                         revalidate_interval: LAN_REVALIDATE_INTERVAL,
                         log_limiter,
@@ -2216,7 +2149,6 @@ mod tests {
     ) -> ProxyConfig {
         ProxyConfig {
             connect_timeout,
-            onboarding_verify_timeout: LAN_ONBOARDING_VERIFY_TIMEOUT,
             frame_timeout,
             revalidate_interval,
             log_limiter: Arc::new(GuardLogLimiter::default_limiter()),
@@ -3194,33 +3126,24 @@ IP address       HW type     Flags       HW address            Mask     Device
         assert!(tracker.has_ip_capacity(ip));
         guards.clear();
 
-        // Onboarding cap per ONU serial.
-        let onboard_a = PeerAdmission::OnboardingCandidate {
-            bound_mac: "020000000001".into(),
+        // Distinct IP/MAC pairs exercise the limit on the shared ONU serial.
+        let candidate = |id: u8| PeerAdmission::OnboardingCandidate {
+            bound_mac: format!("0200000000{id:02X}"),
             serial: "H3CT12345678".into(),
         };
-        let onboard_b = PeerAdmission::OnboardingCandidate {
-            bound_mac: "020000000002".into(),
-            serial: "H3CT12345678".into(),
-        };
-        let onboard_c = PeerAdmission::OnboardingCandidate {
-            bound_mac: "020000000003".into(),
-            serial: "H3CT12345678".into(),
-        };
-        let g1 = tracker
-            .try_acquire(Ipv4Addr::new(192, 168, 1, 61), &onboard_a)
-            .unwrap();
-        let g2 = tracker
-            .try_acquire(Ipv4Addr::new(192, 168, 1, 62), &onboard_b)
-            .unwrap();
-        assert!(tracker
-            .try_acquire(Ipv4Addr::new(192, 168, 1, 63), &onboard_c)
-            .is_err());
-        g1.release_onboarding();
-        let g3 = tracker
-            .try_acquire(Ipv4Addr::new(192, 168, 1, 63), &onboard_c)
-            .unwrap();
-        drop((g1, g2, g3));
+        for id in 1..=MAX_ONBOARDING_CONNECTIONS_PER_ONU as u8 {
+            guards.push(
+                tracker
+                    .try_acquire(Ipv4Addr::new(192, 168, 1, id), &candidate(id))
+                    .unwrap(),
+            );
+        }
+        let next = MAX_ONBOARDING_CONNECTIONS_PER_ONU as u8 + 1;
+        let next_ip = Ipv4Addr::new(192, 168, 1, next);
+        assert!(tracker.try_acquire(next_ip, &candidate(next)).is_err());
+        guards[0].release_onboarding();
+        assert!(tracker.try_acquire(next_ip, &candidate(next)).is_ok());
+        guards.clear();
 
         // Rate-limited guard logger allows burst, suppresses flood, reports suppressed on next window.
         let limiter = GuardLogLimiter::new(Duration::from_secs(10), 3);
@@ -3344,7 +3267,7 @@ IP address       HW type     Flags       HW address            Mask     Device
     }
 
     #[test]
-    fn onboarding_candidate_times_out_despite_pingreq_and_cannot_squat_client_id() {
+    fn active_onboarding_candidate_stays_isolated_and_leaves_room_for_telemetry() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3392,7 +3315,6 @@ IP address       HW type     Flags       HW address            Mask     Device
                     "/fttr/health/1".into(),
                     ProxyConfig {
                         connect_timeout: Duration::from_secs(2),
-                        onboarding_verify_timeout: Duration::from_millis(250),
                         frame_timeout: Duration::from_secs(2),
                         revalidate_interval: Duration::from_secs(10),
                         log_limiter: Arc::new(GuardLogLimiter::default_limiter()),
@@ -3425,31 +3347,41 @@ IP address       HW type     Flags       HW address            Mask     Device
                 .unwrap();
             assert!(real_guard.claim_client_id("hl202-target").is_ok());
 
-            // Sending PINGREQ repeatedly must NOT keep the unverified candidate alive past
-            // onboarding_verify_timeout.
-            let mut closed = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while tokio::time::Instant::now() < deadline {
-                if client.write_all(&[0xc0, 0x00]).await.is_err() {
-                    closed = true;
-                    break;
-                }
+            // Keep the same candidate alive beyond the former 20-second verification window.
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+                client.write_all(&[0xc0, 0x00]).await.unwrap();
                 let mut resp = [0u8; 2];
-                match tokio::time::timeout(Duration::from_millis(80), client.read(&mut resp)).await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) => {
-                        closed = true;
-                        break;
-                    }
-                    _ => {}
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut resp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resp, [0xd0, 0x00]);
             }
-            assert!(
-                closed,
-                "unverified onboarding candidate stayed open past deadline"
-            );
-            let _ = tokio::time::timeout(Duration::from_secs(1), proxy_task).await;
+            let telemetry_guard = tracker
+                .try_acquire(
+                    Ipv4Addr::new(192, 168, 1, 90),
+                    &PeerAdmission::OnboardingCandidate {
+                        bound_mac: "AABBCCDDEEFF".into(),
+                        serial: "H3CT11112222".into(),
+                    },
+                )
+                .expect("live mesh connection must not exhaust the ONU quota");
+            drop(telemetry_guard);
+
+            // A standalone broadcast command subscription is still denied.
+            let mut sub = bytes::BytesMut::new();
+            Packet::Subscribe(rumqttc::Subscribe::new(
+                "/fttr/subdev/cmd/all",
+                QoS::AtMostOnce,
+            ))
+            .write(&mut sub, usize::MAX)
+            .unwrap();
+            client.write_all(&sub).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), proxy_task)
+                .await
+                .expect("unverified command subscription was not rejected")
+                .unwrap();
             drop(real_guard);
             drop(candidate_guard);
             backend_task.abort();
@@ -3538,7 +3470,6 @@ IP address       HW type     Flags       HW address            Mask     Device
                             "/fttr/health/1".into(),
                             ProxyConfig {
                                 connect_timeout: Duration::from_secs(2),
-                                onboarding_verify_timeout: Duration::from_secs(2),
                                 frame_timeout: Duration::from_secs(2),
                                 revalidate_interval: Duration::from_secs(10),
                                 log_limiter: Arc::new(GuardLogLimiter::default_limiter()),

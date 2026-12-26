@@ -11,6 +11,7 @@
 #include <linux/ioctl.h>
 #include <linux/io.h>
 #include <linux/netdevice.h>
+#include <linux/netfilter.h>
 #include <linux/interrupt.h>
 #include <linux/cdev.h>
 #include <linux/wait.h>
@@ -162,6 +163,7 @@ struct fmcs_priv {
 	struct net_device *ploam_dev;
 	/* Physical FTTR SerDes link (fttr0), protected by RTNL/RCU. */
 	struct net_device __rcu *fttr_lower;
+	struct nf_hook_ops fttr_nf_hook;
 	struct notifier_block fttr_netdev_nb;
 
 	/* Synchronization */
