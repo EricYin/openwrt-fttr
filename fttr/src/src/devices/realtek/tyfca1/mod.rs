@@ -8,6 +8,7 @@ use crate::pon_engine::omci::attributes::AttributeValue as V;
 use std::{
     io,
     sync::{atomic::AtomicBool, Arc},
+    time::Duration,
 };
 
 pub const TYFCA1_TCONT: u16 = 0x8000;
@@ -30,6 +31,8 @@ pub(super) fn configure(
 
     // Step 1 (G.984.3 §9.2.3.10): prepare business Alloc-ID before OMCI ME 262 binding.
     let alloc_prep = provision.prepare_business_alloc()?;
+    // Preserve the model's allocation settle window before grant/OMCI changes.
+    provision.sleep_while_active(Duration::from_millis(50))?;
     println!("REALTEK_TYFCA1_ALLOC_PREPARED id={id} alloc={alloc:04x} mode={alloc_prep:?}");
 
     // Apply bounded OMCC and business grant floors on platforms that support numeric floors.

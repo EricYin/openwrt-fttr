@@ -4,6 +4,7 @@
 //! This is an OMCI bridge profile, not a CWMP identity or Wi-Fi contract.
 
 pub mod service;
+mod uplink;
 
 pub(super) fn matches(equipment: Option<&str>) -> bool {
     equipment == Some("COMHEART TY-FS803G")

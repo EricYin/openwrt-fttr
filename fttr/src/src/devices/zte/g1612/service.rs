@@ -16,6 +16,8 @@ use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
 use crate::pon_engine::omci::error::is_omci_result;
 use crate::pon_engine::omci::OmciSession;
+use crate::pon_engine::ploam::PloamFrame;
+use std::time::Duration;
 use std::{
     io,
     sync::{atomic::AtomicBool, Arc},
@@ -42,6 +44,16 @@ pub fn configure(
     // Step 1 (G.984.3 §9.2.3.10): prepare business Alloc-ID before OMCI ME 262 binding.
     let alloc_prep = provision.prepare_business_alloc()?;
     println!("ZTE_G1612_ALLOC_PREPARED id={id} alloc={alloc:04x} mode={alloc_prep:?}");
+
+    // The legacy model flow also reasserted the default OMCC GEM Port-ID (0x0E),
+    // despite calling it Assign_Alloc-ID. It is separate from the business 0x0A.
+    for _ in 0..3 {
+        provision.ensure_active()?;
+        if let Err(error) = platform.send_ploam(&PloamFrame::configure_omcc_port_id(id)) {
+            println!("ZTE_G1612_OMCC_REASSERT_SKIPPED id={id}: {error}");
+        }
+    }
+    provision.sleep_while_active(Duration::from_millis(50))?;
 
     // Verify vendor
     let vendor_bytes = provision.read_vendor_id()?;

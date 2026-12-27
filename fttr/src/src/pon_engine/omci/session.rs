@@ -364,6 +364,28 @@ impl OmciSession {
         let (_, data) = AttributeCodec::encode(def, values, AttributeContext::CreateRequest)?;
         self.create(class_id, entity_id, &data)
     }
+    /// Send one typed CREATE. Callers must reconcile an uncertain result by reading
+    /// the instance back, rather than retrying CREATE or deleting on a timeout.
+    pub(crate) fn create_attributes_once(
+        &mut self,
+        class_id: u16,
+        entity_id: u16,
+        values: &[(u8, AttributeValue)],
+    ) -> io::Result<()> {
+        let def = MeRegistry::get(class_id)
+            .filter(|d| d.layout_supported)
+            .ok_or_else(|| invalid("no complete ME layout"))?;
+        let (_, data) = AttributeCodec::encode(def, values, AttributeContext::CreateRequest)?;
+        let frame = self
+            .transact_once(
+                Action::Create.request_type(),
+                class_id,
+                entity_id,
+                RequestBody::Create { data: &data }.encode()?,
+            )
+            .map_err(SingleShotError::into_io_error)?;
+        check_result(&frame)
+    }
     pub fn read_attributes(
         &mut self,
         class_id: u16,
