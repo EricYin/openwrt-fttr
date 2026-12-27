@@ -9,6 +9,7 @@ PKG_URL:=https://github.com/LazuliKao/openwrt-fttr/tree/main/fttr
 PKG_BUILD_PARALLEL:=1
 PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1 CONFIG_FTTR_DEVICE_HL202 CONFIG_FTTR_DEVICE_HWTC CONFIG_FTTR_DEVICE_STAR CONFIG_FTTR_DEVICE_ZTE CONFIG_FTTR_DEVICE_SCTY CONFIG_FTTR_DEVICE_FIBERHOME CONFIG_FTTR_DEVICE_REALTEK CONFIG_FTTR_DEVICE_UMZQ CONFIG_FTTR_DEVICE_CMIOT CONFIG_FTTR_ACS CONFIG_FTTR_ACS_BRIDGE CONFIG_FTTR_MQTT CONFIG_FTTR_MQTT_BRIDGE CONFIG_FTTR_SMARTLINK CONFIG_FTTR_NPU CONFIG_FTTR_MIMALLOC
 
+PKG_CONFIG_DEPENDS+=CONFIG_FTTR_DEVICE_BCM68252
 include $(INCLUDE_DIR)/package.mk
 ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
 ifeq ($(CONFIG_FTTR_MIMALLOC),y)
@@ -104,6 +105,10 @@ define Package/openwrt-fttr/config
     bool "Compile experimental FiberHome HG6371F-C / HG6371F bridge (explicit opt-in)"
     depends on PACKAGE_openwrt-fttr
     default y
+  config FTTR_DEVICE_BCM68252
+    bool "Compile manually selectable Broadcom BCM68252 discovered bridge"
+    depends on PACKAGE_openwrt-fttr
+    default y
   config FTTR_DEVICE_REALTEK
     bool "Compile experimental Realtek TYFCA1 OMCI bridge adapter"
     depends on PACKAGE_openwrt-fttr
@@ -156,6 +161,7 @@ endef
 
 RUST_PKG_FEATURES:=$(if $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),platform-h3c-hm2004-du) $(if $(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2),platform-fiberhome-an4475-g2) $(if $(CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1),platform-tianyi-tyfza1) $(if $(CONFIG_FTTR_DEVICE_HL202),device-hl202) $(if $(CONFIG_FTTR_DEVICE_HWTC),device-hwtc) $(if $(CONFIG_FTTR_DEVICE_STAR),device-star) $(if $(CONFIG_FTTR_DEVICE_ZTE),device-zte) $(if $(CONFIG_FTTR_DEVICE_SCTY),device-scty) $(if $(CONFIG_FTTR_DEVICE_FIBERHOME),device-fiberhome) $(if $(CONFIG_FTTR_DEVICE_REALTEK),device-realtek) $(if $(CONFIG_FTTR_DEVICE_UMZQ),device-umzq) $(if $(CONFIG_FTTR_DEVICE_CMIOT),device-cmiot) $(if $(CONFIG_FTTR_ACS),acs) $(if $(and $(CONFIG_FTTR_ACS),$(CONFIG_FTTR_ACS_BRIDGE)),acs-bridge) $(if $(CONFIG_FTTR_MQTT),mqtt) $(if $(and $(CONFIG_FTTR_MQTT),$(CONFIG_FTTR_MQTT_BRIDGE)),mqtt-bridge) $(if $(and $(CONFIG_FTTR_NPU),$(or $(CONFIG_FTTR_PLATFORM_H3C_HM2004_DU),$(CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2))),npu)
 RUST_PKG_FEATURES+=$(if $(and $(CONFIG_FTTR_DEVICE_HWTC),$(CONFIG_FTTR_SMARTLINK)),smartlink)
+RUST_PKG_FEATURES+=$(if $(CONFIG_FTTR_DEVICE_BCM68252),device-bcm68252)
 # Build the daemon and standalone CLI separately to avoid Cargo feature unification.
 # allocator-mimalloc is daemon-only and excluded from fttrctl.
 CARGO_PKG_ARGS+= --no-default-features --frozen

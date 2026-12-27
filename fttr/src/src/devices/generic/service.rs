@@ -30,7 +30,7 @@ pub fn configure(
     id: u8,
     cancellation: Option<Arc<AtomicBool>>,
 ) -> io::Result<()> {
-    configure_with_options(platform, id, cancellation, None, None)
+    configure_with_evto(platform, id, cancellation, None)
 }
 
 /// Bridge profile for an ONU that ships ME 340 unlocked and unbound. Same
@@ -47,18 +47,33 @@ pub(crate) fn configure_with_unlocked_management(
         None,
         None,
         crate::controller::management::StartState::UnlockedUnbound,
+        None,
     )
 }
 
-/// Explicit platform policy supplied by an opt-in adapter, under the same lock
-/// and reversible lease as discovery and provisioning. Tuple is (management, business).
-pub(crate) fn configure_with_grant_floors(
+/// Establish bridge/GAL profiles before old-chain retirement, returning the
+/// bridge instance to use. Verify those same references again before commit.
+pub(crate) struct ProfilePolicy {
+    pub ensure: fn(&mut OmciSession, &crate::pon_engine::omci::mib::MibReport) -> io::Result<u16>,
+    pub verify: fn(&mut OmciSession, u16) -> io::Result<()>,
+}
+
+pub(crate) fn configure_with_profiles(
     platform: PlatformContext,
     id: u8,
     cancellation: Option<Arc<AtomicBool>>,
     floors: Option<(u16, u16)>,
+    profiles: ProfilePolicy,
 ) -> io::Result<()> {
-    configure_with_options(platform, id, cancellation, floors, None)
+    configure_profile(
+        platform,
+        id,
+        cancellation,
+        floors,
+        None,
+        crate::controller::management::StartState::Locked,
+        Some(profiles),
+    )
 }
 
 pub(crate) fn configure_with_evto(
@@ -67,23 +82,14 @@ pub(crate) fn configure_with_evto(
     cancellation: Option<Arc<AtomicBool>>,
     configure_evto: Option<fn(&mut OmciSession, u16) -> io::Result<()>>,
 ) -> io::Result<()> {
-    configure_with_options(platform, id, cancellation, None, configure_evto)
-}
-
-fn configure_with_options(
-    platform: PlatformContext,
-    id: u8,
-    cancellation: Option<Arc<AtomicBool>>,
-    floors: Option<(u16, u16)>,
-    configure_evto: Option<fn(&mut OmciSession, u16) -> io::Result<()>>,
-) -> io::Result<()> {
     configure_profile(
         platform,
         id,
         cancellation,
-        floors,
+        None,
         configure_evto,
         crate::controller::management::StartState::Locked,
+        None,
     )
 }
 
@@ -94,6 +100,7 @@ fn configure_profile(
     floors: Option<(u16, u16)>,
     configure_evto: Option<fn(&mut OmciSession, u16) -> io::Result<()>>,
     management_start: crate::controller::management::StartState,
+    profiles: Option<ProfilePolicy>,
 ) -> io::Result<()> {
     let mut provision = ProvisionSession::open(platform, id, cancellation.clone())?;
     let resources = provision.resources;
@@ -170,38 +177,10 @@ fn configure_profile(
         }
     }
 
-    // GAL Ethernet profile (ME 272): reuse a factory profile only when the ONU
-    // actively rejects creation/replacement with an OMCI result code.
-    create_profile_or_reuse(
-        session,
-        272,
-        1,
-        &me::gal(),
-        &[1],
-        PROFILE_TIMEOUT_RETRIES,
-        OMCI_BUSY_RETRY_PAUSE,
-        &still_active,
-        "GENERIC_GAL_REUSED",
-    )?;
-
-    // MAC Bridge Service Profile (ME 45)
-    let bridge_inst = probe_bridge_instance(
-        session,
-        PROFILE_TIMEOUT_RETRIES,
-        OMCI_BUSY_RETRY_PAUSE,
-        &still_active,
-    )?;
-    create_profile_or_reuse(
-        session,
-        45,
-        bridge_inst,
-        &me::bridge_profile(),
-        &[1, 2, 3],
-        PROFILE_TIMEOUT_RETRIES,
-        OMCI_BUSY_RETRY_PAUSE,
-        &still_active,
-        "GENERIC_BRIDGE_PROFILE_REUSED",
-    )?;
+    let bridge_inst = match &profiles {
+        Some(policy) => (policy.ensure)(session, &mib)?,
+        None => ensure_standard_profiles(session, &still_active)?,
+    };
 
     // Only retire a prior slot's complete, freshly verified chain. An ME 47
     // pointer from upload is a discovery hint, not permission to delete it.
@@ -419,6 +398,9 @@ fn configure_profile(
         tcont_inst,
         &[(1, V::number(resources.alloc_id.into()))],
     )?;
+    if let Some(policy) = profiles {
+        (policy.verify)(session, bridge_inst)?;
+    }
     provision.verify_vendor_id(&vendor_bytes)?;
     println!(
         "GENERIC_BRIDGE_SERVICE_READBACK_OK gem={port:04x} endpoints={:?}; data evidence still required",
@@ -569,6 +551,41 @@ fn create_profile_or_reuse(
         }
         Err(error) => Err(error),
     }
+}
+
+fn ensure_standard_profiles(
+    session: &mut OmciSession,
+    still_active: &impl Fn() -> bool,
+) -> io::Result<u16> {
+    create_profile_or_reuse(
+        session,
+        272,
+        1,
+        &me::gal(),
+        &[1],
+        PROFILE_TIMEOUT_RETRIES,
+        OMCI_BUSY_RETRY_PAUSE,
+        still_active,
+        "GENERIC_GAL_REUSED",
+    )?;
+    let bridge = probe_bridge_instance(
+        session,
+        PROFILE_TIMEOUT_RETRIES,
+        OMCI_BUSY_RETRY_PAUSE,
+        still_active,
+    )?;
+    create_profile_or_reuse(
+        session,
+        45,
+        bridge,
+        &me::bridge_profile(),
+        &[1, 2, 3],
+        PROFILE_TIMEOUT_RETRIES,
+        OMCI_BUSY_RETRY_PAUSE,
+        still_active,
+        "GENERIC_BRIDGE_PROFILE_REUSED",
+    )?;
+    Ok(bridge)
 }
 
 fn probe_bridge_instance(

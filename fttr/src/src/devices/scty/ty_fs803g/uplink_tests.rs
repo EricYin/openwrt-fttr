@@ -101,6 +101,77 @@ fn captured_zero_success_leads_to_one_create_and_verified_uplink() {
 }
 
 #[test]
+fn zero_profile_replies_are_recreated_and_verified() {
+    const GAL_OK: &[u8] = &[0, 0x80, 0, 0, 48];
+    const BRIDGE_OK: &[u8] = &[0, 0xe0, 0, 0, 1, 0];
+    run(
+        &[
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], &[0, 0x80, 0]),
+            (0x44, GAL_PROFILE, 1, &[], &[0]),
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], GAL_OK),
+            (0x49, BRIDGE_PROFILE, 1, &[0xe0, 0], &[0, 0xe0, 0]),
+            (0x44, BRIDGE_PROFILE, 1, &[], &[0]),
+            (0x49, BRIDGE_PROFILE, 1, &[0xe0, 0], BRIDGE_OK),
+        ],
+        ensure_profiles,
+    )
+    .unwrap();
+    run(
+        &[
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], GAL_OK),
+            (0x49, BRIDGE_PROFILE, 1, &[0xe0, 0], BRIDGE_OK),
+        ],
+        verify_profiles,
+    )
+    .unwrap();
+}
+
+#[test]
+fn matching_profiles_are_reused_without_create() {
+    const GAL_OK: &[u8] = &[0, 0x80, 0, 0, 48];
+    const BRIDGE_OK: &[u8] = &[0, 0xe0, 0, 0, 1, 0];
+    run(
+        &[
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], GAL_OK),
+            (0x49, BRIDGE_PROFILE, 1, &[0xe0, 0], BRIDGE_OK),
+        ],
+        ensure_profiles,
+    )
+    .unwrap();
+}
+
+#[test]
+fn foreign_profile_or_missing_readback_blocks_commit() {
+    // A non-zero profile that differs from the legacy definition is foreign:
+    // do not create over or delete it.
+    run(
+        &[
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], &[0, 0x80, 0, 0, 48]),
+            (0x49, BRIDGE_PROFILE, 1, &[0xe0, 0], &[0, 0xe0, 0, 0, 1, 1]),
+        ],
+        ensure_profiles,
+    )
+    .unwrap_err();
+    run(
+        &[
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], &[0, 0x80, 0]),
+            (0x44, GAL_PROFILE, 1, &[], &[0]),
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], &[0, 0x80, 0]),
+        ],
+        ensure_profiles,
+    )
+    .unwrap_err();
+    run(
+        &[
+            (0x49, GAL_PROFILE, 1, &[0x80, 0], &[0, 0x80, 0, 0, 48]),
+            (0x49, BRIDGE_PROFILE, 1, &[0xe0, 0], &[0, 0xe0, 0]),
+        ],
+        verify_profiles,
+    )
+    .unwrap_err();
+}
+
+#[test]
 fn create_collision_requires_fresh_exact_binding_and_never_deletes() {
     for (readback, accepted) in [(CTP_OWNED, true), (CTP_STUB, false), (CTP_FOREIGN, false)] {
         let result = run(

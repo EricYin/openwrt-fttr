@@ -11,7 +11,7 @@
 
 use super::uplink;
 use crate::controller::business as me;
-use crate::controller::business::{create_or_reconcile, verify, ProvisionSession, ReconcilePolicy};
+use crate::controller::business::{verify, ProvisionSession};
 use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
 use crate::pon_engine::omci::error::{invalid, is_instance_exists, is_unknown_instance};
@@ -55,6 +55,10 @@ pub fn configure(
     );
     let session = &mut provision.session;
 
+    // These are prerequisites, not optional templates: the IW and both bridge
+    // ports reference them. Establish them before retiring the old uplink.
+    uplink::ensure_profiles(session)?;
+
     // Retire only profile-owned current and old chains. Do this before resetting
     // the T-CONT: the ONU retains these objects across daemon/OLT restarts.
     uplink::retire_previous(
@@ -67,32 +71,6 @@ pub fn configure(
     let _ = session.set_attributes(256, 0, &[(12, V::number(1))]);
 
     bind_tcont(session, alloc, std::thread::sleep)?;
-
-    // GAL Ethernet profile (ME 272): never delete factory profile on mismatch.
-    if let Err(error) = create_or_reconcile(
-        session,
-        272,
-        TY_FS803G_GAL_PROFILE,
-        &me::gal(),
-        &[1],
-        ReconcilePolicy::PreserveExisting,
-    ) {
-        println!("SCTY_TY_FS803G_GAL_REUSED instance={TY_FS803G_GAL_PROFILE:04x}: {error}");
-    }
-
-    // MAC Bridge Service Profile (ME 45): never delete factory profile on mismatch.
-    if let Err(error) = create_or_reconcile(
-        session,
-        45,
-        TY_FS803G_BRIDGE_PROFILE,
-        &me::bridge_profile(),
-        &[1, 2, 3],
-        ReconcilePolicy::PreserveExisting,
-    ) {
-        println!(
-            "SCTY_TY_FS803G_BRIDGE_PROFILE_REUSED instance={TY_FS803G_BRIDGE_PROFILE:04x}: {error}"
-        );
-    }
 
     uplink::configure(session, port)?;
 
@@ -184,11 +162,12 @@ pub fn configure(
     // most shared upstream bandwidth available to other ONUs. Keep this policy
     // model-local; the platform transaction preserves it across temporary reads.
     // The 60-byte management floor avoids receive errors on HM2004-DU; require
-    // the final OMCI GET below to succeed before committing ownership.
+    // the final OMCI checks below to succeed before committing ownership.
     let floor_effect = provision.configure_grant_floors(Some(60), Some(1300))?;
     println!("SCTY_TY_FS803G_BUSINESS_GRANT_FLOOR id={id} bytes=1300 effect={floor_effect:?}");
 
     provision.verify_vendor_id(&vendor_bytes)?;
+    uplink::verify_profiles(&mut provision.session)?;
     println!(
         "SCTY_TY_FS803G_BRIDGE_SERVICE_READBACK_OK gem={port:04x} veip={TY_FS803G_VEIP_ENDPOINT:04x}"
     );

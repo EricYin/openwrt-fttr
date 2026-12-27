@@ -18,6 +18,11 @@ pub fn omci() -> Vec<AdapterCapability> {
         (cfg!(feature = "device-star"), "star", "STAR SG631"),
         (cfg!(feature = "device-zte"), "zte", "ZTE G1612 / F650A"),
         (cfg!(feature = "device-scty"), "scty", "SCTY TY-FS803G"),
+        (
+            cfg!(feature = "device-bcm68252"),
+            "bcm68252",
+            "Broadcom BCM68252 (manual discovery)",
+        ),
         (cfg!(feature = "device-fiberhome"), "fiberhome", "FiberHome"),
         (
             cfg!(feature = "device-realtek"),
@@ -117,6 +122,7 @@ mod tests {
             ("star", cfg!(feature = "device-star")),
             ("zte", cfg!(feature = "device-zte")),
             ("scty", cfg!(feature = "device-scty")),
+            ("bcm68252", cfg!(feature = "device-bcm68252")),
             ("fiberhome", cfg!(feature = "device-fiberhome")),
             ("realtek", cfg!(feature = "device-realtek")),
             ("umzq", cfg!(feature = "device-umzq")),

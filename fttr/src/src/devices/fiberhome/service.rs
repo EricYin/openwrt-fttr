@@ -12,12 +12,7 @@ pub(super) fn configure(
     cancellation: Option<Arc<AtomicBool>>,
 ) -> io::Result<()> {
     platform.resources().onu(id)?;
-    crate::devices::generic::service::configure_with_grant_floors(
-        platform,
-        id,
-        cancellation,
-        Some((60, 1300)),
-    )?;
+    crate::devices::bcm68252::discover(platform, id, cancellation, Some((60, 1300)))?;
     println!("FIBERHOME_HG6371_BRIDGE_READY id={id} business=1300 management=60 GEM_RX=unverified");
     Ok(())
 }

@@ -1,20 +1,26 @@
-//! TY-FS803G fixed uplink and Broadcom CMS GET/readback behavior.
+//! TY-FS803G bridge profiles, fixed uplink and Broadcom CMS GET/readback behavior.
 
 use super::service::{
     TY_FS803G_BRIDGE_PROFILE, TY_FS803G_GAL_PROFILE, TY_FS803G_PRIO_QUEUE, TY_FS803G_TCONT,
 };
 use crate::controller::business as me;
+pub(super) use crate::devices::bcm68252::create_and_check;
+use crate::devices::bcm68252::{self, ZeroReply};
 use crate::pon_engine::omci::{
     attributes::AttributeValue as V,
-    error::{invalid, is_instance_exists, is_unknown_instance},
+    error::{invalid, is_unknown_instance},
     OmciSession,
 };
 use std::io;
 
+#[cfg(test)]
+const BRIDGE_PROFILE: u16 = 45;
 const ANI: u16 = 47;
 const FILTER: u16 = 84;
 const IW: u16 = 266;
 const CTP: u16 = 268;
+#[cfg(test)]
+const GAL_PROFILE: u16 = 272;
 const ANI_PORT_NUM: u8 = 6;
 
 struct Binding<const N: usize> {
@@ -61,12 +67,16 @@ impl<const N: usize> Binding<N> {
             return Ok(());
         }
         create_and_check(session, self.class, instance, values, |session| {
-            if self.read(session, instance)? == Some(self.expected) {
-                Ok(())
-            } else {
-                Err(self.conflict(instance))
-            }
+            self.verify(session, instance)
         })
+    }
+
+    fn verify(&self, session: &mut OmciSession, instance: u16) -> io::Result<()> {
+        if self.read(session, instance)? == Some(self.expected) {
+            Ok(())
+        } else {
+            Err(self.conflict(instance))
+        }
     }
 
     fn retire(&self, session: &mut OmciSession, instance: u16) -> io::Result<()> {
@@ -81,20 +91,17 @@ impl<const N: usize> Binding<N> {
     }
 }
 
-/// CREATE cannot replace an instance. Both success and result 7 require a fresh,
-/// positive readback; result 7 followed by a stub never authorizes a DELETE.
-pub(super) fn create_and_check(
-    session: &mut OmciSession,
-    class: u16,
-    instance: u16,
-    values: &[(u8, V)],
-    check: impl FnOnce(&mut OmciSession) -> io::Result<()>,
-) -> io::Result<()> {
-    match session.create_attributes_once(class, instance, values) {
-        Ok(()) => check(session),
-        Err(error) if is_instance_exists(&error) => check(session),
-        Err(error) => Err(error),
-    }
+pub(super) fn ensure_profiles(session: &mut OmciSession) -> io::Result<()> {
+    bcm68252::ensure_profiles(
+        session,
+        TY_FS803G_GAL_PROFILE,
+        TY_FS803G_BRIDGE_PROFILE,
+        ZeroReply::ProbeWithCreate,
+    )
+}
+
+pub(super) fn verify_profiles(session: &mut OmciSession) -> io::Result<()> {
+    bcm68252::verify_profiles(session, TY_FS803G_GAL_PROFILE, TY_FS803G_BRIDGE_PROFILE)
 }
 
 fn ctp(port: u16) -> Binding<5> {

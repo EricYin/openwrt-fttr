@@ -2,6 +2,12 @@
 use crate::cwmp;
 use crate::model::BusinessPhase;
 
+#[cfg(any(
+    feature = "device-bcm68252",
+    feature = "device-scty",
+    feature = "device-fiberhome"
+))]
+mod bcm68252;
 #[cfg(feature = "device-cmiot")]
 pub(crate) mod cmiot;
 
@@ -117,6 +123,8 @@ pub(crate) fn cwmp_optical_source(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Adapter {
+    #[cfg(feature = "device-bcm68252")]
+    Bcm68252,
     #[cfg(feature = "device-hl202")]
     Hl202,
     #[cfg(feature = "device-hwtc")]
@@ -254,6 +262,11 @@ pub struct Capabilities {
 impl Adapter {
     pub fn capabilities(self) -> Capabilities {
         match self {
+            #[cfg(feature = "device-bcm68252")]
+            Self::Bcm68252 => Capabilities {
+                business: true,
+                shell_commands: false,
+            },
             #[cfg(feature = "device-hl202")]
             Self::Hl202 => Capabilities {
                 business: true,
@@ -306,6 +319,8 @@ impl Adapter {
     }
     pub fn status(self) -> BusinessPhase {
         match self {
+            #[cfg(feature = "device-bcm68252")]
+            Self::Bcm68252 => BusinessPhase::Configuring,
             #[cfg(feature = "device-hl202")]
             Self::Hl202 => BusinessPhase::Configuring,
             #[cfg(feature = "device-hwtc")]
@@ -328,6 +343,8 @@ impl Adapter {
     }
     pub fn verification_status(self) -> BusinessPhase {
         match self {
+            #[cfg(feature = "device-bcm68252")]
+            Self::Bcm68252 => BusinessPhase::Verifying,
             #[cfg(feature = "device-hwtc")]
             Self::Hwtc(hwtc::Profile::V152) => BusinessPhase::WanBootstrapPending,
             #[cfg(feature = "device-hwtc")]
@@ -387,6 +404,8 @@ impl Adapter {
             Self::Realtek => realtek::configure(platform, id, Some(token)),
             #[cfg(feature = "device-umzq")]
             Self::Umzq => umzq::configure(platform, id, Some(token)),
+            #[cfg(feature = "device-bcm68252")]
+            Self::Bcm68252 => bcm68252::discover(platform, id, Some(token), None),
             Self::GenericBridge => generic::service::configure(platform, id, Some(token)),
             _ => {
                 let _ = (id, token);
@@ -482,6 +501,8 @@ pub(crate) fn select_explicit(
     let equipment = identity.equipment_id.as_deref();
     match id {
         "generic" => Adapter::GenericBridge,
+        #[cfg(feature = "device-bcm68252")]
+        "bcm68252" => Adapter::Bcm68252,
         #[cfg(feature = "device-hl202")]
         "hl202" => Adapter::Hl202,
         #[cfg(feature = "device-hwtc")]
@@ -761,6 +782,13 @@ mod tests {
 
     #[test]
     fn explicit_omci_selection_forces_requested_adapter() {
+        let unknown = Default::default();
+        let manual = select_explicit("bcm68252", "TEST", &unknown, None);
+        #[cfg(feature = "device-bcm68252")]
+        assert_eq!(manual, Adapter::Bcm68252);
+        #[cfg(not(feature = "device-bcm68252"))]
+        assert_eq!(manual, Adapter::Unavailable);
+        assert_eq!(select("TEST", &unknown), Adapter::Unavailable);
         let identity = crate::model::OnuIdentity {
             equipment_id: Some("HG6371F-G-C".into()),
             ..Default::default()

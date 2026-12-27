@@ -39,6 +39,7 @@ fn capabilities_offline_queries_agree_without_controller_initialization() {
         (cfg!(feature = "device-zte"), "device-zte"),
         (cfg!(feature = "device-scty"), "device-scty"),
         (cfg!(feature = "device-fiberhome"), "device-fiberhome"),
+        (cfg!(feature = "device-bcm68252"), "device-bcm68252"),
         (cfg!(feature = "device-realtek"), "device-realtek"),
         (cfg!(feature = "device-umzq"), "device-umzq"),
         (cfg!(feature = "device-cmiot"), "device-cmiot"),

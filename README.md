@@ -103,6 +103,7 @@ make package/luci-app-fttr/compile V=s
 | `CONFIG_FTTR_DEVICE_ZTE` | `device-zte` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_SCTY` | `device-scty` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_FIBERHOME` | `device-fiberhome` | ✅ | ❌ |
+| `CONFIG_FTTR_DEVICE_BCM68252` | `device-bcm68252`（按设备手选 `omci_adapter 'bcm68252'`，未知型号可尝试动态建桥） | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_REALTEK` | `device-realtek` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_UMZQ` | `device-umzq` | ✅ | ❌ |
 | `CONFIG_FTTR_DEVICE_CMIOT` | `device-cmiot` | ✅ | ✅（仅未验证 CWMP 候选） |
