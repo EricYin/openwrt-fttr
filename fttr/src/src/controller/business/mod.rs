@@ -26,7 +26,7 @@ use crate::pon_engine::omci::{
     attributes::{AttributeCodec, AttributeContext, AttributeValue},
     error::{
         is_absent, is_attribute_failed_or_unknown, is_instance_exists, is_unknown_entity,
-        is_unknown_instance, omci_result,
+        is_unknown_instance, omci_result, result_code,
     },
     schema::{MeDefinition, MeRegistry},
     OmciSession,
@@ -39,8 +39,8 @@ use std::io;
 /// or CREATE `result=7` collisions unless ownership is explicitly established.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ReconcilePolicy<'a> {
-    /// Never DELETE an existing differing entity; return `InvalidData` on mismatch
-    /// or the OMCI `result=7` error on CREATE collision. Use for factory/probed
+    /// Never DELETE an existing differing entity; a CREATE collision requires
+    /// fresh matching readback before reuse. Use for factory/probed
     /// profiles (ME 45, ME 272) and unowned/new instances.
     PreserveExisting,
     /// Permit DELETE + re-CREATE ONLY when the existing entity's readback matches
@@ -81,6 +81,25 @@ pub enum WriteOutcome {
 impl WriteOutcome {
     pub const fn is_fully_verified(self) -> bool {
         matches!(self, Self::ExistingVerified | Self::CreatedVerified)
+    }
+
+    /// Require a subset of the attributes requested by the caller.
+    pub fn require_readback(self, class: u16, instance: u16, required: u16) -> io::Result<()> {
+        let verified = match self {
+            Self::ExistingVerified | Self::CreatedVerified => true,
+            Self::ExistingPartiallyVerified { readable_mask }
+            | Self::CreatedPartiallyVerified { readable_mask } => {
+                readable_mask & required == required
+            }
+            Self::AcceptedWithoutReadback => false,
+        };
+        if verified {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                "required OMCI readback missing class={class} instance={instance:04x} mask={required:04x}: {self:?}"
+            )))
+        }
     }
 }
 
@@ -248,8 +267,9 @@ fn verify_delete_ownership(
 /// - `result=9` (`AttributeFailedOrUnknown`) on GET inspects `unsupported_mask | failed_mask`
 ///   and retries reading the supported attribute subset instead of blindly deleting an
 ///   entity whose ownership was never established.
-/// - DELETE on mismatch or CREATE `result=7` (`InstanceExists`) is allowed ONLY when
-///   `policy` explicitly proves ownership (never under [`ReconcilePolicy::PreserveExisting`]).
+/// - DELETE on mismatch requires explicit ownership. CREATE `result=7` triggers
+///   a fresh read: reuse a matching entity without deleting it; never use the
+///   collision itself as proof that it is safe to delete.
 /// - Post-CREATE readback returns [`WriteOutcome`] so callers always see full vs
 ///   partial vs unverified acceptance.
 pub fn create_or_reconcile(
@@ -306,15 +326,25 @@ pub fn create_or_reconcile(
     match session.create_attributes(class, instance, attributes) {
         Ok(()) => {}
         Err(error) if is_instance_exists(&error) => {
-            // G.988 §A.3.2 result=7 (InstanceExists): only replace if policy explicitly
-            // proves ownership (probing identifying attributes if needed).
-            if matches!(policy, ReconcilePolicy::PreserveExisting) {
-                return Err(error);
-            }
-            verify_delete_ownership(session, class, instance, policy, None, true)?;
-            println!("REPLACING_OWNED_EXISTING_INSTANCE class={class} instance={instance:04x}");
-            session.delete(class, instance)?;
-            session.create_attributes(class, instance, attributes)?;
+            return match session.verify_attributes(class, instance, &expected) {
+                Ok(()) => Ok(WriteOutcome::ExistingVerified),
+                Err(error) if is_attribute_failed_or_unknown(&error) => {
+                    let problem = omci_result(&error).map_or(0, |r| r.problem_mask());
+                    let readable = filter_readable_indices(def, read_indices, problem);
+                    if readable.is_empty() {
+                        return Err(error);
+                    }
+                    session.verify_attributes(
+                        class,
+                        instance,
+                        &read_expectations(attributes, &readable)?,
+                    )?;
+                    Ok(WriteOutcome::ExistingPartiallyVerified {
+                        readable_mask: AttributeCodec::read_mask(def, &readable)?,
+                    })
+                }
+                Err(error) => Err(error),
+            };
         }
         Err(error) => return Err(error),
     }
@@ -395,13 +425,145 @@ fn block_matches(
     })
 }
 
+/// Preserve factory profile parameters, but prove the profile exists before
+/// a model attaches a new bridge port or GEM IW TP to it.
+pub(crate) fn ensure_bridge_profile(
+    session: &mut OmciSession,
+    class: u16,
+    instance: u16,
+    attributes: &[(u8, AttributeValue)],
+    indices: &[u8],
+) -> io::Result<()> {
+    match create_or_reconcile(
+        session,
+        class,
+        instance,
+        attributes,
+        indices,
+        ReconcilePolicy::PreserveExisting,
+    ) {
+        Ok(outcome) if outcome != WriteOutcome::AcceptedWithoutReadback => return Ok(()),
+        Ok(_) => {}
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidData
+                || matches!(result_code(&error), Some(2 | 3 | 7 | 9)) => {}
+        Err(error) => return Err(error),
+    }
+    session.read_attributes(class, instance, &[1])?;
+    println!("FACTORY_PROFILE_REUSED class={class} instance={instance:04x}");
+    Ok(())
+}
+
+/// Retire the exact standard bridge chain created by our slot templates. A
+/// numerically matching ME instance alone is not evidence of ownership.
+pub fn retire_slot_bridge(
+    session: &mut OmciSession,
+    gem: u16,
+    alloc: u16,
+    bridge: u16,
+) -> io::Result<bool> {
+    let n = AttributeValue::number;
+    let ani = [(1, n(bridge.into())), (3, n(5)), (4, n(gem.into()))];
+    let iw = [(1, n(gem.into())), (2, n(1)), (3, n(bridge.into()))];
+    for (class, indices, expected) in [(47, &[1, 3, 4][..], &ani[..]), (266, &[1, 2, 3], &iw)] {
+        match session.read_attributes(class, gem, indices) {
+            Ok(block) if block_matches(&block, expected) => {}
+            Ok(_) => return Ok(false),
+            Err(error)
+                if is_absent(&error)
+                    || is_attribute_failed_or_unknown(&error)
+                    || result_code(&error) == Some(2) =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let ctp = match session.read_attributes(268, gem, &[1, 2, 3]) {
+        Ok(block) if block_matches(&block, &[(1, n(gem.into())), (3, n(3))]) => block,
+        Ok(_) => return Ok(false),
+        Err(error)
+            if is_absent(&error)
+                || is_attribute_failed_or_unknown(&error)
+                || result_code(&error) == Some(2) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(tcont) = ctp
+        .attributes
+        .iter()
+        .find(|a| a.definition.index == 2)
+        .and_then(|a| a.value.unsigned())
+        .and_then(|n| u16::try_from(n).ok())
+    else {
+        return Ok(false);
+    };
+    match session.read_attributes(262, tcont, &[1]) {
+        Ok(block) if block_matches(&block, &[(1, n(alloc.into()))]) => {}
+        Ok(_) => return Ok(false),
+        Err(error)
+            if is_absent(&error)
+                || is_attribute_failed_or_unknown(&error)
+                || result_code(&error) == Some(2) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    }
+    let has_filter = match session.read_attributes(84, gem, &[1, 2, 3]) {
+        Ok(block) if block_matches(&block, &vlan_filter()) => true,
+        Ok(_) => return Ok(false), // Preserve a non-default VLAN policy and its bridge.
+        Err(error) if is_absent(&error) => false,
+        Err(error) if is_attribute_failed_or_unknown(&error) || result_code(&error) == Some(2) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    for class in [84, 47, 266, 268] {
+        if class == 84 && !has_filter {
+            continue;
+        }
+        match session.delete(class, gem) {
+            Ok(()) => {}
+            Err(error) if is_unknown_instance(&error) => {}
+            Err(error) => return Err(error),
+        }
+        // An acknowledged DELETE is not sufficient to remove the next
+        // dependency. Read an attribute that was readable in the preflight.
+        match session.read_attributes(class, gem, &[1]) {
+            Err(error) if is_unknown_instance(&error) => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("OMCI DELETE not confirmed class={class} instance={gem:04x}"),
+                ))
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Standard ITU-T G.988 §9.2.2 ME 262 (`T-CONT`) Alloc-ID assignment with readback.
 pub fn assign_tcont(session: &mut OmciSession, instance: u16, alloc: u16) -> io::Result<()> {
+    let expected = [(1, AttributeValue::number(alloc.into()))];
     let before = session.read_attributes(262, instance, &[1])?;
-    if before.attributes[0].value.unsigned() != Some(alloc.into()) {
-        session.set_attributes(262, instance, &[(1, AttributeValue::number(alloc as u32))])?;
+    if block_matches(&before, &expected) {
+        return Ok(());
     }
-    session.verify_attributes(262, instance, &[(1, AttributeValue::number(alloc.into()))])
+    match session.set_attributes(262, instance, &expected) {
+        Ok(()) => {}
+        // The PLOAM binding can settle between the first GET and this SET. Some
+        // ONUs reject OMCI writes to Alloc-ID; only a fresh match proves binding.
+        Err(error)
+            if matches!(result_code(&error), Some(2 | 3))
+                || omci_result(&error)
+                    .is_some_and(|r| r.result == 9 && r.unsupported_mask == 0x8000) => {}
+        Err(error) => return Err(error),
+    }
+    session.verify_attributes(262, instance, &expected)
 }
 
 /// Creates a standard bidirectional GEM Port Network CTP (ME 268) and MAC-bridged
@@ -576,6 +738,49 @@ mod tests {
         }
     }
 
+    fn get_reply(mask: u16, attrs: &[u8]) -> [u8; 32] {
+        let mut payload = [0; 32];
+        payload[1..3].copy_from_slice(&mask.to_be_bytes());
+        payload[3..3 + attrs.len()].copy_from_slice(attrs);
+        payload
+    }
+
+    #[test]
+    fn stale_slot_retirement_checks_live_ownership_and_delete_readback() {
+        let gem = 0x0100;
+        let alloc = 0x0120;
+        let mut absent = [0; 32];
+        absent[0] = 5;
+        let ani = get_reply(0xb000, &[0, 1, 5, 1, 0]);
+        let iw = get_reply(0xe000, &[1, 0, 1, 0, 1]);
+        let ctp = get_reply(0xe000, &[1, 0, 0x80, 0, 3]);
+        let prefix = [(0x49, 47, ani), (0x49, 266, iw), (0x49, 268, ctp)];
+
+        let mut foreign = prefix.to_vec();
+        foreign.push((0x49, 262, get_reply(0x8000, &[1, 0x21])));
+        let mut session = OmciSession::new(Script::new(foreign));
+        assert!(!retire_slot_bridge(&mut session, gem, alloc, 1).unwrap());
+
+        let mut verified = prefix.to_vec();
+        verified.extend([
+            (0x49, 262, get_reply(0x8000, &[1, 0x20])),
+            (0x49, 84, absent),
+        ]);
+        let mut not_deleted = verified.clone();
+        not_deleted.extend([(0x46, 47, [0; 32]), (0x49, 47, get_reply(0x8000, &[0, 1]))]);
+        let mut session = OmciSession::new(Script::new(not_deleted));
+        assert!(retire_slot_bridge(&mut session, gem, alloc, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("DELETE not confirmed"));
+
+        for class in [47, 266, 268] {
+            verified.extend([(0x46, class, [0; 32]), (0x49, class, absent)]);
+        }
+        let mut session = OmciSession::new(Script::new(verified));
+        assert!(retire_slot_bridge(&mut session, gem, alloc, 1).unwrap());
+    }
+
     #[test]
     fn invalid_create_cannot_probe_or_delete_an_existing_entity() {
         let mut session = OmciSession::new(NoTraffic);
@@ -665,8 +870,11 @@ mod tests {
         get_5[0] = 5;
         let mut create_7 = [0u8; 32];
         create_7[0] = 7;
-        let mut session =
-            OmciSession::new(Script::new(vec![(0x49, 272, get_5), (0x44, 272, create_7)]));
+        let mut session = OmciSession::new(Script::new(vec![
+            (0x49, 272, get_5),
+            (0x44, 272, create_7),
+            (0x49, 272, get_diff),
+        ]));
         let err = create_or_reconcile(
             &mut session,
             272,
@@ -676,7 +884,27 @@ mod tests {
             ReconcilePolicy::PreserveExisting,
         )
         .unwrap_err();
-        assert_eq!(result_code(&err), Some(7));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut get_match = get_diff;
+        get_match[3..5].copy_from_slice(&48u16.to_be_bytes());
+        let mut session = OmciSession::new(Script::new(vec![
+            (0x49, 272, get_5),
+            (0x44, 272, create_7),
+            (0x49, 272, get_match),
+        ]));
+        assert_eq!(
+            create_or_reconcile(
+                &mut session,
+                272,
+                1,
+                &gal(),
+                &[1],
+                ReconcilePolicy::PreserveExisting,
+            )
+            .unwrap(),
+            WriteOutcome::ExistingVerified
+        );
     }
 
     #[test]

@@ -11,7 +11,6 @@ use std::{collections::BTreeMap, io};
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ExistingPort {
     pub instance: u16,
-    pub bridge: u16,
     pub port_num: u8,
 }
 
@@ -19,9 +18,9 @@ pub(super) struct BridgeInventory {
     pub tcont: u16,
     pub endpoints: Vec<(u16, bool)>,
     /// Endpoint (UNI/VEIP) that already has a MAC bridge port in the ONU MIB.
-    pub ports: BTreeMap<u16, ExistingPort>,
+    pub ports: BTreeMap<(u16, bool, u16), ExistingPort>,
     /// Endpoint whose EVTO is already associated with it.
-    pub evtos: BTreeMap<u16, u16>,
+    pub evtos: BTreeMap<(u16, bool), u16>,
     /// Bridge port numbers already in use, so a new port never collides.
     pub used_port_numbers: Vec<u8>,
     /// GEM-side (TpType 5) bridge ports as (bridge port instance, GEM instance,
@@ -44,8 +43,8 @@ impl BridgeInventory {
         let mut tconts = Vec::new();
         let mut unis = Vec::new();
         let mut veips = Vec::new();
-        let mut ports: BTreeMap<u16, ExistingPort> = BTreeMap::new();
-        let mut evtos: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut ports = BTreeMap::new();
+        let mut evtos = BTreeMap::new();
         let mut used_port_numbers = Vec::new();
         let mut gem_side = Vec::new();
         let mut gem_ctps = BTreeMap::new();
@@ -87,12 +86,11 @@ impl BridgeInventory {
                     }
                     if kind == 5 {
                         gem_side.push((entity.entity_id, tp, port_num.unwrap_or(0)));
-                    } else {
+                    } else if matches!(kind, 1 | 11) {
                         ports.insert(
-                            tp,
+                            (tp, kind == 11, bridge),
                             ExistingPort {
                                 instance: entity.entity_id,
-                                bridge,
                                 port_num: port_num.unwrap_or(0),
                             },
                         );
@@ -107,7 +105,9 @@ impl BridgeInventory {
                         continue;
                     }
                     if let Ok(pointer) = u16::try_from(pointer) {
-                        evtos.entry(pointer).or_insert(entity.entity_id);
+                        evtos
+                            .entry((pointer, kind == 10))
+                            .or_insert(entity.entity_id);
                     }
                 }
                 268 => {

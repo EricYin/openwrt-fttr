@@ -40,14 +40,10 @@ pub(super) fn configure(
     println!("REALTEK_TYFCA1_GRANT_FLOORS id={id} effect={floor_effect:?}");
     let session = &mut provision.session;
 
-    // Retire stale GEM/ANI entities and bridge ports from previous configurations
-    let _ = session.delete(47, port);
-    let _ = session.delete(266, port);
-    let _ = session.delete(268, port);
-    let _ = session.delete(84, port);
-    for bp in [0x0201, 0x0202, 0x0203, 0x0601] {
-        let _ = session.delete(171, bp);
-        let _ = session.delete(47, bp);
+    for old in platform.all_allocations() {
+        if old.gem_id != port {
+            me::retire_slot_bridge(session, old.gem_id, old.alloc_id, TYFCA1_BRIDGE_PROFILE)?;
+        }
     }
 
     // 1. Assign business Alloc-ID to T-CONT 0x8000
@@ -55,62 +51,49 @@ pub(super) fn configure(
     assign_tcont(session, TYFCA1_TCONT, alloc)?;
 
     // 2. GAL Ethernet profile (ME 272): never delete factory profile on mismatch.
-    let _ = create_or_reconcile(
-        session,
-        272,
-        TYFCA1_GAL_PROFILE,
-        &me::gal(),
-        &[1],
-        ReconcilePolicy::PreserveExisting,
-    );
+    me::ensure_bridge_profile(session, 272, TYFCA1_GAL_PROFILE, &me::gal(), &[1])?;
 
     // 3. MAC Bridge Service Profile (ME 45): never delete factory profile on mismatch.
-    let _ = create_or_reconcile(
+    me::ensure_bridge_profile(
         session,
         45,
         TYFCA1_BRIDGE_PROFILE,
         &me::bridge_profile(),
         &[1, 2, 3],
-        ReconcilePolicy::PreserveExisting,
-    );
+    )?;
 
     // 4. GEM Port Network CTP (ME 268) & GEM IW TP (ME 266)
     println!("REALTEK_TYFCA1_CREATE_GEM id={id} gem={port:04x}");
-    let slot_port_id = [(1, V::number(port.into()))];
-    let _ = create_or_reconcile(
+    create_or_reconcile(
         session,
         268,
         port,
         &me::gem_ctp(port, TYFCA1_TCONT, TYFCA1_TCONT),
         &[1, 2, 3],
-        ReconcilePolicy::ReplaceIfOwned {
-            identifying: &slot_port_id,
-        },
-    )?;
-    let _ = create_or_reconcile(
+        ReconcilePolicy::PreserveExisting,
+    )?
+    .require_readback(268, port, 0xe000)?;
+    create_or_reconcile(
         session,
         266,
         port,
         &me::gem_iw(port, TYFCA1_BRIDGE_PROFILE, TYFCA1_GAL_PROFILE),
-        &[1, 2, 3, 4, 7],
-        ReconcilePolicy::ReplaceIfOwned {
-            identifying: &slot_port_id,
-        },
-    )?;
+        &[1, 2, 3],
+        ReconcilePolicy::PreserveExisting,
+    )?
+    .require_readback(266, port, 0xe000)?;
 
     // 5. Uplink ANI Bridge Port (ME 47, tp_type=5 GEM IW TP, port_num=6)
     let ani_port_num = 6u8;
-    let ani_owner = [(3, V::number(5)), (4, V::number(port.into()))];
-    let _ = create_or_reconcile(
+    create_or_reconcile(
         session,
         47,
         port,
         &me::bridge_port(TYFCA1_BRIDGE_PROFILE, ani_port_num, 5, port),
-        &[1, 2, 3, 4],
-        ReconcilePolicy::ReplaceIfOwned {
-            identifying: &ani_owner,
-        },
-    )?;
+        &[1, 3, 4],
+        ReconcilePolicy::PreserveExisting,
+    )?
+    .require_readback(47, port, 0xb000)?;
 
     // 6. VEIP Interface (ME 329 instance 0x0601)
     // Unlock VEIP: AdministrativeState = 0
@@ -125,10 +108,7 @@ pub(super) fn configure(
     // Create VEIP Bridge Port (ME 47, tp_type=11 VEIP, port_num=1)
     let veip_port_num = 1u8;
     let veip_bp_inst = TYFCA1_VEIP_BP;
-    let _ = session.delete(171, veip_bp_inst);
-    let _ = session.delete(47, veip_bp_inst);
-
-    let _ = create_or_reconcile(
+    create_or_reconcile(
         session,
         47,
         veip_bp_inst,
@@ -138,29 +118,23 @@ pub(super) fn configure(
             11,
             TYFCA1_VEIP_ENDPOINT,
         ),
-        &[1, 2, 3, 4],
-        ReconcilePolicy::ReplaceVerifiedSlotOwned,
-    )?;
+        &[1, 3, 4],
+        ReconcilePolicy::PreserveExisting,
+    )?
+    .require_readback(47, veip_bp_inst, 0xb000)?;
 
     // Create VEIP EVTO (ME 171, association_type=10 VEIP)
-    let _ = create_or_reconcile(
+    create_or_reconcile(
         session,
         171,
         veip_bp_inst,
         &me::evto(10, TYFCA1_VEIP_ENDPOINT),
         &[1, 7],
-        ReconcilePolicy::ReplaceVerifiedSlotOwned,
-    )?;
+        ReconcilePolicy::PreserveExisting,
+    )?
+    .require_readback(171, veip_bp_inst, 0x8200)?;
 
-    // Downstream mode transparent (1)
-    let _ = session.set_attributes(171, veip_bp_inst, &[(5, V::number(1))]);
-
-    // Apply transparent tagging rule table
-    if let Err(e) = me::apply_transparent_evto_table(
-        session,
-        veip_bp_inst,
-        me::EvtoTablePolicy::PreserveExisting,
-    ) {
+    if let Err(e) = me::evto::configure_transparent_evto_if_empty(session, veip_bp_inst) {
         println!("REALTEK_TYFCA1_VEIP_EVTO_TABLE_SKIPPED instance={veip_bp_inst:04x}: {e}");
     }
 
@@ -176,39 +150,29 @@ pub(super) fn configure(
         // Unlock physical LAN UNI
         let _ = session.set_attributes(11, endpoint, &[(1, V::number(0))]);
 
-        // Delete stale bridge port or EVTO if already exist on this instance
-        let _ = session.delete(171, bp_inst);
-        let _ = session.delete(47, bp_inst);
-
         // Create UNI Bridge Port (ME 47, tp_type=1 PPTP UNI)
-        let _ = create_or_reconcile(
+        create_or_reconcile(
             session,
             47,
             bp_inst,
             &me::bridge_port(TYFCA1_BRIDGE_PROFILE, uni_port_num, 1, endpoint),
-            &[1, 2, 3, 4],
-            ReconcilePolicy::ReplaceVerifiedSlotOwned,
-        )?;
+            &[1, 3, 4],
+            ReconcilePolicy::PreserveExisting,
+        )?
+        .require_readback(47, bp_inst, 0xb000)?;
 
         // Create EVTO (ME 171, association_type=2 PPTP Ethernet UNI)
-        let _ = create_or_reconcile(
+        create_or_reconcile(
             session,
             171,
             bp_inst,
             &me::evto(2, endpoint),
             &[1, 7],
-            ReconcilePolicy::ReplaceVerifiedSlotOwned,
-        )?;
+            ReconcilePolicy::PreserveExisting,
+        )?
+        .require_readback(171, bp_inst, 0x8200)?;
 
-        // Downstream mode transparent (1)
-        let _ = session.set_attributes(171, bp_inst, &[(5, V::number(1))]);
-
-        // Apply transparent tagging rule table
-        if let Err(e) = me::apply_transparent_evto_table(
-            session,
-            bp_inst,
-            me::EvtoTablePolicy::PreserveExisting,
-        ) {
+        if let Err(e) = me::evto::configure_transparent_evto_if_empty(session, bp_inst) {
             println!("REALTEK_TYFCA1_EVTO_TABLE_SKIPPED instance={bp_inst:04x}: {e}");
         }
 

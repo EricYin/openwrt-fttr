@@ -8,7 +8,11 @@
 //! - Single-tagged frames (`0xF800_0000`, `0xE800_0000`) -> pass through unchanged
 //! - Double-tagged frames (`0xE800_0000`, `0xE800_0000`) -> pass through unchanged
 
-use crate::pon_engine::omci::{attributes::AttributeValue as V, OmciSession};
+use crate::pon_engine::omci::{
+    attributes::AttributeValue as V,
+    error::{omci_result, result_code},
+    OmciSession,
+};
 use std::io;
 
 /// Policy for applying the three standard G.988 §9.3.13 transparent pass-through rules
@@ -65,6 +69,62 @@ fn validate_row_alignment(table: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Configure downstream mode and transparent rows only for an empty EVTO.
+/// The downstream mode is part of an existing VLAN policy too.
+pub(crate) fn configure_transparent_evto_if_empty(
+    session: &mut OmciSession,
+    instance: u16,
+) -> io::Result<EvtoOutcome> {
+    let before = session.get_table(171, instance, 0x0400)?;
+    if !before.is_empty() {
+        return Ok(EvtoOutcome::PreservedExisting {
+            bytes: before.len(),
+        });
+    }
+
+    let mode = [(5, V::number(1))];
+    let unsupported = |error: &io::Error| {
+        matches!(result_code(error), Some(2 | 3))
+            || omci_result(error).is_some_and(|r| r.result == 9 && r.unsupported_mask == 0x0800)
+    };
+    let result = session
+        .set_attributes(171, instance, &mode)
+        .and_then(|()| session.verify_attributes(171, instance, &mode));
+    match result {
+        Ok(()) => {}
+        Err(error) if unsupported(&error) => {
+            println!("EVTO_DOWNSTREAM_MODE_UNSUPPORTED instance={instance:04x}: {error}");
+        }
+        Err(error) => return Err(error),
+    }
+    populate_empty_table(session, instance, &transparent_evto_rules())
+}
+
+fn populate_empty_table(
+    session: &mut OmciSession,
+    instance: u16,
+    rules: &[[u8; 16]; 3],
+) -> io::Result<EvtoOutcome> {
+    for (index, row) in rules.iter().enumerate() {
+        session
+            .set_attributes(171, instance, &[(6, V::octets(row))])
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("EVTO SET instance={instance:04x} row={index}: {error}"),
+                )
+            })?;
+    }
+    let after = session.get_table(171, instance, 0x0400)?;
+    if after.as_slice() != rules.as_flattened() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("EVTO transparent table readback differs instance={instance:04x}"),
+        ));
+    }
+    Ok(EvtoOutcome::AppliedTransparent { bytes: after.len() })
+}
+
 /// Applies the standard G.988 §9.3.13 transparent pass-through rules to ME 171
 /// `instance` according to `policy` and verifies full table readback via GET NEXT.
 pub fn apply_transparent_evto_table(
@@ -82,26 +142,7 @@ pub fn apply_transparent_evto_table(
                     bytes: before.len(),
                 });
             }
-            let mut expected = Vec::with_capacity(48);
-            for (index, row) in rules.iter().enumerate() {
-                session
-                    .set_attributes(171, instance, &[(6, V::octets(row))])
-                    .map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("EVTO SET instance={instance:04x} row={index}: {error}"),
-                        )
-                    })?;
-                expected.extend_from_slice(row);
-            }
-            let after = session.get_table(171, instance, 0x0400)?;
-            if after != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("EVTO transparent table readback differs instance={instance:04x}"),
-                ));
-            }
-            Ok(EvtoOutcome::AppliedTransparent { bytes: after.len() })
+            populate_empty_table(session, instance, &rules)
         }
         EvtoTablePolicy::MergeMissing => {
             validate_row_alignment(&before)?;
@@ -199,6 +240,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, EvtoOutcome::PreservedExisting { bytes: 16 });
+        let outcome =
+            configure_transparent_evto_if_empty(&mut session(table_replies(&existing)), 0x0201)
+                .unwrap();
+        assert_eq!(outcome, EvtoOutcome::PreservedExisting { bytes: 16 });
+    }
+
+    #[test]
+    fn configure_empty_table_tolerates_unsupported_mode_but_not_busy() {
+        for result in [2, 6] {
+            let mut replies = table_replies(&[]);
+            let mut mode = [0; 32];
+            mode[0] = result;
+            replies.push((0x48, mode));
+            if result == 2 {
+                replies.extend([(0x48, [0; 32]); 3]);
+                replies.extend(table_replies(transparent_evto_rules().as_flattened()));
+            }
+            let outcome = configure_transparent_evto_if_empty(&mut session(replies), 0x0201);
+            if result == 2 {
+                assert_eq!(
+                    outcome.unwrap(),
+                    EvtoOutcome::AppliedTransparent { bytes: 48 }
+                );
+            } else {
+                assert_eq!(result_code(&outcome.unwrap_err()), Some(6));
+            }
+        }
     }
 
     #[test]

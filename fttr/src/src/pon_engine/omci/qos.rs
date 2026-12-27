@@ -132,6 +132,8 @@ pub struct GemQueuePlan {
     pub upstream_resolution: UpstreamTmResolution,
     pub downstream_queue_pointer: u16,
     pub compatible_downstream_queue_pointers: BTreeSet<u16>,
+    /// Live or uploaded RelatedPort positively identifies a different UNI.
+    pub other_uni_queue_pointers: BTreeSet<u16>,
     pub downstream_resolution: DownstreamQueueResolution,
 }
 
@@ -144,6 +146,13 @@ impl GemQueuePlan {
     /// True when `current` is already a valid ME 268 attr 7 downstream queue pointer.
     pub fn is_compatible_downstream_queue(&self, current: u16) -> bool {
         self.compatible_downstream_queue_pointers.contains(&current)
+    }
+
+    pub fn should_replace_downstream_queue(&self, current: u16) -> bool {
+        self.downstream_queue_pointer != NULL_POINTER_ZERO
+            && !self.is_compatible_downstream_queue(current)
+            && (current & 0x8000 != 0 && current != 0xffff
+                || self.other_uni_queue_pointers.contains(&current))
     }
 }
 
@@ -391,10 +400,15 @@ pub fn resolve_gem_queues(
     // - For multi-endpoint MAC-bridged GEMs or VEIP endpoints (which need not expose
     //   downstream ME 277 queues), use legal null pointer 0x0000.
     let mut compatible_downstream_queue_pointers = BTreeSet::from([NULL_POINTER_ZERO]);
+    let mut other_uni_queue_pointers = BTreeSet::new();
     let (downstream_queue_pointer, downstream_resolution) = match endpoints {
         [(uni_id, false)] => {
-            let (preferred, all_uni_queues) =
-                resolve_downstream_uni_queues(mib, session.as_deref_mut(), *uni_id)?;
+            let (preferred, all_uni_queues) = resolve_downstream_uni_queues(
+                mib,
+                session.as_deref_mut(),
+                *uni_id,
+                &mut other_uni_queue_pointers,
+            )?;
             compatible_downstream_queue_pointers.extend(all_uni_queues);
             match preferred {
                 Some(res @ DownstreamQueueResolution::DedicatedUniQueue { queue_id, .. }) => {
@@ -431,6 +445,7 @@ pub fn resolve_gem_queues(
         upstream_resolution,
         downstream_queue_pointer,
         compatible_downstream_queue_pointers,
+        other_uni_queue_pointers,
         downstream_resolution,
     })
 }
@@ -439,6 +454,7 @@ fn resolve_downstream_uni_queues(
     mib: &MibReport,
     mut session: Option<&mut OmciSession>,
     uni_id: u16,
+    other_uni_queue_pointers: &mut BTreeSet<u16>,
 ) -> io::Result<(Option<DownstreamQueueResolution>, BTreeSet<u16>)> {
     let mut downstream_ids: Vec<u16> = mib
         .entities
@@ -461,6 +477,8 @@ fn resolve_downstream_uni_queues(
                 if best.is_none_or(|(bp, bi)| (priority, queue_id) < (bp, bi)) {
                     best = Some((priority, queue_id));
                 }
+            } else if rp >> 16 != 0 && rp >> 16 != 0xffff {
+                other_uni_queue_pointers.insert(queue_id);
             }
         }
     }
@@ -485,7 +503,8 @@ pub fn resolve_downstream_uni_queue(
     session: Option<&mut OmciSession>,
     uni_id: u16,
 ) -> io::Result<Option<DownstreamQueueResolution>> {
-    resolve_downstream_uni_queues(mib, session, uni_id).map(|(preferred, _)| preferred)
+    resolve_downstream_uni_queues(mib, session, uni_id, &mut BTreeSet::new())
+        .map(|(preferred, _)| preferred)
 }
 
 #[cfg(test)]
