@@ -86,8 +86,9 @@ impl PlatformBackend for Hm2004Du {
         vendor: [u8; 4],
         requests: &Receiver<WorkerRequest>,
         wake: Arc<Wake>,
+        evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
-        health::watch(platform, id, cancellation, vendor, requests, wake)
+        health::watch(platform, id, cancellation, vendor, requests, wake, evidence)
     }
 }
 

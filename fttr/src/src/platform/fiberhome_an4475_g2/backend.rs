@@ -78,6 +78,7 @@ impl PlatformBackend for An4475G2 {
         _vendor: [u8; 4],
         requests: &std::sync::mpsc::Receiver<crate::controller::inventory::WorkerRequest>,
         wake: std::sync::Arc<crate::platform::openwrt::wake::Wake>,
+        _evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
         health::watch(platform, id, cancellation, requests, wake)
     }

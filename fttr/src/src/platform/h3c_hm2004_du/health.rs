@@ -1,6 +1,6 @@
 //! Bounded OMCI GET diagnostic. The optional OMCC trial restores register settings on exit.
 use super::omci::fmcs::{decode_envelope, PacketSocket};
-use crate::controller::health_policy as policy;
+use crate::controller::{health::OmciEvidence, health_policy as policy};
 use crate::platform::{
     context::PlatformContext,
     openwrt::{onu_lock::lock_onu, wake::Wake},
@@ -110,7 +110,7 @@ pub fn diagnostic(platform: PlatformContext) -> io::Result<()> {
                 "live ONU vendor identity unavailable",
             )
         })?;
-    run(platform, options, None, vendor, None, None)
+    run(platform, options, None, vendor, None, None, None)
 }
 pub(crate) fn watch(
     platform: PlatformContext,
@@ -119,6 +119,7 @@ pub(crate) fn watch(
     vendor: [u8; 4],
     requests: &std::sync::mpsc::Receiver<super::inventory::WorkerRequest>,
     wake: std::sync::Arc<Wake>,
+    evidence: &std::sync::Mutex<OmciEvidence>,
 ) -> io::Result<()> {
     run(
         platform,
@@ -134,6 +135,7 @@ pub(crate) fn watch(
         vendor,
         Some(requests),
         Some(wake),
+        Some(evidence),
     )
 }
 fn run(
@@ -143,6 +145,7 @@ fn run(
     vendor: [u8; 4],
     requests: Option<&std::sync::mpsc::Receiver<super::inventory::WorkerRequest>>,
     wake: Option<std::sync::Arc<Wake>>,
+    evidence: Option<&std::sync::Mutex<OmciEvidence>>,
 ) -> io::Result<()> {
     let Options {
         id, seconds, watch, ..
@@ -365,9 +368,21 @@ fn run(
                     let cancel = cancellation
                         .clone()
                         .unwrap_or_else(|| std::sync::Arc::new(AtomicBool::new(false)));
-                    if crate::controller::onu_reboot::handle_worker(platform, request, cancel) {
-                        next_get = resume_after_omci(&mut last_get, &mut watchdog_start, false);
+                    if crate::controller::onu_reboot::handle_worker(
+                        platform,
+                        request,
+                        cancel,
+                        || {
+                            drop(carrier_lease.take());
+                            resume_after_omci(&mut last_get, &mut watchdog_start, false, evidence);
+                            super::vport::set_port_up(id, false)
+                        },
+                    )? {
+                        return Ok(());
                     }
+                    // A fresh GET is required after an uncertain send. Rejected
+                    // or unsent requests don't close the port in handle_worker.
+                    next_get = Instant::now();
                 }
                 super::inventory::WorkerRequest::OmciMailbox(request) => {
                     let _ = request.reply.send(Err(io::Error::other(
@@ -378,14 +393,16 @@ fn run(
                     let result = super::fec::run(platform, &request, cancellation.clone());
                     let responsive = result.is_ok();
                     let _ = request.reply.send(result);
-                    next_get = resume_after_omci(&mut last_get, &mut watchdog_start, responsive);
+                    next_get =
+                        resume_after_omci(&mut last_get, &mut watchdog_start, responsive, evidence);
                 }
                 super::inventory::WorkerRequest::Attribute(request) => {
                     let result =
                         super::attribute_probe::run(platform, &request, cancellation.clone());
                     let responsive = result.is_ok();
                     let _ = request.reply.send(result);
-                    next_get = resume_after_omci(&mut last_get, &mut watchdog_start, responsive);
+                    next_get =
+                        resume_after_omci(&mut last_get, &mut watchdog_start, responsive, evidence);
                 }
                 super::inventory::WorkerRequest::Mib(request) => {
                     let result = if Instant::now() >= request.deadline {
@@ -409,7 +426,8 @@ fn run(
                     // The upload is serialized with health GETs under the same lock.
                     // Resume with fresh evidence, without rerunning business provisioning.
                     // A completed, validated upload is fresh OMCI liveness evidence.
-                    next_get = resume_after_omci(&mut last_get, &mut watchdog_start, complete);
+                    next_get =
+                        resume_after_omci(&mut last_get, &mut watchdog_start, complete, evidence);
                 }
             }
         }
@@ -424,7 +442,8 @@ fn run(
         {
             if let Some(collector) = telemetry.as_mut() {
                 let responsive = collector.refresh();
-                next_get = resume_after_omci(&mut last_get, &mut watchdog_start, responsive);
+                next_get =
+                    resume_after_omci(&mut last_get, &mut watchdog_start, responsive, evidence);
             }
             next_telemetry = Instant::now() + Duration::from_secs(60);
         }
@@ -492,7 +511,9 @@ fn run(
                                         || *observed_vendor.get_or_insert(reported) == reported)
                                 {
                                     matched += 1;
-                                    last_get = Some(Instant::now());
+                                    let now = Instant::now();
+                                    last_get = Some(now);
+                                    record_liveness(evidence, last_get);
                                 }
                                 if !watch {
                                     println!(
@@ -546,6 +567,9 @@ fn run(
         }
         observations.report(id, Instant::now());
         if watch && last_get.unwrap_or(watchdog_start).elapsed() >= Duration::from_secs(30) {
+            if let Some(evidence) = evidence {
+                evidence.lock().unwrap().watch_lost = true;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "OMCI watch lost ONU; supervisor must revalidate service configuration",
@@ -585,14 +609,22 @@ fn run(
     Ok(())
 }
 
+fn record_liveness(evidence: Option<&std::sync::Mutex<OmciEvidence>>, response: Option<Instant>) {
+    if let (Some(evidence), Some(response)) = (evidence, response) {
+        evidence.lock().unwrap().responded(response);
+    }
+}
+
 fn resume_after_omci(
     last_get: &mut Option<Instant>,
     watchdog_start: &mut Instant,
     responsive: bool,
+    evidence: Option<&std::sync::Mutex<OmciEvidence>>,
 ) -> Instant {
     let now = Instant::now();
     *last_get = responsive.then_some(now);
     *watchdog_start = now;
+    record_liveness(evidence, *last_get);
     now
 }
 
@@ -607,7 +639,8 @@ mod tests {
             let mut last_get = Some(old);
             let mut watchdog_start = old;
             // When the serialized OMCI operation returns.
-            let next_get = super::resume_after_omci(&mut last_get, &mut watchdog_start, responsive);
+            let next_get =
+                super::resume_after_omci(&mut last_get, &mut watchdog_start, responsive, None);
             // Then a new health GET runs immediately with only validated liveness credited.
             assert_eq!(watchdog_start, next_get);
             assert_eq!(last_get, responsive.then_some(next_get));

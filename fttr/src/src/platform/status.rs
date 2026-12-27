@@ -71,6 +71,11 @@ pub(crate) fn snapshot(
         .map(|onu| {
             let service = services.lock().unwrap().get(&onu.onu_id).cloned();
             let identity = service.as_ref().and_then(|state| state.identity.clone());
+            let identity_current = onu.state == OnuState::O5Operation
+                && identity.is_some()
+                && service
+                    .as_ref()
+                    .is_some_and(|state| state.accepts_operations());
             let sn_str = onu.full_sn_str();
             let desired = provisioning.devices.iter().find(|d| d.optical_sn == sn_str);
             let mut telemetry = crate::controller::telemetry::snapshot(
@@ -138,31 +143,30 @@ pub(crate) fn snapshot(
                 services: desired.map(|d| d.services.clone()).unwrap_or_default(),
                 ssids: desired.map(|d| d.ssids.clone()).unwrap_or_default(),
                 wifi_sync: desired.map(|d| d.wifi_sync).unwrap_or_default(),
-                business_status: services
-                    .lock()
-                    .unwrap()
-                    .get(&onu.onu_id)
-                    .map(|state| {
-                        let verified = fs::read_to_string(format!(
+                business_status: {
+                    let verified = onu.state == OnuState::O5Operation
+                        && fs::read_to_string(format!(
                             "/sys/class/net/{}/carrier",
                             engine.resources.interface(onu.onu_id).unwrap_or("unmapped")
                         ))
                         .is_ok_and(|value| value.trim() == "1");
-                        state.business_status(
+                    service
+                        .as_ref()
+                        .unwrap_or(&Default::default())
+                        .registered_business_status(
+                            onu.state,
                             verified,
-                            onu.state == OnuState::O5Operation
-                                && desired
-                                    .and_then(|d| d.management.as_ref())
-                                    .is_some_and(|m| m.state == fttr_api::ManagementState::Online),
+                            desired
+                                .and_then(|d| d.management.as_ref())
+                                .is_some_and(|m| m.state == fttr_api::ManagementState::Online),
                         )
-                    })
-                    .unwrap_or_default(),
+                },
                 identity: identity.clone(),
                 identity_age_seconds: service
                     .as_ref()
                     .and_then(|state| state.identity_at)
                     .map(|at| at.elapsed().as_secs()),
-                identity_current: onu.state == OnuState::O5Operation && identity.is_some(),
+                identity_current,
                 fiber_distance_m: None,
                 ranging_delay_rtd_ns: None,
                 equalization_delay_bits,

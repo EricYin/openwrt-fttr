@@ -38,9 +38,14 @@ where
     pub set_port_up: F,
 }
 
-/// Dispatches one queued `WorkerRequest` for platforms that serialize OMCI work
-/// through their active monitor thread. Returns `(responsive, gate_closed)`.
-pub(crate) fn dispatch_worker_request(
+enum WorkerEffect {
+    Probe,
+    Responsive,
+    RebootAccepted,
+}
+
+/// Dispatch one request on the monitor that owns this ONU's OMCI transport.
+fn dispatch_worker_request(
     platform: PlatformContext,
     id: u8,
     request: inventory::WorkerRequest,
@@ -48,14 +53,16 @@ pub(crate) fn dispatch_worker_request(
     supports_omci_mailbox: bool,
     gate: &PortGate,
     collector: &mut telemetry::Collector,
-) -> io::Result<bool> {
+) -> io::Result<WorkerEffect> {
     match request {
         inventory::WorkerRequest::Reboot(request) => {
             collector.interrupt_upload();
-            if onu_reboot::handle_worker(platform, request, cancellation.clone()) {
-                gate.close()?;
+            if onu_reboot::handle_worker(platform, request, cancellation.clone(), || gate.close())?
+            {
+                Ok(WorkerEffect::RebootAccepted)
+            } else {
+                Ok(WorkerEffect::Probe)
             }
-            Ok(false)
         }
         inventory::WorkerRequest::OmciMailbox(request) => {
             if !supports_omci_mailbox {
@@ -63,12 +70,16 @@ pub(crate) fn dispatch_worker_request(
                     io::ErrorKind::Unsupported,
                     "OMCI mailbox is unavailable on this platform",
                 )));
-                return Ok(false);
+                return Ok(WorkerEffect::Probe);
             }
             let result = omci_mailbox::execute(platform, &request, cancellation.clone());
             let ok = result.is_ok();
             let _ = request.reply.send(result);
-            Ok(ok)
+            Ok(if ok {
+                WorkerEffect::Responsive
+            } else {
+                WorkerEffect::Probe
+            })
         }
         inventory::WorkerRequest::Fec(request) => {
             // Explicit diagnostics can outlive the liveness deadline; close the VPORT
@@ -77,14 +88,14 @@ pub(crate) fn dispatch_worker_request(
             gate.close()?;
             let result = fec::run(platform, &request, Some(cancellation.clone()));
             let _ = request.reply.send(result);
-            Ok(false)
+            Ok(WorkerEffect::Probe)
         }
         inventory::WorkerRequest::Attribute(request) => {
             collector.interrupt_upload();
             gate.close()?;
             let result = attribute_probe::run(platform, &request, Some(cancellation.clone()));
             let _ = request.reply.send(result);
-            Ok(false)
+            Ok(WorkerEffect::Probe)
         }
         inventory::WorkerRequest::Mib(request) => {
             collector.interrupt_upload();
@@ -106,7 +117,7 @@ pub(crate) fn dispatch_worker_request(
                 )
             };
             let _ = request.reply.send(result);
-            Ok(false)
+            Ok(WorkerEffect::Probe)
         }
     }
 }
@@ -177,7 +188,7 @@ where
             if cancellation.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let responsive = dispatch_worker_request(
+            match dispatch_worker_request(
                 platform,
                 id,
                 request,
@@ -185,12 +196,13 @@ where
                 config.supports_omci_mailbox,
                 &gate,
                 &mut collector,
-            )?;
-            if responsive {
-                last_response = Instant::now();
-                let _ = gate.responsive(last_response);
-            } else {
-                next_get = Instant::now();
+            )? {
+                WorkerEffect::RebootAccepted => return Ok(()),
+                WorkerEffect::Responsive => {
+                    last_response = Instant::now();
+                    let _ = gate.responsive(last_response);
+                }
+                WorkerEffect::Probe => next_get = Instant::now(),
             }
         }
         if Instant::now() >= next_get {

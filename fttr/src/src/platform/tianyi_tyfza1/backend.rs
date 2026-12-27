@@ -94,6 +94,7 @@ impl PlatformBackend for Tyfza1 {
         _vendor: [u8; 4],
         requests: &Receiver<WorkerRequest>,
         wake: Arc<Wake>,
+        _evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
         health::watch(platform, id, cancellation, requests, wake)
     }

@@ -135,7 +135,7 @@ pub(crate) fn identity_current(
             .lock()
             .unwrap()
             .get(&onu_id)
-            .is_some_and(|s| s.generation == generation)
+            .is_some_and(|s| s.generation == generation && s.accepts_operations())
 }
 
 fn open_direct_session(

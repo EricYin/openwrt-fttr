@@ -78,6 +78,7 @@ pub(crate) trait PlatformBackend: Debug + Sync {
         _vendor: [u8; 4],
         _requests: &Receiver<WorkerRequest>,
         _wake: Arc<Wake>,
+        _evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
         Err(unsupported("evidence monitor"))
     }

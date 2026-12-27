@@ -235,6 +235,7 @@ pub enum BusinessPhase {
     WanBootstrapPending,
     Verified,
     Retrying,
+    Rebooting,
     Offline,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +259,7 @@ impl std::fmt::Display for BusinessPhase {
             Self::WanBootstrapPending => "WAN bootstrap pending",
             Self::Verified => "Verified",
             Self::Retrying => "Retrying",
+            Self::Rebooting => "Rebooting",
             Self::Offline => "Offline",
         })
     }

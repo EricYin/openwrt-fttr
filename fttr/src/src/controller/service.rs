@@ -1,5 +1,6 @@
 //! Per-registration workers. Cancellation precedes teardown; tokens are never reused.
 use crate::model::{BusinessPhase, BusinessStatus};
+use crate::pon_engine::ploam::OnuState;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -7,8 +8,10 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const REBOOT_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default)]
 pub(crate) struct State {
@@ -19,12 +22,64 @@ pub(crate) struct State {
     pub identity_at: Option<std::time::Instant>,
     pub mib: Option<std::sync::mpsc::SyncSender<super::inventory::WorkerRequest>>,
     pub wake: Option<Arc<crate::platform::openwrt::wake::Wake>>,
+    pub reboot_until: Option<Instant>,
+    pub omci_evidence: Arc<Mutex<super::health::OmciEvidence>>,
     #[cfg(feature = "device-hwtc")]
     pub private_info: Option<crate::devices::hwtc::PrivateInfo>,
 }
 impl State {
+    pub fn reboot_pending(&self, now: Instant) -> bool {
+        self.reboot_until.is_some_and(|deadline| now < deadline)
+    }
+
+    pub fn accepts_operations(&self) -> bool {
+        !matches!(
+            self.phase,
+            BusinessPhase::Offline | BusinessPhase::Rebooting
+        )
+    }
+
+    pub fn begin_reboot(&mut self, generation: u64, now: Instant) -> bool {
+        if self.generation != generation || !self.accepts_operations() {
+            return false;
+        }
+        self.phase = BusinessPhase::Rebooting;
+        self.error = None;
+        self.reboot_until = Some(now + REBOOT_GRACE);
+        true
+    }
+
+    pub fn registered_business_status(
+        &self,
+        registration: OnuState,
+        carrier: bool,
+        management_ready: bool,
+    ) -> BusinessStatus {
+        let mut status = self.business_status(carrier, management_ready);
+        if status.phase != BusinessPhase::Rebooting && registration != OnuState::O5Operation {
+            status.phase = if registration == OnuState::O1Initial {
+                BusinessPhase::Offline
+            } else {
+                BusinessPhase::NotStarted
+            };
+            status.error = None;
+        }
+        status
+    }
+
     pub fn business_status(&self, carrier: bool, management_ready: bool) -> BusinessStatus {
+        self.business_status_at(carrier, management_ready, Instant::now())
+    }
+
+    fn business_status_at(
+        &self,
+        carrier: bool,
+        management_ready: bool,
+        now: Instant,
+    ) -> BusinessStatus {
         let phase = match self.phase {
+            _ if self.reboot_pending(now) => BusinessPhase::Rebooting,
+            BusinessPhase::Rebooting => BusinessPhase::Verifying,
             BusinessPhase::WanBootstrapPending => match (management_ready, carrier) {
                 (true, true) => BusinessPhase::Verified,
                 (true, false) => BusinessPhase::Verifying,
@@ -49,7 +104,11 @@ impl State {
         BusinessStatus {
             phase,
             generation: self.generation,
-            error: self.error.clone(),
+            error: if matches!(phase, BusinessPhase::Offline | BusinessPhase::Rebooting) {
+                None
+            } else {
+                self.error.clone()
+            },
         }
     }
 }
@@ -111,6 +170,7 @@ impl Services {
         self.password_ports.remove(&id);
         if let Some(state) = self.states.lock().unwrap().get_mut(&id) {
             state.phase = BusinessPhase::Offline;
+            state.error = None;
             state.mib = None;
             #[cfg(feature = "device-hwtc")]
             {
@@ -168,12 +228,14 @@ impl Services {
             .get(&id)
             .map_or(1, |state| state.generation + 1);
         let (mib, requests) = std::sync::mpsc::sync_channel(1);
+        let evidence = Arc::new(Mutex::new(super::health::OmciEvidence::default()));
         self.states.lock().unwrap().insert(
             id,
             State {
                 generation,
                 phase: BusinessPhase::CollectingIdentity,
                 mib: Some(mib),
+                omci_evidence: evidence.clone(),
                 ..State::default()
             },
         );
@@ -195,7 +257,7 @@ impl Services {
                 });
                 if token.load(Ordering::Acquire) { return; }
                 if identity.equipment_id.is_some() { break identity; }
-                if let Some(state) = states.lock().unwrap().get_mut(&id).filter(|state| state.generation == generation) {
+                if let Some(state) = states.lock().unwrap().get_mut(&id).filter(|state| state.generation == generation && state.accepts_operations()) {
                     state.identity = Some(identity);
                     state.identity_at = Some(std::time::Instant::now());
                     state.phase = BusinessPhase::RetryingIdentity;
@@ -222,7 +284,7 @@ impl Services {
                 let serial = super::service::onu_serial(id);
                 crate::devices::select_with_serial(&vendor, &identity, serial.as_deref())
             }, || {
-                if let Some(state) = states.lock().unwrap().get_mut(&id).filter(|state| state.generation == generation) {
+                if let Some(state) = states.lock().unwrap().get_mut(&id).filter(|state| state.generation == generation && state.accepts_operations()) {
                     state.phase = BusinessPhase::Unsupported;
                 }
                 if !reported_unsupported {
@@ -233,9 +295,11 @@ impl Services {
             }) else { return; };
             drop(unsupported_telemetry);
             let set = |phase: BusinessPhase, error: Option<String>| {
+                let mut states = states.lock().unwrap();
                 if token.load(Ordering::Acquire) { return; }
-                if let Some(state) = states.lock().unwrap().get_mut(&id).filter(|state| state.generation == generation) {
+                if let Some(state) = states.get_mut(&id).filter(|state| state.generation == generation) {
                     state.phase = phase; state.error = error;
+                    state.reboot_until = None;
                 }
             };
             let mut wake = None;
@@ -259,9 +323,16 @@ impl Services {
                         let phase = adapter.verification_status();
                         println!("[+] ONU {id} generation={generation}: OMCI profile readback complete; {phase}; starting evidence monitor");
                         set(phase, None);
-                        super::health::watch(platform, id, token.clone(), vendor.as_bytes().try_into().map_err(|_| std::io::Error::other("invalid vendor ID"))?, &requests, wake.as_ref().unwrap().clone())
+                        super::health::watch(platform, id, token.clone(), vendor.as_bytes().try_into().map_err(|_| std::io::Error::other("invalid vendor ID"))?, &requests, wake.as_ref().unwrap().clone(), &evidence)
                     })
                 })();
+                if token.load(Ordering::Acquire) { break; }
+                // Wait for the platform owner to retire the registration, rather
+                // than provisioning the old generation during an accepted reboot.
+                while !token.load(Ordering::Acquire) && states.lock().unwrap().get(&id)
+                    .is_some_and(|s| s.generation == generation && s.reboot_pending(Instant::now())) {
+                    thread::sleep(Duration::from_millis(100));
+                }
                 if token.load(Ordering::Acquire) { break; }
                 if let Err(error) = result {
                     eprintln!("[-] ONU {id} generation={generation} service retry: {error}");
@@ -491,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn stopping_worker_preserves_generation_and_error() {
+    fn stopping_worker_preserves_generation_but_clears_the_old_service_error() {
         let wake = std::sync::Arc::new(crate::platform::openwrt::wake::Wake::new().unwrap());
         let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, _requests) = std::sync::mpsc::sync_channel(1);
@@ -526,9 +597,75 @@ mod tests {
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             serde_json::json!({
-                "phase": "offline", "generation": 7, "error": "readback failed"
+                "phase": "offline", "generation": 7, "error": null
             })
         );
+    }
+
+    #[test]
+    fn confirmed_reboot_survives_retirement_but_not_a_new_registration_or_grace_expiry() {
+        let now = super::Instant::now();
+        let states = super::States::default();
+        let mut services = super::Services::new(
+            crate::platform::context::PlatformContext::test_context(),
+            states.clone(),
+        );
+        let mut old = State {
+            generation: 7,
+            phase: BusinessPhase::Retrying,
+            error: Some("old failure".into()),
+            ..State::default()
+        };
+        assert!(!old.begin_reboot(6, now));
+        assert!(old.begin_reboot(7, now));
+        assert!(!old.accepts_operations());
+        states.lock().unwrap().insert(1, old);
+        services.stop(1);
+        let states = states.lock().unwrap();
+        let stopped = &states[&1];
+        let rebooting = stopped.business_status_at(false, false, now);
+        assert_eq!(rebooting.phase, BusinessPhase::Rebooting);
+        assert_eq!(rebooting.error, None);
+        assert_eq!(
+            stopped
+                .business_status_at(false, false, now + super::REBOOT_GRACE)
+                .phase,
+            BusinessPhase::Offline
+        );
+        let next = State {
+            generation: 8,
+            phase: BusinessPhase::CollectingIdentity,
+            ..State::default()
+        };
+        assert_eq!(
+            next.business_status_at(false, false, now).phase,
+            BusinessPhase::CollectingIdentity
+        );
+    }
+
+    #[test]
+    fn inactive_registration_does_not_inherit_the_active_workers_error_or_carrier() {
+        use super::OnuState;
+        let stale = State {
+            generation: 2,
+            phase: BusinessPhase::Retrying,
+            error: Some("OMCI timed out".into()),
+            ..State::default()
+        };
+        for (registration, phase, error) in [
+            (OnuState::O1Initial, BusinessPhase::Offline, None),
+            (OnuState::O4Ranging, BusinessPhase::NotStarted, None),
+            (
+                OnuState::O5Operation,
+                BusinessPhase::Retrying,
+                Some("OMCI timed out"),
+            ),
+        ] {
+            let status = stale.registered_business_status(registration, true, true);
+            assert_eq!(status.phase, phase);
+            assert_eq!(status.error.as_deref(), error);
+            assert_eq!(status.generation, 2);
+        }
     }
 
     #[test]

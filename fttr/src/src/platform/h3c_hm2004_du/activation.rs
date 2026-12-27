@@ -1,5 +1,6 @@
 //! HM2004-DU activation resources and ranging evidence.
 use crate::{
+    controller::health::OmciEvidence,
     platform::h3c_hm2004_du::{fmcs as bosa, omci::leases::update_onu_enable},
     pon_engine::ploam::PloamFrame,
 };
@@ -38,6 +39,23 @@ pub(crate) struct RangingSession {
     pub last_probe: Instant,
 }
 impl RangingSession {
+    pub fn back_in_discovery(&self, serial: &[u8], now: Instant) -> bool {
+        self.confirmed
+            && self.serial == serial
+            // Ignore broadcast responses still in flight at O5 confirmation.
+            && now.duration_since(self.last_valid_rx) >= Duration::from_secs(1)
+    }
+
+    pub fn online_expired(&self, now: Instant, omci: OmciEvidence) -> bool {
+        const LOSS_TIMEOUT: Duration = Duration::from_secs(30);
+        let omci_fresh = omci
+            .last_response
+            .is_some_and(|response| now.saturating_duration_since(response) < LOSS_TIMEOUT);
+        !omci_fresh
+            && (self.expired(now)
+                || (omci.watch_lost && now.duration_since(self.last_valid_rx) >= LOSS_TIMEOUT))
+    }
+
     pub fn observe(&mut self, bytes: &[u8], now: Instant) {
         if bytes.first() == Some(&self.id) && PloamFrame::from_bytes(bytes).is_some() {
             self.last_valid_rx = now;
@@ -53,11 +71,8 @@ impl RangingSession {
     }
     pub fn expired(&self, now: Instant) -> bool {
         if self.confirmed {
-            // Confirmed ONUs that do not answer PLOAM probes (e.g. HWTC K662d)
-            // remain fully reachable via OMCI and must not be torn down just
-            // because no downstream PLOAM frame is seen for a short gap. Give
-            // them a two-minute keepalive window so other liveness signals can
-            // carry the state transition.
+            // Fallback when no monitor is available (e.g. provisioning or
+            // unsupported adapter). Online expiry also considers OMCI evidence.
             now.duration_since(self.last_valid_rx) >= Duration::from_secs(120)
         } else {
             now.duration_since(self.started) >= Duration::from_secs(10)
@@ -165,5 +180,39 @@ mod tests {
         assert!(!session.probe_due(start + Duration::from_secs(14)));
         session.confirmed = false;
         assert!(!session.probe_due(start + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn online_expiry_requires_loss_of_both_omci_and_directed_ploam() {
+        let start = Instant::now();
+        let mut session = RangingSession {
+            id: 1,
+            serial: *b"TESTabcd",
+            started: start,
+            armed: true,
+            matched: true,
+            measured: None,
+            ranged: Some(start),
+            allocated: true,
+            confirmed: true,
+            last_valid_rx: start,
+            last_probe: start,
+        };
+        let mut omci = OmciEvidence::default();
+        let now = start + Duration::from_secs(31);
+        assert!(!session.online_expired(now, omci)); // no watch history yet
+        omci.watch_lost = true;
+        assert!(session.online_expired(now, omci));
+        session.observe(&PloamFrame::new(1, 4, [0; 10]).to_bytes(), now);
+        assert!(!session.online_expired(now, omci)); // PLOAM still responsive
+        let later = start + Duration::from_secs(180);
+        omci.responded(later);
+        assert!(!session.online_expired(later, omci)); // quiet PLOAM, healthy OMCI
+        assert!(session.online_expired(later + Duration::from_secs(30), omci));
+
+        assert!(!session.back_in_discovery(b"TESTabcd", now)); // old RX can still be queued
+        assert!(!session.back_in_discovery(b"TESTabcd", now + Duration::from_millis(999)));
+        assert!(!session.back_in_discovery(b"TESTABCD", later));
+        assert!(session.back_in_discovery(b"TESTabcd", later));
     }
 }

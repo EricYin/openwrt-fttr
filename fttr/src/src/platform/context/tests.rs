@@ -116,6 +116,7 @@ impl PlatformBackend for TestBackend {
         _vendor: [u8; 4],
         _requests: &std::sync::mpsc::Receiver<crate::controller::inventory::WorkerRequest>,
         _wake: Arc<crate::platform::openwrt::wake::Wake>,
+        _evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
         self.record(format!("watch:{id}"))?;
         Ok(())
@@ -411,6 +412,7 @@ fn non_h3c_backend_drives_transport_resources_leases_and_runtime_without_enum_di
         *b"TEST",
         &requests,
         Arc::new(crate::platform::openwrt::wake::Wake::new().unwrap()),
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(

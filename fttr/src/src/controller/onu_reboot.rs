@@ -40,17 +40,31 @@ pub(crate) fn handle_ipc(
     }
 }
 
-/// Execute one queued reboot request, reply to its caller, and report whether
-/// the OMCI Reboot request may have reached the ONU (`success` or `unknown`).
+/// Close the data path before replying if the request may have reached the
+/// ONU. Only an acknowledged reboot hands the registration back to its owner.
 pub(crate) fn handle_worker(
     platform: crate::platform::context::PlatformContext,
     request: Request,
     cancellation: Arc<AtomicBool>,
-) -> bool {
-    let result = execute(platform, &request, cancellation);
-    let may_reboot = matches!(result["status"].as_str(), Some("success" | "unknown"));
+    close_carrier: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let result = execute(platform, &request, cancellation.clone());
+    let accepted = result["status"].as_str() == Some("success");
+    if accepted {
+        let mut states = request.states.lock().unwrap();
+        if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(state) = states.get_mut(&request.command.onu_id) {
+                state.begin_reboot(request.command.generation, Instant::now());
+            }
+        }
+    }
+    let gate = if accepted || result["status"].as_str() == Some("unknown") {
+        close_carrier()
+    } else {
+        Ok(())
+    };
     let _ = request.reply.send(result);
-    may_reboot
+    gate.map(|()| accepted)
 }
 
 pub(crate) fn dispatch(

@@ -16,7 +16,8 @@ use crate::platform::h3c_hm2004_du::{
     calibration as optical_calibration, diagnostics as fpga_diag, firmware as fpga, fmcs as bosa,
 };
 use crate::pon_engine::ploam::{
-    OnuState, PloamFrame, PLOAM_REQUEST_PASSWORD, PLOAM_UPSTREAM_PASSWORD,
+    OnuState, PloamFrame, PLOAM_REQUEST_PASSWORD, PLOAM_UPSTREAM_DYING_GASP,
+    PLOAM_UPSTREAM_PASSWORD,
 };
 use crate::pon_engine::PonEngine;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,24 @@ static SLOT_EPOCHS: SlotEpochRegistry = SlotEpochRegistry::new();
 
 pub(super) fn slot_epochs() -> &'static SlotEpochRegistry {
     &SLOT_EPOCHS
+}
+
+fn retire_online(
+    id: u8,
+    online: &mut BTreeMap<u8, RangingSession>,
+    services: &mut super::service::Services,
+    engine: &Mutex<PonEngine>,
+    pending_cleanup: &mut BTreeSet<u8>,
+    reason: &str,
+) {
+    if online.remove(&id).is_some() {
+        slot_epochs().deactivate(id);
+        services.stop(id);
+        engine.lock().unwrap().mark_offline(id);
+        let _ = super::vport::set_port_up(id, false);
+        pending_cleanup.insert(id);
+        println!("[-] ONU {id} left O5 ({reason}); independent cleanup scheduled");
+    }
 }
 
 pub(crate) struct RuntimeOptics<'a> {
@@ -1186,6 +1205,18 @@ async fn run_async(platform: PlatformContext) {
                     }
                     if let Some(frame) = PloamFrame::from_bytes(&rx_data) {
                         rx_valid += 1;
+                        if (online.contains_key(&frame.onu_id) || frame.onu_id == 0xff)
+                            && bosa::is_downstream_echo(&rx_data)
+                        {
+                            continue;
+                        }
+                        if frame.message_id == PLOAM_UPSTREAM_DYING_GASP
+                            && online.contains_key(&frame.onu_id)
+                        {
+                            retire_online(frame.onu_id, &mut online, &mut services,
+                                &pon_engine_ploam, &mut pending_cleanup, "upstream Dying_Gasp");
+                            continue;
+                        }
                         #[cfg(feature = "device-hwtc")]
                         if private_ploam.contains_onu(frame.onu_id) {
                             private_ploam.receive(
@@ -1206,6 +1237,17 @@ async fn run_async(platform: PlatformContext) {
                             }
                         }
                         let msg_id = rx_data[1];
+                        if msg_id == 0x01 && frame.onu_id == 0xff {
+                            if let Some((&id, _)) = online.iter().find(|(_, session)|
+                                session.back_in_discovery(&rx_data[2..10], Instant::now()))
+                            {
+                                // A confirmed ONU soliciting an ID again is already
+                                // out of O5, even if another ONU is currently ranging.
+                                retire_online(id, &mut online, &mut services, &pon_engine_ploam,
+                                    &mut pending_cleanup, "registered serial returned to discovery");
+                                continue;
+                            }
+                        }
                         if msg_id == 0x01 && rx_data[0] == 0xff && ranging.is_none() {
                             let mut vendor = [0u8; 4];
                             let mut sn = [0u8; 4];
@@ -1216,17 +1258,6 @@ async fn run_async(platform: PlatformContext) {
                                 String::from_utf8_lossy(&vendor),
                                 sn
                             );
-                            // Exact filter first: this OLT's own downstream
-                            // Upstream_Overhead is a broadcast 0x01 frame, so
-                            // its echo parses as a serial report. Compare the
-                            // bytes we transmitted instead of guessing.
-                            if bosa::is_downstream_echo(&rx_data) {
-                                eprintln!(
-                                    "[-] PLOAM: discarding own downstream frame (not an ONU report): {:02X?}",
-                                    &rx_data[..rx_data.len().min(13)]
-                                );
-                                continue;
-                            }
                             let mut engine = pon_engine_ploam.lock().unwrap();
                             let onu = match engine.try_register_onu(vendor, sn) {
                                 Ok(onu) => onu,
@@ -1398,19 +1429,20 @@ async fn run_async(platform: PlatformContext) {
                         Err(_) => tx_errors += 1,
                     }
                 }
-                let expired: Vec<_> = online
-                    .iter()
-                    .filter(|(_, session)| session.expired(Instant::now()))
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in expired {
-                    online.remove(&id);
-                    slot_epochs().deactivate(id);
-                    services.stop(id);
-                    pon_engine_ploam.lock().unwrap().mark_offline(id);
-                    let _ = super::vport::set_port_up(id, false);
-                    pending_cleanup.insert(id);
-                    println!("[-] ONU {id} online evidence expired; independent cleanup scheduled");
+                let departures: Vec<_> = {
+                    let states = services.states.lock().unwrap();
+                    online.iter().filter_map(|(&id, session)| {
+                        let state = states.get(&id);
+                        if state.is_some_and(|state| state.reboot_pending(now)) {
+                            return Some((id, "OMCI reboot acknowledged"));
+                        }
+                        let evidence = state.map(|state| *state.omci_evidence.lock().unwrap()).unwrap_or_default();
+                        session.online_expired(now, evidence).then_some((id, "upstream liveness expired"))
+                    }).collect()
+                };
+                for (id, reason) in departures {
+                    retire_online(id, &mut online, &mut services, &pon_engine_ploam,
+                        &mut pending_cleanup, reason);
                 }
                 // Authentication changes cancel workers without disturbing PLOAM.
                 services.refresh_auth();
