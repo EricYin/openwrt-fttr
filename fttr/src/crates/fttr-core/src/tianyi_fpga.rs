@@ -1614,6 +1614,56 @@ impl<B: CaneBus> CaneOlt<B> {
     pub fn activate_slot_dba(&mut self, slot: u8) -> io::Result<()> {
         let generation = self.detect_generation()?;
         let hw_slot = self.hw_slot(slot)?;
+        let base = REG_SLOT_DBA_BASE + (u32::from(hw_slot) << 5);
+        let offsets: &[u32] = match generation {
+            FpgaGeneration::PangoGen1 => &[], // a single atomic register write below
+            FpgaGeneration::Umm1001mAsic => &[0, 1, 4, 5],
+            FpgaGeneration::CaneGen2 => &[0, 1, 2, 4, 5, 6],
+        };
+        let mut before = Vec::with_capacity(offsets.len());
+        for offset in offsets {
+            before.push(self.bus.read_reg(base + offset)?);
+        }
+
+        let result = self.program_slot_dba(generation, hw_slot);
+        if let Err(error) = result {
+            let restore = match generation {
+                FpgaGeneration::PangoGen1 => Ok(()),
+                FpgaGeneration::Umm1001mAsic => {
+                    // Restore RF before publishing the saved RA/RM, using the
+                    // same guard sequence as activation. Try both entries.
+                    let restore_entry = |olt: &mut Self, offset, ra_rm, rf| {
+                        let address = base + offset;
+                        olt.bus.write_reg(address, 0x0001_4bf0)?;
+                        let result = olt.bus.write_reg(address + 1, rf);
+                        result.and(olt.bus.write_reg(address, ra_rm))
+                    };
+                    let management = restore_entry(self, 0, before[0], before[1]);
+                    let business = restore_entry(self, 4, before[2], before[3]);
+                    management.and(business)
+                }
+                FpgaGeneration::CaneGen2 => {
+                    let mut restore = self.bus.write_reg(REG_GPON_DBA_UNLOCK, 0);
+                    for (offset, value) in offsets.iter().zip(before) {
+                        restore = restore.and(self.bus.write_reg(base + offset, value));
+                    }
+                    restore.and(self.bus.write_reg(REG_GPON_CTRL, 5))
+                }
+            };
+            if let Err(restore) = restore {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                    "Tianyi DBA activation failed: {error}; restoring grants also failed: {restore}"
+                ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn program_slot_dba(&mut self, generation: FpgaGeneration, hw_slot: u8) -> io::Result<()> {
         match generation {
             FpgaGeneration::PangoGen1 => {
                 // Pango P2GL hardware DBA grants bandwidth automatically on O5;
@@ -1621,7 +1671,15 @@ impl<B: CaneBus> CaneOlt<B> {
                 let fix_bw_reg = REG_PANGO_DBA_BASE + u32::from(hw_slot) * 2 + 1;
                 let cur = self.bus.read_reg(fix_bw_reg)?;
                 if (cur & PANGO_DBA_HOLD_BIT) != 0 {
-                    self.bus.write_reg(fix_bw_reg, cur & !PANGO_DBA_HOLD_BIT)?;
+                    if let Err(error) = self.bus.write_reg(fix_bw_reg, cur & !PANGO_DBA_HOLD_BIT) {
+                        // An I/O failure may be reported after the write reached the FPGA.
+                        if let Err(restore) = self.bus.write_reg(fix_bw_reg, cur) {
+                            return Err(io::Error::new(error.kind(), format!(
+                                "Pango DBA activation failed: {error}; restoring hold bit also failed: {restore}"
+                            )));
+                        }
+                        return Err(error);
+                    }
                 }
                 Ok(())
             }
@@ -1756,6 +1814,7 @@ pub(crate) mod tests {
         pub reads: Vec<u32>,
         pub writes: Vec<(u32, u32)>,
         pub resets: Vec<(u32, u32)>,
+        fail_write_at: Option<usize>,
     }
 
     impl MockCaneBus {
@@ -1779,6 +1838,12 @@ pub(crate) mod tests {
         fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
             self.regs.insert(addr, val);
             self.writes.push((addr, val));
+            if self.fail_write_at == Some(self.writes.len()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DBA write reply lost",
+                ));
+            }
             Ok(())
         }
 
@@ -1798,6 +1863,61 @@ pub(crate) mod tests {
         assert_eq!(std::mem::size_of::<CaneFpgaLoadBegin>(), 16);
         assert_eq!(std::mem::size_of::<CaneFpgaLoadEnd>(), 16);
         assert_eq!(std::mem::size_of::<CaneFpgaCalibration>(), 1040);
+    }
+
+    #[test]
+    fn dba_activation_restores_previous_slot_at_each_ambiguous_write() {
+        let slot = 2;
+        for (generation, offsets, writes) in [
+            (FpgaGeneration::CaneGen2, &[0, 1, 2, 4, 5, 6][..], 8),
+            (FpgaGeneration::Umm1001mAsic, &[0, 1, 4, 5][..], 6),
+            (FpgaGeneration::PangoGen1, &[0][..], 1),
+        ] {
+            let hw = u32::from(hw_slot_for(generation, slot));
+            let base = if generation == FpgaGeneration::PangoGen1 {
+                REG_PANGO_DBA_BASE + hw * 2 + 1
+            } else {
+                REG_SLOT_DBA_BASE + (hw << 5)
+            };
+            for fail_write_at in 1..=writes {
+                let same_slot: Vec<_> = offsets
+                    .iter()
+                    .map(|&offset| {
+                        let previous = if generation == FpgaGeneration::PangoGen1 {
+                            0x001e_0000 | PANGO_DBA_HOLD_BIT
+                        } else {
+                            0x0055_0123 + offset
+                        };
+                        (base + offset, previous)
+                    })
+                    .collect();
+                let neighbor = if generation == FpgaGeneration::PangoGen1 {
+                    base - 2
+                } else {
+                    base + 32
+                };
+                let mut bus = MockCaneBus {
+                    fail_write_at: Some(fail_write_at),
+                    ..Default::default()
+                };
+                bus.regs.extend(same_slot.iter().copied());
+                bus.regs.insert(neighbor, 0x0123_4567);
+                let mut olt = CaneOlt::new(bus);
+                olt.generation = Some(generation);
+                assert_eq!(
+                    olt.activate_slot_dba(slot).unwrap_err().kind(),
+                    io::ErrorKind::TimedOut
+                );
+                for &(address, previous) in &same_slot {
+                    assert_eq!(
+                        olt.bus().regs[&address],
+                        previous,
+                        "{generation:?} write {fail_write_at}: {address:x}"
+                    );
+                }
+                assert_eq!(olt.bus().regs[&neighbor], 0x0123_4567);
+            }
+        }
     }
 
     #[test]

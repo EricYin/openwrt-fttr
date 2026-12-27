@@ -8,7 +8,9 @@
 //! `fslstack_gpon_configure_omci_bw_and_port`).
 
 use super::{
-    activation::{ACTIVE_REG_WORDS, BMP_CFG_ONU_ACTIVE, BMP_CFG_ONU_FEC_1G, MAX_ONU_INDEX},
+    activation::{
+        ACTIVE_REG_WORDS, BMP_CFG_ONU_ACTIVE, BMP_CFG_ONU_FEC_1G, MAX_ONU_INDEX, PORTID_CFG_TAB,
+    },
     initialization::defaults::{GDBA_SLOT_TAB, GPON_EXTEND_BURST_CFG, GPON_GUARD_TIME_CFG},
     protocol::{Bus, Fsl, MAX_ROW},
 };
@@ -47,6 +49,64 @@ pub const MAX_NA_NUM: u16 = 0x1ff;
 const DS_SLOT_BITS: u32 = 9;
 const DS_SLOT_MASK: u64 = 0x1ff;
 const DS_TAB_NUM_STOCK: u32 = 0x100;
+
+/// All persistent locations touched by a business activation, captured while
+/// the caller holds the OLT lock. The schedule rows and GEM word are packed.
+pub(super) struct BusinessDatapathSnapshot {
+    words: Vec<(RegisterSpace, u32, u32, Vec<u32>)>,
+    schedule_config: u32,
+}
+
+impl BusinessDatapathSnapshot {
+    pub(super) fn capture<B: Bus>(
+        fsl: &mut Fsl<B>,
+        scene: GdbaScene,
+        alloc: &GdbaAllocConfig,
+        gem: u16,
+    ) -> io::Result<Self> {
+        use RegisterSpace::{Memory, Register};
+        let mut words = Vec::new();
+        let mut capture = |space, addr, row, count| -> io::Result<()> {
+            words.push((space, addr, row, fsl.read(space, addr, row, count)?));
+            Ok(())
+        };
+        let row = u32::from(alloc.tcont);
+        capture(Memory, GDBA_DS_PARA_TAB, row, 1)?;
+        capture(Memory, GDBA_PARA_H_TAB, row, 2)?;
+        capture(Memory, GDBA_PARA_L_TAB, row, 2)?;
+        for (row, _) in scene.row_targets(alloc.onu_index)? {
+            capture(Memory, GDBA_DS_ACTIVE_TAB, row, 2)?;
+            capture(Memory, GDBA_DS_PENDING_TAB, row, 2)?;
+        }
+        capture(Register, GDBA_NA_NUM_CFG, 0, 1)?;
+        capture(Memory, PORTID_CFG_TAB, u32::from(gem >> 2), 1)?;
+        let schedule_config = fsl.read_register(GDBA_DS_TAB_CFG)?;
+        Ok(Self {
+            words,
+            schedule_config,
+        })
+    }
+
+    pub(super) fn restore<B: Bus>(self, fsl: &mut Fsl<B>) -> io::Result<()> {
+        // Even if one restore write fails, attempt the rest, including the
+        // hardware request pulses that make restored tables active again.
+        let mut first_err = None;
+        let mut write = |space, addr, row, data: &[u32]| {
+            if let Err(err) = fsl.write(space, addr, row, data) {
+                first_err.get_or_insert(err);
+            }
+        };
+        for (space, addr, row, data) in self.words {
+            write(space, addr, row, &data);
+        }
+        use RegisterSpace::Register;
+        write(Register, GDBA_DS_TAB_REQ_CFG, 0, &[1]);
+        write(Register, GDBA_TAB_REQ_CFG, 0, &[1]);
+        write(Register, GDBA_DS_SOFT_REQ_CFG, 0, &[1]);
+        write(Register, GDBA_DS_TAB_CFG, 0, &[self.schedule_config]);
+        first_err.map_or(Ok(()), Err)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdbaAllocConfig {

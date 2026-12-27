@@ -19,8 +19,8 @@ use crate::{
     ipc::{self, SubDevice},
     platform::{
         business_tx::{
-            AllocPreparation, BusinessTransaction, BusinessTxState, CommittedBusinessEpochs,
-            EpochOmccGuard, GrantFloorEffect, OmccSessionGuard,
+            AllocPreparation, BusinessTransaction, BusinessTxState, EpochOmccGuard,
+            GrantFloorEffect, OmccSessionGuard,
         },
         context::{ChannelGuard, PlatformContext},
         openwrt::network,
@@ -427,11 +427,6 @@ pub(crate) fn open_omcc_session(
     Ok(Box::new(EpochOmccGuard))
 }
 
-fn committed_business() -> &'static CommittedBusinessEpochs {
-    static COMMITTED: OnceLock<CommittedBusinessEpochs> = OnceLock::new();
-    COMMITTED.get_or_init(CommittedBusinessEpochs::new)
-}
-
 /// AN4475-G2 business provisioning transaction backed by the shared [`BusinessTxState`].
 ///
 /// Separates G.984.3 §9.2.3.10 `Assign_Alloc-ID (0x0A)` preparation (before OMCI ME 262
@@ -451,11 +446,10 @@ impl FslBusinessTransaction {
             ));
         }
         let active_epoch = open_epoch(onu_id, epoch)?;
-        let already_committed = committed_business().is_committed(onu_id, active_epoch);
         Ok(Self {
             onu_id,
             epoch: active_epoch,
-            state: BusinessTxState::with_existing_business(already_committed),
+            state: BusinessTxState::new(),
         })
     }
 }
@@ -511,8 +505,7 @@ fn enable_business_datapath(onu_id: u8, epoch: u64, floor_bytes: Option<u16>) ->
             onu.rate == OnuUpstreamRate::Rate2p5G,
             floor_bytes.map(u32::from),
         )?;
-        session.configure_tcont_alloc(&alloc)?;
-        configure_gem_port(session.fsl_mut(), onu.onu_index, 0, res.gem_id, true)?;
+        session.commit_business_datapath(&alloc, res.gem_id)?;
         println!(
             "[+] FSL business datapath enabled for ONU {onu_id}: gem={:#x} alloc={:#x} tcont={tcont} fixed_bw={} max_bw={} alloc_type={}",
             res.gem_id, res.alloc_id, alloc.fixed_bw, alloc.max_bw, alloc.alloc_type
@@ -555,20 +548,8 @@ impl BusinessTransaction for FslBusinessTransaction {
         let onu_id = self.onu_id;
         let epoch = self.epoch;
         let business_floor = self.state.business_floor();
-        self.state.commit_once(|| {
-            enable_business_datapath(onu_id, epoch, business_floor)?;
-            committed_business().mark_committed(onu_id, epoch);
-            Ok(())
-        })
-    }
-}
-
-impl Drop for FslBusinessTransaction {
-    fn drop(&mut self) {
-        if self.state.needs_rollback() {
-            let _ = revoke_business_for_epoch(self.onu_id, Some(self.epoch));
-            self.state.mark_rolled_back();
-        }
+        self.state
+            .commit_once(|| enable_business_datapath(onu_id, epoch, business_floor))
     }
 }
 
@@ -851,11 +832,7 @@ pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Resul
         require_usable(session)?;
         let max_onus = session.config().init.max_onu_id.min(128) as u8;
         let tcont = alloc_to_tcont(res.alloc_id, 0, max_onus, 0)?;
-        let res = revoke_session_business(session, onu.onu_index, res.gem_id, tcont);
-        if res.is_ok() {
-            committed_business().clear(id, epoch);
-        }
-        res
+        revoke_session_business(session, onu.onu_index, res.gem_id, tcont)
     })
 }
 

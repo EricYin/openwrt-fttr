@@ -25,7 +25,8 @@ use crate::platform::fiberhome_an4475_g2::{
     downstream::{OMCI_CONTROL, OMCI_MEMORY, PLOAM_DATA as TX_PLOAM_DATA, PLOAM_INFO},
     gdba::{
         read_b_all_set_thd, GDBA_DS_ACTIVE_TAB, GDBA_DS_PARA_TAB, GDBA_DS_PENDING_TAB,
-        GDBA_DS_TAB_REQ_CFG, GDBA_PARA_H_TAB, GDBA_PARA_L_TAB, GDBA_TAB_REQ_CFG,
+        GDBA_DS_TAB_CFG, GDBA_DS_TAB_REQ_CFG, GDBA_NA_NUM_CFG, GDBA_PARA_H_TAB, GDBA_PARA_L_TAB,
+        GDBA_TAB_REQ_CFG,
     },
     initialization::{
         defaults::{DEBUG_PIN_SEL, GDBA_SLOT_REQ_CFG, GPON_ONUID_OFFSET_CFG},
@@ -151,6 +152,7 @@ struct SimBus {
     portid_tab_writes: Vec<(u32, Vec<u32>)>,
     rx_ploams: VecDeque<[u32; 13]>,
     fail_at: Option<(u8, u32)>,
+    fail_after_write: Option<usize>,
 }
 
 impl SimBus {
@@ -172,6 +174,7 @@ impl SimBus {
             portid_tab_writes: Vec::new(),
             rx_ploams: VecDeque::new(),
             fail_at: None,
+            fail_after_write: None,
         }
     }
 
@@ -333,12 +336,74 @@ impl Bus for SimBus {
                 ));
             }
         }
+        if matches!(op, 1 | 5) {
+            if let Some(remaining) = self.fail_after_write.as_mut() {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    self.fail_after_write = None;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "SPI write reply lost",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
 
 fn no_sleep(_: Duration) -> io::Result<()> {
     Ok(())
+}
+
+#[test]
+fn business_commit_restores_packed_gem_and_gdba_at_each_ambiguous_write() {
+    let gem = 0x103;
+    let tcont = 0x82;
+    let onu = 2;
+    let before = GdbaAllocConfig::business_data(tcont, onu, 64, false, Some(1200)).unwrap();
+    let after = GdbaAllocConfig {
+        alloc_type: 1,
+        max_bw: before.max_bw / 2,
+        ..before
+    };
+    let mut faults = 0;
+    for write in 1..=32 {
+        let mut olt = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+        olt.initialize(&mut no_sleep).unwrap();
+        olt.bus_mut()
+            .mems
+            .insert((PORTID_CFG_TAB, u32::from(gem >> 2)), vec![0x0000_81a2]);
+        olt.commit_business_datapath(&before, gem).unwrap();
+        // Give the final write a different existing mapping to restore.
+        configure_gem_port(&mut olt.mgmt.fsl, onu + 1, 0, gem, true).unwrap();
+        let saved_mems = olt.bus().mems.clone();
+        let saved_cfg = olt.bus().get_reg_slice(GDBA_DS_TAB_CFG, 1);
+        let saved_na_count = olt.bus().get_reg_slice(GDBA_NA_NUM_CFG, 1);
+        let saved_pending = olt.gdba_pending_initialized;
+        let saved_na = olt.active_na_tconts.clone();
+
+        olt.bus_mut().fail_after_write = Some(write);
+        let Err(error) = olt.commit_business_datapath(&after, gem) else {
+            break;
+        };
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::TimedOut,
+            "write {write}: {error}"
+        );
+        assert!(!error.to_string().contains("restoring"));
+        assert_eq!(olt.bus().mems, saved_mems, "write {write}");
+        assert_eq!(olt.bus().get_reg_slice(GDBA_DS_TAB_CFG, 1), saved_cfg);
+        assert_eq!(olt.bus().get_reg_slice(GDBA_NA_NUM_CFG, 1), saved_na_count);
+        assert_eq!(olt.gdba_pending_initialized, saved_pending);
+        assert_eq!(olt.active_na_tconts, saved_na);
+        faults += 1;
+    }
+    assert!(
+        faults >= 10,
+        "must cover GDBA updates and the final GEM write"
+    );
 }
 
 fn encode_rx_ploam_words(frame: &[u8; 13], meta: u32) -> [u32; 13] {

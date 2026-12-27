@@ -15,8 +15,8 @@ use crate::{
     ipc::{self, SubDevice},
     platform::{
         business_tx::{
-            AllocPreparation, BusinessTransaction, BusinessTxState, CommittedBusinessEpochs,
-            EpochOmccGuard, GrantFloorEffect, OmccSessionGuard,
+            AllocPreparation, BusinessTransaction, BusinessTxState, EpochOmccGuard,
+            GrantFloorEffect, OmccSessionGuard,
         },
         context::{ChannelGuard, PlatformContext},
         openwrt::network,
@@ -256,8 +256,13 @@ fn with_olt_for_epoch<T>(
     f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>,
 ) -> io::Result<T> {
     with_olt(|olt| {
-        if let Some(exp) = epoch {
-            open_epoch(id, Some(exp))?;
+        let Some(exp) = epoch else { return f(olt) };
+        let slots = runtime_state()
+            .live_slots
+            .lock()
+            .map_err(|_| io::Error::other("TYFZA1 slot lock poisoned"))?;
+        if !slots.get(&id).is_some_and(|slot| slot.epoch == exp) {
+            return Err(registration_mismatch());
         }
         f(olt)
     })
@@ -293,11 +298,6 @@ fn prepare_cane_business_alloc(id: u8, epoch: u64) -> io::Result<AllocPreparatio
     })
 }
 
-fn committed_business() -> &'static CommittedBusinessEpochs {
-    static COMMITTED: OnceLock<CommittedBusinessEpochs> = OnceLock::new();
-    COMMITTED.get_or_init(CommittedBusinessEpochs::new)
-}
-
 /// Tianyi TYFZA1 business provisioning transaction backed by [`BusinessTxState`].
 pub(crate) struct CaneBusinessTransaction {
     id: u8,
@@ -308,11 +308,10 @@ pub(crate) struct CaneBusinessTransaction {
 impl CaneBusinessTransaction {
     pub(crate) fn open(id: u8, expected: Option<u64>) -> io::Result<Self> {
         let epoch = open_epoch(id, expected)?;
-        let already_committed = committed_business().is_committed(id, epoch);
         Ok(Self {
             id,
             epoch,
-            state: BusinessTxState::with_existing_business(already_committed),
+            state: BusinessTxState::new(),
         })
     }
 }
@@ -340,22 +339,8 @@ impl BusinessTransaction for CaneBusinessTransaction {
         self.prepare_business_alloc()?;
         let id = self.id;
         let epoch = self.epoch;
-        self.state.commit_once(|| {
-            with_olt_for_epoch(id, Some(epoch), |olt| olt.activate_slot_dba(id))?;
-            committed_business().mark_committed(id, epoch);
-            Ok(())
-        })
-    }
-}
-
-impl Drop for CaneBusinessTransaction {
-    fn drop(&mut self) {
-        if self.state.needs_rollback() {
-            let _ = with_olt_for_epoch(self.id, Some(self.epoch), |olt| {
-                olt.revoke_slot_business_dba(self.id)
-            });
-            self.state.mark_rolled_back();
-        }
+        self.state
+            .commit_once(|| with_olt_for_epoch(id, Some(epoch), |olt| olt.activate_slot_dba(id)))
     }
 }
 
@@ -367,7 +352,7 @@ pub(crate) fn send_ploam(frame: &PloamFrame, epoch: Option<u64>) -> io::Result<(
 }
 
 pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
-    let result = with_olt_for_epoch(id, epoch, |olt| {
+    with_olt_for_epoch(id, epoch, |olt| {
         let _ = vport::set_port_up(id, false);
         olt.revoke_slot_business_dba(id)
     })
@@ -377,11 +362,7 @@ pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Resul
         } else {
             Err(err)
         }
-    });
-    if result.is_ok() {
-        committed_business().clear(id, epoch);
-    }
-    result
+    })
 }
 
 /// Attempts to locate and stream the Cane FPGA bitstream if the FPGA is not
@@ -2265,39 +2246,5 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("top.bin: not found in archive"), "{msg}");
-    }
-
-    #[test]
-    fn shared_business_tx_state_protects_pango_and_cane_lifecycles() {
-        let mut state = BusinessTxState::new();
-        assert!(!state.needs_rollback());
-        assert_eq!(
-            state
-                .prepare_once(|| Ok(AllocPreparation::HardwareManaged))
-                .unwrap(),
-            AllocPreparation::HardwareManaged
-        );
-        assert!(!state.needs_rollback());
-
-        // Failed commit stays armed for rollback; successful commit disarms rollback.
-        let mut failing = BusinessTxState::new();
-        assert!(failing
-            .commit_once(|| Err(io::Error::other("injected write failure")))
-            .is_err());
-        assert!(failing.needs_rollback());
-
-        let mut committed = BusinessTxState::new();
-        let mut calls = 0usize;
-        committed
-            .commit_once(|| {
-                calls += 1;
-                Ok(())
-            })
-            .unwrap();
-        committed
-            .commit_once(|| panic!("second commit must be idempotent"))
-            .unwrap();
-        assert_eq!(calls, 1);
-        assert!(!committed.needs_rollback());
     }
 }

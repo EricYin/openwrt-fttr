@@ -16,7 +16,7 @@ use super::{
     gdba::{
         configure_alloc, configure_ds_active_pending_slot, read_b_all_set_thd,
         read_eight_times_dba_granularity, read_onu_fec_bitmap, recalculate_b_all_bandwidth,
-        set_na_num, GdbaAllocConfig, GdbaGapConfig,
+        set_na_num, BusinessDatapathSnapshot, GdbaAllocConfig, GdbaGapConfig,
     },
     initialization::{
         self,
@@ -366,6 +366,46 @@ impl<B: Bus> FslOltSession<B> {
             self.active_na_tconts.remove(&cfg.tcont);
         }
         set_na_num(&mut self.mgmt.fsl, self.active_na_tconts.len() as u16)
+    }
+
+    /// Commit GDBA and GEM together, restoring the exact affected entries on
+    /// failure, including a previous working configuration for this slot.
+    pub(super) fn commit_business_datapath(
+        &mut self,
+        alloc: &GdbaAllocConfig,
+        gem: u16,
+    ) -> io::Result<()> {
+        self.require_initialized()?;
+        self.require_allocation_allowed()?;
+        let pending_initialized = self.gdba_pending_initialized;
+        let was_na = self.active_na_tconts.contains(&alloc.tcont);
+        let snapshot = BusinessDatapathSnapshot::capture(
+            &mut self.mgmt.fsl,
+            self.config.init.gdba_scene,
+            alloc,
+            gem,
+        )?;
+        let result = self
+            .configure_tcont_alloc(alloc)
+            .and_then(|()| configure_gem_port(&mut self.mgmt.fsl, alloc.onu_index, 0, gem, true));
+        if let Err(error) = result {
+            self.gdba_pending_initialized = pending_initialized;
+            if was_na {
+                self.active_na_tconts.insert(alloc.tcont);
+            } else {
+                self.active_na_tconts.remove(&alloc.tcont);
+            }
+            if let Err(restore) = snapshot.restore(&mut self.mgmt.fsl) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                    "FSL business commit failed: {error}; restoring GDBA/GEM also failed: {restore}"
+                ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &OltSessionConfig {

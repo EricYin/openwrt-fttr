@@ -15,68 +15,10 @@
 //!    standard ITU-T G.984.3 / G.988 sequence:
 //!    `prepare_business_alloc()` -> OMCI ME 262/268/266/47/171 write & readback ->
 //!    optional `configure_grant_floors()` -> `commit()`.
-//!    Dropping an uncommitted transaction rolls back ONLY hardware changes owned by
-//!    this transaction on the same registration epoch, never destroying previously
-//!    committed business or touching a newly registered ONU on the same slot.
+//!    Hardware failures restore the same registration's previous state, either
+//!    inside the hardware commit lock or on drop for backends with early writes.
 
-use std::{collections::BTreeMap, io, sync::Mutex};
-
-/// Tracks the registration epoch for which each ONU slot currently has a committed
-/// business datapath.
-///
-/// Shared across OLT backends (AN4475-G2, TYFZA1, future backends) so a failed
-/// provisioning retry on an already-working registration epoch never tears down
-/// the live datapath, while a fresh registration epoch automatically begins
-/// uncommitted without relying on separate offline cleanup hooks.
-#[allow(dead_code)] // Used by AN4475-G2, TYFZA1, and future backends.
-pub(crate) struct CommittedBusinessEpochs {
-    epochs: Mutex<BTreeMap<u8, u64>>,
-}
-
-#[allow(dead_code)]
-impl CommittedBusinessEpochs {
-    pub const fn new() -> Self {
-        Self {
-            epochs: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub fn is_committed(&self, slot: u8, epoch: u64) -> bool {
-        self.epochs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&slot)
-            .copied()
-            == Some(epoch)
-    }
-
-    pub fn mark_committed(&self, slot: u8, epoch: u64) {
-        self.epochs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(slot, epoch);
-    }
-
-    pub fn clear(&self, slot: u8, expected_epoch: Option<u64>) {
-        let mut map = self.epochs.lock().unwrap_or_else(|e| e.into_inner());
-        match expected_epoch {
-            Some(epoch) if map.get(&slot).copied() == Some(epoch) => {
-                map.remove(&slot);
-            }
-            None => {
-                map.remove(&slot);
-            }
-            _ => {}
-        }
-    }
-
-    pub fn clear_all(&self) {
-        self.epochs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-}
+use std::io;
 
 /// OMCC management access guard, independent of business provisioning.
 ///
@@ -124,9 +66,9 @@ pub enum BusinessTxPhase {
     /// Business Alloc-ID has been prepared (via hardware MAC or `0x0A` PLOAM) before OMCI writes.
     AllocPrepared(AllocPreparation),
     /// Business DBA / GEM forwarding commit is in progress (or failed mid-write).
-    Committing,
+    Committing(AllocPreparation),
     /// Business datapath committed and persisted; `Drop` performs no rollback.
-    Committed,
+    Committed(AllocPreparation),
     /// Explicitly rolled back or revoked; `Drop` performs no further rollback.
     RolledBack,
 }
@@ -215,13 +157,14 @@ impl BusinessTxState {
         prepare: impl FnOnce() -> io::Result<AllocPreparation>,
     ) -> io::Result<AllocPreparation> {
         match self.phase {
-            BusinessTxPhase::AllocPrepared(prep) => Ok(prep),
-            BusinessTxPhase::Committed => Ok(AllocPreparation::SoftwarePloamSent),
+            BusinessTxPhase::AllocPrepared(prep)
+            | BusinessTxPhase::Committing(prep)
+            | BusinessTxPhase::Committed(prep) => Ok(prep),
             BusinessTxPhase::RolledBack => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "business transaction already rolled back",
             )),
-            BusinessTxPhase::Idle | BusinessTxPhase::Committing => {
+            BusinessTxPhase::Idle => {
                 let prep = prepare()?;
                 self.phase = BusinessTxPhase::AllocPrepared(prep);
                 Ok(prep)
@@ -229,22 +172,25 @@ impl BusinessTxState {
         }
     }
 
-    /// Executes `commit` at most once per transaction. Marks local hardware mutated
-    /// BEFORE running `commit` so a partial failure stays armed for rollback on `Drop`.
+    /// A successful commit is idempotent. A failed commit may be retried by the
+    /// backend after restoring hardware. Mark the attempt before running `commit`
+    /// so backends with a transaction-wide snapshot can restore it on `Drop`.
     pub fn commit_once(&mut self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         match self.phase {
-            BusinessTxPhase::Committed => Ok(()),
+            BusinessTxPhase::Committed(_) => Ok(()),
+            BusinessTxPhase::Idle => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "business Alloc-ID must be prepared before commit",
+            )),
             BusinessTxPhase::RolledBack => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot commit a rolled-back business transaction",
             )),
-            BusinessTxPhase::Idle
-            | BusinessTxPhase::AllocPrepared(_)
-            | BusinessTxPhase::Committing => {
+            BusinessTxPhase::AllocPrepared(prep) | BusinessTxPhase::Committing(prep) => {
                 self.datapath_mutated = true;
-                self.phase = BusinessTxPhase::Committing;
+                self.phase = BusinessTxPhase::Committing(prep);
                 commit()?;
-                self.phase = BusinessTxPhase::Committed;
+                self.phase = BusinessTxPhase::Committed(prep);
                 Ok(())
             }
         }
@@ -257,20 +203,8 @@ impl BusinessTxState {
         self.datapath_mutated
             && !matches!(
                 self.phase,
-                BusinessTxPhase::Committed | BusinessTxPhase::RolledBack
+                BusinessTxPhase::Committed(_) | BusinessTxPhase::RolledBack
             )
-    }
-
-    /// True when `Drop` must destructively tear down local business DBA/GEM for this
-    /// slot (AN4475-G2, TYFZA1).
-    ///
-    /// Returns `false` if:
-    /// - this attempt only sent `0x0A` PLOAM without mutating local DBA/GEM,
-    /// - this registration epoch already had a committed business datapath before
-    ///   this retry started (preserving the working datapath), or
-    /// - this transaction already committed or rolled back.
-    pub const fn needs_rollback(&self) -> bool {
-        self.needs_snapshot_restore() && !self.already_committed_before_tx
     }
 
     /// Records completion of rollback so cleanup never runs twice.
@@ -306,8 +240,11 @@ mod tests {
     fn untouched_transaction_never_triggers_rollback_on_drop() {
         let state = BusinessTxState::new();
         assert_eq!(state.phase(), BusinessTxPhase::Idle);
-        assert!(!state.needs_rollback());
         assert!(!state.needs_snapshot_restore());
+        let mut state = state;
+        assert!(state
+            .commit_once(|| panic!("prepare must precede commit"))
+            .is_err());
     }
 
     #[test]
@@ -321,7 +258,7 @@ mod tests {
             let prep = state.prepare_once(|| Ok(mode)).unwrap();
             assert_eq!(prep, mode);
             assert!(
-                !state.needs_rollback(),
+                !state.needs_snapshot_restore(),
                 "prepare ({mode:?}) did not mutate local DBA/GEM and must not arm teardown"
             );
             assert!(!state.needs_snapshot_restore());
@@ -336,67 +273,33 @@ mod tests {
     }
 
     #[test]
-    fn failed_retry_with_existing_business_never_tears_down_working_datapath() {
-        let mut retry = BusinessTxState::with_existing_business(true);
-        retry
-            .prepare_once(|| Ok(AllocPreparation::SoftwarePloamSent))
-            .unwrap();
-        assert!(!retry.needs_rollback());
-        assert!(!retry.needs_snapshot_restore());
-
-        // Even a mid-commit error must not trigger destructive teardown of the
-        // previously working datapath, while snapshot-restoring backends still
-        // restore their pre-tx register snapshot.
-        assert!(retry
-            .commit_once(|| Err(io::Error::other("injected transient DBA error")))
-            .is_err());
-        assert!(!retry.needs_rollback());
-        assert!(retry.needs_snapshot_restore());
-    }
-
-    #[test]
-    fn partial_commit_failure_on_fresh_slot_stays_armed_and_committed_tx_does_not() {
+    fn failed_commit_can_retry_without_repreparing_and_keeps_hardware_mode() {
         let mut failed = BusinessTxState::new();
         failed
-            .prepare_once(|| Ok(AllocPreparation::SoftwarePloamSent))
+            .prepare_once(|| Ok(AllocPreparation::HardwareManaged))
             .unwrap();
-        assert!(!failed.needs_rollback());
         assert!(failed
             .commit_once(|| Err(io::Error::other("injected DBA write failure")))
             .is_err());
-        assert_eq!(failed.phase(), BusinessTxPhase::Committing);
-        assert!(failed.needs_rollback());
+        assert_eq!(
+            failed.phase(),
+            BusinessTxPhase::Committing(AllocPreparation::HardwareManaged)
+        );
         assert!(failed.needs_snapshot_restore());
-        failed.mark_rolled_back();
-        assert!(!failed.needs_rollback());
+        assert_eq!(
+            failed
+                .prepare_once(|| panic!("no second PLOAM during retry"))
+                .unwrap(),
+            AllocPreparation::HardwareManaged
+        );
+        failed.commit_once(|| Ok(())).unwrap();
         assert!(!failed.needs_snapshot_restore());
-
-        // Successful commit is idempotent and disarms rollback.
-        let mut ok = BusinessTxState::new();
-        ok.prepare_once(|| Ok(AllocPreparation::SoftwarePloamSent))
+        failed
+            .commit_once(|| panic!("commit must be idempotent"))
             .unwrap();
-        ok.commit_once(|| Ok(())).unwrap();
-        assert_eq!(ok.phase(), BusinessTxPhase::Committed);
-        assert!(!ok.needs_rollback());
-        assert!(!ok.needs_snapshot_restore());
-        ok.commit_once(|| panic!("commit must be idempotent"))
-            .unwrap();
-    }
-
-    #[test]
-    fn committed_business_epochs_isolate_retries_from_new_registrations() {
-        let registry = CommittedBusinessEpochs::new();
-        assert!(!registry.is_committed(3, 10));
-        registry.mark_committed(3, 10);
-        assert!(registry.is_committed(3, 10));
-        // A new registration epoch on the same slot starts uncommitted.
-        assert!(!registry.is_committed(3, 11));
-        // Stale epoch clear cannot wipe a newer committed epoch.
-        registry.mark_committed(3, 11);
-        registry.clear(3, Some(10));
-        assert!(registry.is_committed(3, 11));
-        // Matching epoch clear removes it.
-        registry.clear(3, Some(11));
-        assert!(!registry.is_committed(3, 11));
+        assert_eq!(
+            failed.prepare_once(|| panic!("already committed")).unwrap(),
+            AllocPreparation::HardwareManaged
+        );
     }
 }

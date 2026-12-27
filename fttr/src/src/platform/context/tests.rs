@@ -194,6 +194,7 @@ impl BusinessTransaction for BusinessTx {
         })
     }
     fn commit(&mut self) -> io::Result<()> {
+        self.prepare_business_alloc()?;
         let events = &self.events;
         self.state.commit_once(|| {
             events.lock().unwrap().push("commit".into());
@@ -203,10 +204,10 @@ impl BusinessTransaction for BusinessTx {
 }
 impl Drop for BusinessTx {
     fn drop(&mut self) {
-        if self.state.needs_rollback() {
+        if self.state.needs_snapshot_restore() {
             self.events.lock().unwrap().push("rollback".into());
             self.state.mark_rolled_back();
-        } else if self.state.phase() == BusinessTxPhase::Committed {
+        } else if matches!(self.state.phase(), BusinessTxPhase::Committed(_)) {
             self.events.lock().unwrap().push("committed".into());
         } else {
             self.events.lock().unwrap().push("idle_drop".into());

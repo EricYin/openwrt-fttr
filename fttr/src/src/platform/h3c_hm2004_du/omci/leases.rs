@@ -321,15 +321,16 @@ impl<H: Hm2004HardwareOps> Hm2004TxCore<H> {
     fn prepare_business_alloc(&mut self) -> io::Result<AllocPreparation> {
         runtime::slot_epochs().check_optional(self.id, self.epoch)?;
         match self.state.phase() {
-            BusinessTxPhase::AllocPrepared(prep) => return Ok(prep),
-            BusinessTxPhase::Committed => return Ok(AllocPreparation::SoftwarePloamSent),
+            BusinessTxPhase::AllocPrepared(prep)
+            | BusinessTxPhase::Committing(prep)
+            | BusinessTxPhase::Committed(prep) => return Ok(prep),
             BusinessTxPhase::RolledBack => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "business transaction already rolled back",
                 ));
             }
-            BusinessTxPhase::Idle | BusinessTxPhase::Committing => {}
+            BusinessTxPhase::Idle => {}
         }
         // Step 1: Take the complete 3-register snapshot atomically before ANY write.
         let snapshot = self.snapshot_registers_once()?;
