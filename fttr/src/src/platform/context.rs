@@ -126,7 +126,8 @@ impl PlatformContext {
         self.resources().onu(id)?;
         Ok(Transport(self.backend.transport(id, self.epoch_for(id)?)?))
     }
-    /// Opens a read-only OMCC management session for `id` (never mutates or revokes business state).
+    /// Opens OMCC management access for `id`. A backend may initialize management
+    /// grants for this registration, without mutating or revoking business state.
     pub fn omcc_session(self, id: u8) -> io::Result<Box<dyn OmccSessionGuard>> {
         self.resources().onu(id)?;
         self.backend.omcc_session(id, self.epoch_for(id)?)

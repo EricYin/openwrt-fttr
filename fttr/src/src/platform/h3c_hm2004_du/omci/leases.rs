@@ -1,8 +1,8 @@
 //! H3C HM2004-DU FPGA slot enable, grant-floor programming, and business transaction.
 //!
-//! Read-only OMCC sessions ([`open_omcc_session`]) perform epoch validation ONLY:
-//! they never transmit G.984.3 `0x0A Assign_Alloc-ID` and never write grant-floor
-//! registers (`0x0500009c` / `0x050000a4`).
+//! OMCC sessions ([`open_omcc_session`]) ensure the active slot can carry
+//! management traffic before the first identity GET. Management access lasts
+//! for the registration; it does not allocate the extra business T-CONT.
 //!
 //! Business provisioning uses [`Hm2004BusinessTransaction`] implementing the shared
 //! [`BusinessTransaction`] contract (`prepare_business_alloc -> OMCI -> commit`),
@@ -10,9 +10,12 @@
 
 use super::super::{fmcs as bosa, runtime};
 use crate::{
-    platform::business_tx::{
-        AllocPreparation, BusinessTransaction, BusinessTxPhase, BusinessTxState, EpochOmccGuard,
-        GrantFloorEffect, OmccSessionGuard,
+    platform::{
+        business_tx::{
+            AllocPreparation, BusinessTransaction, BusinessTxPhase, BusinessTxState,
+            EpochOmccGuard, GrantFloorEffect, OmccSessionGuard,
+        },
+        slot_epoch::SlotEpochRegistry,
     },
     pon_engine::ploam::PloamFrame,
 };
@@ -27,13 +30,18 @@ use std::{
 // Access is serialized by lock_onu; offline cleanup clears ownership before reuse.
 static BUSINESS_ALLOCATIONS: AtomicU16 = AtomicU16::new(0);
 static BUSINESS_GRANT_FLOORS: [AtomicU16; 16] = [const { AtomicU16::new(0) }; 16];
-static MANAGEMENT_GRANT_FLOORS: [AtomicU16; 16] = [const { AtomicU16::new(60) }; 16];
+const DEFAULT_MANAGEMENT_FLOOR: u16 = 60;
+static MANAGEMENT_GRANT_FLOORS: [AtomicU16; 16] =
+    [const { AtomicU16::new(DEFAULT_MANAGEMENT_FLOOR) }; 16];
+const SLOT_ENABLE_REG: u32 = 0x01000008;
+const MANAGEMENT_GRANT_BASE: u32 = 0x0500009c;
+const BUSINESS_GRANT_BASE: u32 = 0x050000a4;
 
 pub fn forget_business_allocation(id: u8) {
     if id < 16 {
         BUSINESS_ALLOCATIONS.fetch_and(!(1u16 << id), Ordering::SeqCst);
         BUSINESS_GRANT_FLOORS[id as usize].store(0, Ordering::SeqCst);
-        MANAGEMENT_GRANT_FLOORS[id as usize].store(60, Ordering::SeqCst);
+        MANAGEMENT_GRANT_FLOORS[id as usize].store(DEFAULT_MANAGEMENT_FLOOR, Ordering::SeqCst);
     }
 }
 
@@ -76,8 +84,8 @@ pub fn update_onu_enable(id: u8, enabled: bool) -> io::Result<()> {
     if unsafe { flock(lock.as_raw_fd(), 2) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let value = bosa::read_fpga_reg(0x01000008)?;
-    bosa::write_fpga_reg(0x01000008, enable_bit(value, id, enabled))
+    let value = bosa::read_fpga_reg(SLOT_ENABLE_REG)?;
+    bosa::write_fpga_reg(SLOT_ENABLE_REG, enable_bit(value, id, enabled))
 }
 
 fn enable_bit(value: u32, id: u8, enabled: bool) -> u32 {
@@ -109,20 +117,66 @@ impl Drop for ChannelLease {
     }
 }
 
-/// Opens a pure read-only OMCC session for HM2004-DU without sending `0x0A` or
-/// writing FPGA grant-floor registers.
+/// Establishes management-only FPGA access for a daemon-owned ONU slot.
+/// The caller serializes ONU operations with the per-ONU lock; the offline
+/// cleanup disables the slot and clears the grants after releasing the worker.
 pub(crate) fn open_omcc_session(
     id: u8,
     epoch: Option<u64>,
 ) -> io::Result<Box<dyn OmccSessionGuard>> {
+    open_omcc_session_with_ops(runtime::slot_epochs(), id, epoch, &mut LiveHm2004Ops)?;
+    Ok(Box::new(EpochOmccGuard))
+}
+
+fn open_omcc_session_with_ops(
+    epochs: &SlotEpochRegistry,
+    id: u8,
+    expected: Option<u64>,
+    ops: &mut impl Hm2004HardwareOps,
+) -> io::Result<()> {
     if id > 15 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ONU has no verified hardware slot",
         ));
     }
-    runtime::slot_epochs().check_optional(id, epoch)?;
-    Ok(Box::new(EpochOmccGuard))
+
+    let addr = MANAGEMENT_GRANT_BASE + 16 * u32::from(id);
+    let Some((epoch, changed)) = epochs.with_active(id, expected, |epoch| {
+        let wanted = management_grant_control(id);
+        let write_floor = ops.read_reg(addr)? != wanted;
+        let enable_slot = ops.read_reg(SLOT_ENABLE_REG)? & (1 << id) == 0;
+        if write_floor {
+            ops.write_reg(addr, wanted)?;
+        }
+        if enable_slot {
+            ops.update_onu_enable(id, true)?;
+        }
+        Ok((epoch, write_floor || enable_slot))
+    })?
+    else {
+        // A standalone probe without a daemon registration doesn't own the FPGA slot.
+        return Ok(());
+    };
+
+    if changed {
+        // Allow the FPGA to start issuing management grants before the first GET.
+        // Do not hold the registry lock during this wait: discovery and other
+        // ONU registrations must continue.
+        ops.settle(HM2004_OMCC_SETTLE);
+        epochs.with_active(id, Some(epoch), |_| {
+            if ops.read_reg(addr)? != management_grant_control(id)
+                || ops.read_reg(SLOT_ENABLE_REG)? & (1 << id) == 0
+            {
+                return Err(io::Error::other(
+                    "OMCC management grant did not take effect",
+                ));
+            }
+            Ok(())
+        })?;
+        println!("HM2004_OMCC_READY ONU={id} epoch={epoch}");
+    }
+    Ok(())
 }
 
 fn send_business_alloc_ploam(id: u8, enable: bool) -> io::Result<()> {
@@ -138,6 +192,8 @@ fn send_business_alloc_ploam(id: u8, enable: bool) -> io::Result<()> {
 /// and transmitting G.984.3 `0x0A Assign_Alloc-ID`. Preserves the field-verified
 /// 500 ms window from legacy `StockOmccLease::open` pending cold-boot testing.
 const HM2004_PREPARE_SETTLE: Duration = Duration::from_millis(500);
+// Keep the legacy startup window for the first management grant as well.
+const HM2004_OMCC_SETTLE: Duration = Duration::from_millis(500);
 
 /// Internal hardware abstraction so HM2004-DU prepare/floor/rollback invariants
 /// (atomic snapshot, rollback armed before first write, partial-failure recovery)
@@ -230,9 +286,9 @@ impl<H: Hm2004HardwareOps> Hm2004TxCore<H> {
         if let Some(snapshot) = self.saved {
             return Ok(snapshot);
         }
-        let addr0 = 0x01000008u32;
-        let addr1 = 0x0500009cu32 + 16 * u32::from(self.id);
-        let addr2 = 0x050000a4u32 + 16 * u32::from(self.id);
+        let addr0 = SLOT_ENABLE_REG;
+        let addr1 = MANAGEMENT_GRANT_BASE + 16 * u32::from(self.id);
+        let addr2 = BUSINESS_GRANT_BASE + 16 * u32::from(self.id);
         let val0 = self.ops.read_reg(addr0)?;
         let val1 = self.ops.read_reg(addr1)?;
         let val2 = self.ops.read_reg(addr2)?;
@@ -312,11 +368,11 @@ impl<H: Hm2004HardwareOps> Hm2004TxCore<H> {
         self.snapshot_registers_once()?;
         self.state.mark_hardware_touched();
         if let Some(bytes) = management {
-            self.write_and_verify_floor(0x0500009c, bytes)?;
+            self.write_and_verify_floor(MANAGEMENT_GRANT_BASE, bytes)?;
             self.management_grant_floor = bytes;
         }
         if let Some(bytes) = business {
-            self.write_and_verify_floor(0x050000a4, bytes)?;
+            self.write_and_verify_floor(BUSINESS_GRANT_BASE, bytes)?;
             self.business_grant_floor = bytes;
         }
         self.state.set_requested_floors(management, business);
@@ -379,7 +435,7 @@ impl<H: Hm2004HardwareOps> Drop for Hm2004TxCore<H> {
         }
         if let Some(saved) = self.saved {
             for &(addr, value) in saved.iter().rev() {
-                let result = if addr == 0x01000008 {
+                let result = if addr == SLOT_ENABLE_REG {
                     self.ops
                         .update_onu_enable(self.id, value & (1u32 << self.id) != 0)
                 } else {
@@ -395,7 +451,7 @@ impl<H: Hm2004HardwareOps> Drop for Hm2004TxCore<H> {
 }
 
 /// Reversible standalone diagnostic lease used ONLY by `fttr-omci-probe --stock-omcc`.
-/// Production read-only OMCC sessions use [`open_omcc_session`] (zero hardware mutation).
+/// Production OMCC sessions use [`open_omcc_session`] and leave business grants alone.
 pub struct StockOmccLease {
     id: u8,
     saved: Vec<(u32, u32)>,
@@ -411,9 +467,9 @@ impl StockOmccLease {
         }
         let mut saved = Vec::new();
         for addr in [
-            0x01000008,
-            0x0500009c + 16 * id as u32,
-            0x050000a4 + 16 * id as u32,
+            SLOT_ENABLE_REG,
+            MANAGEMENT_GRANT_BASE + 16 * id as u32,
+            BUSINESS_GRANT_BASE + 16 * id as u32,
         ] {
             saved.push((addr, bosa::read_fpga_reg(addr)?));
         }
@@ -445,7 +501,7 @@ impl Drop for StockOmccLease {
             eprintln!("OMCC allocation restore failed: {e}");
         }
         for &(addr, value) in self.saved.iter().rev() {
-            let result = if addr == 0x01000008 {
+            let result = if addr == SLOT_ENABLE_REG {
                 update_onu_enable(self.id, value & (1u32 << self.id) != 0)
             } else {
                 bosa::write_fpga_reg(addr, value)
@@ -660,12 +716,99 @@ mod tests {
     }
 
     #[test]
-    fn read_only_omcc_session_rejects_stale_epoch_without_touching_hardware() {
-        let e1 = runtime::slot_epochs().activate(14);
-        assert!(open_omcc_session(14, Some(e1)).is_ok());
-        runtime::slot_epochs().deactivate(14);
-        assert!(open_omcc_session(14, Some(e1)).is_err());
-        assert!(Hm2004BusinessTransaction::open(14, Some(e1)).is_err());
+    fn cold_omcc_session_sets_up_management_without_business_before_identity() {
+        let id = 14;
+        let epochs = SlotEpochRegistry::new();
+        let epoch = epochs.activate(id);
+        let other_slot = 1 << 2;
+        let hw = seed_slot_regs(id, other_slot, 0x01000000, 0x01000000);
+        let mut ops = FakeHm2004Ops(hw.clone());
+
+        open_omcc_session_with_ops(&epochs, id, Some(epoch), &mut ops).unwrap();
+        open_omcc_session_with_ops(&epochs, id, Some(epoch), &mut ops).unwrap();
+
+        let st = hw.lock().unwrap();
+        assert_eq!(st.regs[&SLOT_ENABLE_REG], other_slot | (1 << id));
+        assert_eq!(
+            st.regs[&(MANAGEMENT_GRANT_BASE + 16 * u32::from(id))],
+            0x1100003c
+        );
+        assert_eq!(
+            st.regs[&(BUSINESS_GRANT_BASE + 16 * u32::from(id))],
+            0x01000000
+        );
+        assert_eq!(
+            st.writes, 2,
+            "repeat sessions must leave active grants alone"
+        );
+        assert_eq!(st.settles, vec![HM2004_OMCC_SETTLE]);
+        assert!(st.ploams.is_empty());
+    }
+
+    #[test]
+    fn omcc_setup_retries_a_partial_failure_without_touching_live_business() {
+        let id = 14;
+        let epochs = SlotEpochRegistry::new();
+        let epoch = epochs.activate(id);
+        let hw = seed_slot_regs(id, 1 << 2, 0x01000000, 0x11000514);
+        hw.lock().unwrap().fail_write_at = Some(2);
+        let mut ops = FakeHm2004Ops(hw.clone());
+
+        assert!(open_omcc_session_with_ops(&epochs, id, Some(epoch), &mut ops).is_err());
+        open_omcc_session_with_ops(&epochs, id, Some(epoch), &mut ops).unwrap();
+
+        let st = hw.lock().unwrap();
+        assert_eq!(st.regs[&SLOT_ENABLE_REG], (1 << 2) | (1 << id));
+        assert_eq!(
+            st.regs[&(BUSINESS_GRANT_BASE + 16 * u32::from(id))],
+            0x11000514
+        );
+        assert_eq!(st.writes, 3, "retry only needs to enable the slot");
+        assert!(st.ploams.is_empty());
+    }
+
+    #[test]
+    fn omcc_session_cannot_program_a_reused_or_unregistered_slot() {
+        let id = 14;
+        let epochs = SlotEpochRegistry::new();
+        let hw = seed_slot_regs(id, 0, 0x01000000, 0x01000000);
+        let mut ops = FakeHm2004Ops(hw.clone());
+
+        open_omcc_session_with_ops(&epochs, id, None, &mut ops).unwrap();
+        let epoch = epochs.activate(id);
+        epochs.deactivate(id);
+        epochs.activate(id);
+        let err = open_omcc_session_with_ops(&epochs, id, Some(epoch), &mut ops).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(hw.lock().unwrap().reads, 0);
+    }
+
+    #[test]
+    fn failed_business_prepare_keeps_omcc_available_for_retry() {
+        let id = 14;
+        let epochs = SlotEpochRegistry::new();
+        let epoch = epochs.activate(id);
+        let hw = seed_slot_regs(id, 0, 0x01000000, 0x01000000);
+        let mut ops = FakeHm2004Ops(hw.clone());
+        open_omcc_session_with_ops(&epochs, id, Some(epoch), &mut ops).unwrap();
+
+        hw.lock().unwrap().fail_ploam = true;
+        {
+            let mut tx = Hm2004TxCore::open_with_ops(id, None, FakeHm2004Ops(hw.clone())).unwrap();
+            assert!(tx.prepare_business_alloc().is_err());
+        }
+
+        let st = hw.lock().unwrap();
+        assert_eq!(st.regs[&SLOT_ENABLE_REG], 1 << id);
+        assert_eq!(
+            st.regs[&(MANAGEMENT_GRANT_BASE + 16 * u32::from(id))],
+            0x1100003c
+        );
+        assert_eq!(
+            st.regs[&(BUSINESS_GRANT_BASE + 16 * u32::from(id))],
+            0x01000000
+        );
+        assert_eq!(st.ploams, vec![(id, true), (id, false)]);
     }
 
     #[test]

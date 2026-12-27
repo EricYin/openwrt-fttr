@@ -5,9 +5,10 @@
 //! - ITU-T G.988 §9.2.2 (ME 262 T-CONT), Annex B.1–B.2 (OMCC lifecycle)
 //!
 //! Architectural separation enforced across all OLT backends:
-//! 1. **Read-only OMCC sessions** ([`OmccSessionGuard`]): hold epoch-validated OMCC
+//! 1. **OMCC management sessions** ([`OmccSessionGuard`]): provide epoch-validated OMCC
 //!    management access for inventory, MIB upload, health probes, telemetry, FEC,
-//!    and reboot. Opening or dropping a read-only session NEVER transmits business
+//!    and reboot. A backend may initialize the registration's management grants.
+//!    Opening or dropping a management session NEVER transmits business
 //!    `0x0A Assign_Alloc-ID`, NEVER programs business DBA grant floors, and NEVER
 //!    revokes persistent business forwarding.
 //! 2. **Business provisioning transactions** ([`BusinessTransaction`]): follow the
@@ -77,14 +78,13 @@ impl CommittedBusinessEpochs {
     }
 }
 
-/// Read-only OMCC management session guard.
+/// OMCC management access guard, independent of business provisioning.
 ///
-/// Dropping this guard releases only read-only session bookkeeping and NEVER
-/// revokes persistent business DBA / GEM forwarding.
+/// Dropping this guard never revokes persistent business DBA / GEM forwarding.
 pub trait OmccSessionGuard {}
 
-/// Lightweight no-op guard for backends whose OMCC channel is always live during
-/// an active registration epoch.
+/// Lightweight no-op guard when OMCC grants belong to the registration and
+/// don't need to be restored when a session ends.
 pub(crate) struct EpochOmccGuard;
 impl OmccSessionGuard for EpochOmccGuard {}
 

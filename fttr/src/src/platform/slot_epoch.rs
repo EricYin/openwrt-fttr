@@ -85,6 +85,29 @@ impl SlotEpochRegistry {
             Some(exp) => self.verify_daemon(slot, Some(exp)).map(Some),
         }
     }
+
+    /// Runs a short slot operation while the registration cannot change. An
+    /// unbound caller without an active registration does not run the operation.
+    pub fn with_active<T>(
+        &self,
+        slot: u8,
+        expected: Option<u64>,
+        operation: impl FnOnce(u64) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| io::Error::other("ONU registration epoch lock poisoned"))?;
+        match (active.get(&slot).copied(), expected) {
+            (Some(epoch), None) => operation(epoch).map(Some),
+            (Some(epoch), Some(expected)) if epoch == expected => operation(epoch).map(Some),
+            (None, None) => Ok(None),
+            _ => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "ONU registration epoch is no longer active",
+            )),
+        }
+    }
 }
 
 #[cfg(test)]

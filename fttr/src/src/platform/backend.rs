@@ -45,7 +45,8 @@ pub(crate) trait PlatformBackend: Debug + Sync {
         Ok(None)
     }
     fn transport(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmciTransport>>;
-    /// Opens a read-only OMCC session guard validated against `epoch`.
+    /// Opens management access for `epoch`, ensuring any platform-specific OMCC
+    /// grants are ready even before the ONU model is known.
     /// Must NEVER send business `0x0A` PLOAM, write business DBA grant floors,
     /// or revoke persistent business forwarding on open or drop.
     fn omcc_session(&self, id: u8, epoch: Option<u64>) -> io::Result<Box<dyn OmccSessionGuard>>;

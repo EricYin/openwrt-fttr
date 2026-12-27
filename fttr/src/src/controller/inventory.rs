@@ -93,10 +93,12 @@ pub(super) fn collect(
             "identity collection cancelled",
         ));
     }
+    // Identity selects the business adapter, so the management channel must
+    // already work before any business transaction can begin.
+    let _omcc = platform.omcc_session(id)?;
     let mut session = OmciSession::new(platform.transport(id)?);
     session.guard_registration(move || super::service::operation_confirmed(id));
     session.cancel_when(cancellation.clone());
-    let _omcc = platform.omcc_session(id)?;
     let _channel = platform.channel(id, 0)?;
     let mut identity = crate::model::OnuIdentity::default();
     for (class, entity, mask, label) in [
