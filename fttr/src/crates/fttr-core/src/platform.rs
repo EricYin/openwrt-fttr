@@ -41,6 +41,8 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             npu_offload: npu,
             omci_mib: true,
             downstream_fec: true,
+            onu_pinning: true,
+            onu_reboot: true,
         },
         PlatformId::FiberhomeAn4475G2 => fttr_api::PlatformOperations {
             optical_control: true,
@@ -52,6 +54,8 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             npu_offload: npu,
             omci_mib: true,
             downstream_fec: true,
+            onu_pinning: true,
+            onu_reboot: true,
         },
         PlatformId::TianyiTyfza1 => fttr_api::PlatformOperations {
             optical_control: true,
@@ -67,6 +71,8 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             gspon_symmetric_discovery: None,
             omci_mib: true,
             downstream_fec: false,
+            onu_pinning: false,
+            onu_reboot: true,
         },
     }
 }
@@ -223,6 +229,19 @@ fn detect_for_purpose(diagnostics: bool) -> Result<PlatformId, SelectionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onu_operation_capabilities_match_current_platform_handlers() {
+        for (platform, pinning) in [
+            (PlatformId::H3cHm2004Du, true),
+            (PlatformId::FiberhomeAn4475G2, true),
+            (PlatformId::TianyiTyfza1, false),
+        ] {
+            let supported = operations(platform, false, false);
+            assert!(supported.onu_reboot, "{platform:?}");
+            assert_eq!(supported.onu_pinning, pinning, "{platform:?}");
+        }
+    }
 
     #[test]
     fn symmetric_discovery_capability_is_advertised_only_by_supported_platforms() {

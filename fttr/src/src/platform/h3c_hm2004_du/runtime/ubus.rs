@@ -352,6 +352,20 @@ impl Handlers {
             }),
         })
     }
+    fn get_temperature_compensation(
+        &self,
+        _: EmptyRequest,
+    ) -> Result<TemperatureCompensationReply, i32> {
+        let status = crate::platform::h3c_hm2004_du::calibration::RUNTIME
+            .read()
+            .map_err(|_| UBUS_ERROR_INTERNAL)?
+            .compensation
+            .clone();
+        Ok(TemperatureCompensationReply {
+            supported: true,
+            status: Some(status),
+        })
+    }
     fn select_calibration(
         &self,
         request: CalibrationSelectRequest,

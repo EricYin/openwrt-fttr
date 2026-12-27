@@ -154,6 +154,19 @@ pub struct CalibrationVersion {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct TemperatureCompensationChannel {
+    pub channel: String,
+    pub enabled: bool,
+    pub reg_base: u8,
+    pub target_code: Option<u16>,
+    pub current_code: Option<u16>,
+    pub in_sync: Option<bool>,
+    pub last_write_unix: Option<u32>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct TemperatureCompensationStatus {
     pub enabled: bool,
     pub reason: String,
@@ -164,6 +177,18 @@ pub struct TemperatureCompensationStatus {
     pub last_check_unix: Option<u32>,
     pub last_write_unix: Option<u32>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub channels: Option<Vec<TemperatureCompensationChannel>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct TemperatureCompensationReply {
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub status: Option<TemperatureCompensationStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

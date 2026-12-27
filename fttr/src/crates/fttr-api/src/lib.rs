@@ -278,6 +278,7 @@ macro_rules! fttr_methods {
             SUBGATEWAY_WEB_PASSWORD, subgateway_web_password, subgatewayWebPassword, SubGatewayWebPasswordRequest, JobStartReply, Write, Always, [optical_sn, generation, password];
             JOB_RESULT, job_result, jobResult, JobRequest, JobChunkReply, Read, Always, [job, chunk];
             GET_CALIBRATION, get_calibration, getCalibration, EmptyRequest, CalibrationInfoReply, Read, Always, [];
+            GET_TEMPERATURE_COMPENSATION, get_temperature_compensation, getTemperatureCompensation, EmptyRequest, TemperatureCompensationReply, Read, Always, [];
             SELECT_CALIBRATION, select_calibration, selectCalibration, CalibrationSelectRequest, CalibrationInfoReply, Write, Always, [source];
             SAVE_CALIBRATION, save_calibration, saveCalibration, CalibrationSaveRequest, CalibrationSaveReply, Write, Always, [data];
             APPLY_CALIBRATION, apply_calibration, applyCalibration, EmptyRequest, JobStartReply, Write, Always, [];

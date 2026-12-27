@@ -198,6 +198,7 @@ pub static RUNTIME: RwLock<Runtime> = RwLock::new(Runtime {
         last_check_unix: None,
         last_write_unix: None,
         error: None,
+        channels: None,
     },
 });
 
