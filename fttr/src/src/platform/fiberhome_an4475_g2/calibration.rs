@@ -70,7 +70,7 @@ pub(super) fn info() -> NativeCalibrationInfo {
         .clone();
     applied.applied &= factory_table.valid && applied.sha256 == factory_table.sha256;
     NativeCalibrationInfo {
-        profile: PlatformCalibrationProfile::Ux3326sFactory,
+        profile: PlatformCalibrationProfile::Factory,
         can_apply: factory_table.valid,
         can_upload: false,
         can_select: false,

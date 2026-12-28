@@ -16,7 +16,7 @@ pub fn compiled_for_version(version: &'static str) -> Capabilities {
     ]
     .into_iter()
     .filter(|id| crate::platform::is_compiled(*id))
-    .map(|id| crate::platform::operations(id, cfg!(feature = "npu"), false));
+    .map(|id| crate::platform::operations(id, cfg!(feature = "npu")));
     compiled_with_operations_for_version(operations, version)
 }
 

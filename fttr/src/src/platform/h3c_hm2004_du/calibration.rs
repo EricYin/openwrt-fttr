@@ -2,7 +2,7 @@
 use super::fmcs::{self as bosa, BosaCalibration};
 use fttr_api::{
     CalibrationMode, CalibrationSource, CalibrationState, CalibrationVersion,
-    TemperatureCompensationStatus,
+    TemperatureCompensationChannel, TemperatureCompensationStatus,
 };
 use std::{
     fs,
@@ -11,8 +11,50 @@ use std::{
 };
 
 pub const FIRMWARE_PATH: &str = "/lib/firmware/modified_UX3326.bin";
+const MOD_CHANNEL: &str = "mod";
+const MOD_REG_BASE: u8 = 0x06;
 pub fn hash(bytes: &[u8]) -> String {
     fttr_core::sha256_hex(bytes)
+}
+
+fn mod_channel(enabled: bool) -> TemperatureCompensationChannel {
+    TemperatureCompensationChannel {
+        channel: MOD_CHANNEL.into(),
+        enabled,
+        reg_base: MOD_REG_BASE,
+        ..Default::default()
+    }
+}
+
+fn decode_code_pair([hi, lo]: [u8; 2]) -> Option<u16> {
+    (lo <= 3).then(|| (u16::from(hi) << 2) | u16::from(lo))
+}
+
+fn write_code_pair(io: &mut impl CompensationIo, target: [u8; 2]) -> io::Result<()> {
+    // No gate or 0x27 latch: mirrors the observed stock tlut write helper.
+    io.write(MOD_REG_BASE.into(), target[0])?;
+    io.write((MOD_REG_BASE + 1).into(), target[1])?;
+    // The code pair shares the I2C bus with telemetry reads, so an immediate readback
+    // can observe a torn value and report a false failure. Settle briefly, then retry
+    // the write once before treating the mismatch as real.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    if [
+        io.read(MOD_REG_BASE.into())?,
+        io.read((MOD_REG_BASE + 1).into())?,
+    ] != target
+    {
+        io.write(MOD_REG_BASE.into(), target[0])?;
+        io.write((MOD_REG_BASE + 1).into(), target[1])?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        if [
+            io.read(MOD_REG_BASE.into())?,
+            io.read((MOD_REG_BASE + 1).into())?,
+        ] != target
+        {
+            return Err(io::Error::other("temperature code pair readback mismatch"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -155,19 +197,26 @@ impl Runtime {
             "optical_disabled"
         }
         .into();
+        self.compensation.channels = candidate.as_ref().map(|candidate| {
+            vec![mod_channel(
+                candidate.version.temperature_compensation_enabled,
+            )]
+        });
         bosa::invalidate_optical_cache();
         match hardware(candidate.as_ref()) {
             Ok(()) => {
                 if let Some(candidate) = candidate {
+                    let lut_enabled = candidate.version.temperature_compensation_enabled;
                     self.compensation = TemperatureCompensationStatus {
-                        enabled: candidate.version.temperature_compensation_enabled,
-                        reason: if !candidate.version.temperature_compensation_enabled {
+                        enabled: lut_enabled,
+                        reason: if !lut_enabled {
                             "table_disabled"
                         } else {
                             "awaiting_first_check"
                         }
                         .into(),
                         calibration_sha256: Some(candidate.version.effective_sha256.clone()),
+                        channels: Some(vec![mod_channel(lut_enabled)]),
                         ..Default::default()
                     };
                     self.active = Some(Arc::new(candidate));
@@ -251,11 +300,25 @@ fn compensate(
     snapshot: &Snapshot,
     status: &mut TemperatureCompensationStatus,
     io: &mut impl CompensationIo,
+    timestamp: Option<u32>,
 ) -> io::Result<bool> {
     status.error = None;
     status.raw_temperature = None;
     status.table_index = None;
     status.target_code = None;
+    let mut channel = mod_channel(snapshot.version.temperature_compensation_enabled);
+    let result = compensate_channel(snapshot, status, io, timestamp, &mut channel);
+    status.channels = Some(vec![channel]);
+    result
+}
+
+fn compensate_channel(
+    snapshot: &Snapshot,
+    status: &mut TemperatureCompensationStatus,
+    io: &mut impl CompensationIo,
+    timestamp: Option<u32>,
+    channel: &mut TemperatureCompensationChannel,
+) -> io::Result<bool> {
     let raw = match io
         .read(0x2e)
         .and_then(|hi| io.read(0x2f).map(|lo| u16::from_be_bytes([hi, lo])))
@@ -282,36 +345,44 @@ fn compensate(
     };
     status.table_index = Some(index);
     status.target_code = Some(code);
+    channel.target_code = Some(code);
     let target = [(code >> 2) as u8, (code & 3) as u8];
-    let current = match io.read(6).and_then(|hi| io.read(7).map(|lo| [hi, lo])) {
+    let current = match io
+        .read(MOD_REG_BASE.into())
+        .and_then(|hi| io.read((MOD_REG_BASE + 1).into()).map(|lo| [hi, lo]))
+    {
         Ok(pair) => pair,
         Err(e) => {
+            let message = e.to_string();
             status.reason = "code_read_failed".into();
-            status.error = Some(e.to_string());
+            status.error = Some(message.clone());
+            channel.error = Some(message);
             return Ok(false);
         }
     };
+    channel.current_code = decode_code_pair(current);
+    channel.in_sync = Some(current == target);
     if current == target {
         status.reason = "unchanged".into();
         return Ok(false);
     }
-    // No gate or 0x27 latch: mirrors the observed stock tlut write helper.
-    io.write(6, target[0])?;
-    io.write(7, target[1])?;
-    // The code pair shares the I2C bus with telemetry reads, so an immediate readback
-    // can observe a torn value and report a false failure. Settle briefly, then retry
-    // the write once before treating the mismatch as real.
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    if [io.read(6)?, io.read(7)?] != target {
-        io.write(6, target[0])?;
-        io.write(7, target[1])?;
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        if [io.read(6)?, io.read(7)?] != target {
-            return Err(io::Error::other("temperature code pair readback mismatch"));
+    match write_code_pair(io, target) {
+        Ok(()) => {
+            channel.current_code = Some(code);
+            channel.in_sync = Some(true);
+            channel.error = None;
+            channel.last_write_unix = timestamp;
+            status.reason = "updated".into();
+            Ok(true)
+        }
+        Err(e) => {
+            let message = e.to_string();
+            channel.current_code = None;
+            channel.in_sync = Some(false);
+            channel.error = Some(message);
+            Err(e)
         }
     }
-    status.reason = "updated".into();
-    Ok(true)
 }
 
 #[derive(Default)]
@@ -375,7 +446,7 @@ impl Compensator {
             if !enabled {
                 return Err(io::Error::other("BOSA reset line is not released"));
             }
-            compensate(snapshot, status, io)
+            compensate(snapshot, status, io, timestamp)
         });
         match result {
             Ok(wrote) => {
@@ -504,6 +575,7 @@ mod tests {
             .unwrap();
         assert!(!runtime.hardware_applied);
         assert_eq!(runtime.active.as_ref().unwrap().bytes, b.bytes);
+        assert!(runtime.compensation.channels.is_none());
     }
     #[test]
     fn compensation_deadline_reinitialize_and_disable_are_owner_ordered() {
@@ -518,6 +590,16 @@ mod tests {
         task.poll_runtime(&mut runtime, now, true, &mut hw).unwrap();
         assert_eq!(hw.writes, [(6, 0x42), (7, 2)]);
         assert_eq!(runtime.compensation.table_index, Some(49));
+        let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+        assert_eq!(channel.channel, "mod");
+        assert_eq!(channel.reg_base, 0x06);
+        assert!(channel.enabled);
+        assert_eq!(channel.target_code, Some(266));
+        assert_eq!(channel.current_code, Some(266));
+        assert_eq!(channel.in_sync, Some(true));
+        assert!(channel.last_write_unix.is_some());
+        assert!(channel.error.is_none());
+        let written = channel.last_write_unix;
         let reads = hw.reads;
         task.poll_runtime(&mut runtime, now + Duration::from_secs(59), true, &mut hw)
             .unwrap();
@@ -526,6 +608,10 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.compensation.reason, "unchanged");
         assert_eq!(hw.writes.len(), 2);
+        let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+        assert_eq!(channel.current_code, Some(266));
+        assert_eq!(channel.in_sync, Some(true));
+        assert_eq!(channel.last_write_unix, written);
         // Even re-applying the same hash schedules a first check immediately.
         runtime.transition(Some(stock()), |_| Ok(())).unwrap();
         task.poll_runtime(&mut runtime, now + Duration::from_secs(61), true, &mut hw)
@@ -554,6 +640,31 @@ mod tests {
                 .unwrap();
             assert!(hw.writes.is_empty());
             assert!(runtime.hardware_applied);
+            let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+            assert!(channel.enabled);
+            match failure {
+                Some(0x2e) => {
+                    assert_eq!(runtime.compensation.reason, "adc_read_failed");
+                    assert_eq!(channel.target_code, None);
+                    assert_eq!(channel.current_code, None);
+                    assert_eq!(channel.in_sync, None);
+                }
+                Some(7) => {
+                    assert_eq!(runtime.compensation.reason, "code_read_failed");
+                    assert_eq!(channel.target_code, Some(266));
+                    assert_eq!(channel.current_code, None);
+                    assert_eq!(channel.in_sync, None);
+                    assert_eq!(channel.error.as_deref(), Some("read failure"));
+                }
+                _ => {
+                    assert_eq!(
+                        runtime.compensation.reason,
+                        "temperature_index_out_of_range"
+                    );
+                    assert_eq!(channel.target_code, None);
+                    assert_eq!(channel.in_sync, None);
+                }
+            }
         }
         let mut runtime = Runtime::default();
         runtime.transition(Some(stock()), |_| Ok(())).unwrap();
@@ -566,6 +677,12 @@ mod tests {
         assert_eq!(hw.registers[&6], 0x42);
         assert!(runtime.hardware_applied);
         assert_eq!(runtime.compensation.reason, "write_failed");
+        let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+        assert_eq!(channel.target_code, Some(266));
+        assert_eq!(channel.current_code, None);
+        assert_eq!(channel.in_sync, Some(false));
+        assert!(channel.error.is_some());
+        assert_eq!(channel.last_write_unix, None);
         let reads = hw.reads;
         // A transient write failure must not park compensation (and hide the
         // diagnostics) until a reboot: the next 60 s cycle retries. Here the
@@ -580,6 +697,10 @@ mod tests {
         .unwrap();
         assert!(hw.reads > reads);
         assert!(runtime.hardware_applied);
+        let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+        assert_eq!(channel.current_code, Some(266));
+        assert_eq!(channel.in_sync, Some(true));
+        assert!(channel.error.is_none());
         runtime.transition(Some(stock()), |_| Ok(())).unwrap();
         hw.disabled = true;
         let reads = hw.reads;
@@ -598,6 +719,29 @@ mod tests {
         task.poll_runtime(&mut runtime, Instant::now(), true, &mut hw)
             .unwrap();
         assert_eq!(hw.reads, reads);
+    }
+    #[test]
+    fn disabled_temperature_table_reports_disabled_mod_channel() {
+        let mut bytes = test_bytes();
+        bytes[0x60] = 0;
+        let snapshot = Snapshot::parse(&bytes, CalibrationSource::Firmware).unwrap();
+        let mut runtime = Runtime::default();
+        runtime.transition(Some(snapshot), |_| Ok(())).unwrap();
+        assert_eq!(runtime.compensation.reason, "table_disabled");
+        let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+        assert_eq!(channel.channel, "mod");
+        assert!(!channel.enabled);
+        assert_eq!(channel.reg_base, 0x06);
+        assert_eq!(channel.target_code, None);
+        let mut task = Compensator::default();
+        let mut hw = FakeIo::warm();
+        let reads = hw.reads;
+        task.poll_runtime(&mut runtime, Instant::now(), true, &mut hw)
+            .unwrap();
+        assert_eq!(hw.reads, reads);
+        assert!(hw.writes.is_empty());
+        assert!(!runtime.compensation.enabled);
+        assert!(!runtime.compensation.channels.as_ref().unwrap()[0].enabled);
     }
     #[test]
     fn explicit_source_does_not_fall_back_and_auto_preserves_priority() {

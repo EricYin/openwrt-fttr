@@ -60,14 +60,15 @@ pub struct PlatformOperations {
     pub gspon_symmetric_discovery: Option<bool>,
 }
 
+/// Platform-neutral calibration semantics exposed to clients.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformCalibrationProfile {
-    Ux3326,
-    Ux3326sFactory,
-    Gn25l99Factory,
-    Ux3326ZteFactory,
+    /// Host-managed, editable coefficient calibration and software temperature LUT.
+    Editable,
+    /// Device-native factory calibration table or OEM flash record.
+    Factory,
 }
 
 #[derive(Serialize, Deserialize)]

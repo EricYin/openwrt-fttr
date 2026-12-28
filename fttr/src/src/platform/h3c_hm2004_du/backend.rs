@@ -30,7 +30,6 @@ impl PlatformBackend for Hm2004Du {
         fttr_core::platform::operations(
             fttr_core::platform::adapter::PlatformId::H3cHm2004Du,
             cfg!(feature = "npu"),
-            false,
         )
     }
     fn registration_epoch(&self, id: u8) -> io::Result<Option<u64>> {

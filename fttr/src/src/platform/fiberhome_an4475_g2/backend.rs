@@ -30,7 +30,6 @@ impl PlatformBackend for An4475G2 {
         fttr_core::platform::operations(
             fttr_core::platform::adapter::PlatformId::FiberhomeAn4475G2,
             cfg!(feature = "npu"),
-            false,
         )
     }
 

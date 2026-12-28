@@ -31,8 +31,6 @@ impl PlatformBackend for Tyfza1 {
         fttr_core::platform::operations(
             fttr_core::platform::adapter::PlatformId::TianyiTyfza1,
             cfg!(feature = "npu"),
-            super::optical::detected_calibration_profile()
-                == fttr_api::PlatformCalibrationProfile::Gn25l99Factory,
         )
     }
 

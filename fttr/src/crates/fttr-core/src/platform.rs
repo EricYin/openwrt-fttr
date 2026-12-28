@@ -25,10 +25,8 @@ pub fn is_compiled(id: PlatformId) -> bool {
     }
 }
 
-/// Shared platform capability declaration. Tianyi's calibration profile depends
-/// on the detected OLT BOSA chip (`GN25L99` on ASIC or newer FPGA boards) or
-/// ASIC hardware generation when called by the runtime.
-pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::PlatformOperations {
+/// Shared platform capability declaration.
+pub fn operations(id: PlatformId, npu: bool) -> fttr_api::PlatformOperations {
     use fttr_api::PlatformCalibrationProfile as Profile;
     match id {
         PlatformId::H3cHm2004Du => fttr_api::PlatformOperations {
@@ -36,7 +34,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             transceiver_telemetry: true,
             fpga_diagnostics: true,
             bosa_diagnostics: true,
-            calibration_profile: Some(Profile::Ux3326),
+            calibration_profile: Some(Profile::Editable),
             gspon_symmetric_discovery: None,
             npu_offload: npu,
             omci_mib: true,
@@ -49,7 +47,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             transceiver_telemetry: true,
             fpga_diagnostics: false,
             bosa_diagnostics: true,
-            calibration_profile: Some(Profile::Ux3326sFactory),
+            calibration_profile: Some(Profile::Factory),
             gspon_symmetric_discovery: Some(true),
             npu_offload: npu,
             omci_mib: true,
@@ -62,11 +60,7 @@ pub fn operations(id: PlatformId, npu: bool, tianyi_gn25l99: bool) -> fttr_api::
             transceiver_telemetry: true,
             fpga_diagnostics: true,
             bosa_diagnostics: true,
-            calibration_profile: Some(if tianyi_gn25l99 {
-                Profile::Gn25l99Factory
-            } else {
-                Profile::Ux3326sFactory
-            }),
+            calibration_profile: Some(Profile::Factory),
             npu_offload: false,
             gspon_symmetric_discovery: None,
             omci_mib: true,
@@ -237,7 +231,7 @@ mod tests {
             (PlatformId::FiberhomeAn4475G2, true),
             (PlatformId::TianyiTyfza1, false),
         ] {
-            let supported = operations(platform, false, false);
+            let supported = operations(platform, false);
             assert!(supported.onu_reboot, "{platform:?}");
             assert_eq!(supported.onu_pinning, pinning, "{platform:?}");
         }
@@ -246,15 +240,15 @@ mod tests {
     #[test]
     fn symmetric_discovery_capability_is_advertised_only_by_supported_platforms() {
         assert_eq!(
-            operations(PlatformId::FiberhomeAn4475G2, false, false).gspon_symmetric_discovery,
+            operations(PlatformId::FiberhomeAn4475G2, false).gspon_symmetric_discovery,
             Some(true)
         );
         assert_eq!(
-            operations(PlatformId::H3cHm2004Du, false, false).gspon_symmetric_discovery,
+            operations(PlatformId::H3cHm2004Du, false).gspon_symmetric_discovery,
             None
         );
         assert_eq!(
-            operations(PlatformId::TianyiTyfza1, false, false).gspon_symmetric_discovery,
+            operations(PlatformId::TianyiTyfza1, false).gspon_symmetric_discovery,
             None
         );
     }

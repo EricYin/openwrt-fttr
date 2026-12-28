@@ -351,7 +351,7 @@ fn registered_h3c_resources_pass_selection_without_opening_hardware() {
     assert!(info.operations.bosa_diagnostics);
     assert_eq!(
         info.operations.calibration_profile,
-        Some(fttr_api::PlatformCalibrationProfile::Ux3326)
+        Some(fttr_api::PlatformCalibrationProfile::Editable)
     );
     assert!(info.operations.omci_mib);
     assert!(info.operations.downstream_fec);
