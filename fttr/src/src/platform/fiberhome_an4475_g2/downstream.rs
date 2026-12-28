@@ -21,6 +21,8 @@ pub const OMCI_MEMORY: u32 = 0x956;
 pub const MAX_OMCI_BYTES: usize = 0x7bc;
 const PLOAM_BUSY: u32 = 1 << 8;
 const OMCI_BUSY: u32 = 1 << 1;
+const OMCI_SPI_ENABLE: u32 = (1 << 7) | 1;
+const DS_OMCI_CRC_MODE: u32 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Submission {
@@ -84,6 +86,23 @@ fn omci_row(bytes: &[u8]) -> [u32; 2] {
 }
 
 impl<B: Bus> Management<B> {
+    pub(super) fn configure_omci_spi(
+        &mut self,
+        checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let old = self.read(OMCI_CONFIG, checkpoint)?;
+        let config = (old & !DS_OMCI_CRC_MODE) | OMCI_SPI_ENABLE;
+        if old != config {
+            self.write(OMCI_CONFIG, config, checkpoint)?;
+        }
+        if self.read(OMCI_CONFIG, checkpoint)? & (OMCI_SPI_ENABLE | DS_OMCI_CRC_MODE)
+            != OMCI_SPI_ENABLE
+        {
+            return Err(io::Error::other("FSL OMCI configuration readback mismatch"));
+        }
+        Ok(())
+    }
+
     /// Enqueue once. Required protocol repetition belongs to the caller and
     /// must not be confused with replay after an ambiguous I/O failure.
     pub fn send_ploam(
@@ -145,16 +164,7 @@ impl<B: Bus> Management<B> {
             if self.read(OMCI_STATUS, &mut prepare)? & OMCI_BUSY != 0 {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "OMCI TX busy"));
             }
-            // Stock GPON path clears CRC mode bit1, then enables SPI bits7/0.
-            // Combine independent fields into one RMW, preserving all others.
-            let old = self.read(OMCI_CONFIG, &mut prepare)?;
-            let config = (old & !2) | 0x81;
-            if old != config {
-                self.write(OMCI_CONFIG, config, &mut prepare)?;
-            }
-            if self.read(OMCI_CONFIG, &mut prepare)? & 0x83 != 0x81 {
-                return Err(io::Error::other("FSL OMCI configuration readback mismatch"));
-            }
+            self.configure_omci_spi(&mut prepare)?;
             for (row, bytes) in frame.chunks(8).enumerate() {
                 prepare(Duration::ZERO)?;
                 self.fsl.write(

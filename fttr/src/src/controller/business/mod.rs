@@ -512,8 +512,24 @@ pub fn retire_slot_bridge(
         }
         Err(error) => return Err(error),
     }
-    let has_filter = match session.read_attributes(84, gem, &[1, 2, 3]) {
-        Ok(block) if block_matches(&block, &vlan_filter()) => true,
+    // Keep the 24-byte filter list in its own baseline GET, so both reads fit
+    // within conservative ONU response-size limits.
+    let filter = vlan_filter();
+    let has_filter = match session.read_attributes(84, gem, &[1]) {
+        Ok(block) if block_matches(&block, &filter[..1]) => {
+            match session.read_attributes(84, gem, &[2, 3]) {
+                Ok(block) if block_matches(&block, &filter[1..]) => true,
+                Ok(_) => return Ok(false),
+                Err(error)
+                    if is_absent(&error)
+                        || is_attribute_failed_or_unknown(&error)
+                        || result_code(&error) == Some(2) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(_) => return Ok(false), // Preserve a non-default VLAN policy and its bridge.
         Err(error) if is_absent(&error) => false,
         Err(error) if is_attribute_failed_or_unknown(&error) || result_code(&error) == Some(2) => {
@@ -761,11 +777,10 @@ mod tests {
         let mut session = OmciSession::new(Script::new(foreign));
         assert!(!retire_slot_bridge(&mut session, gem, alloc, 1).unwrap());
 
-        let mut verified = prefix.to_vec();
-        verified.extend([
-            (0x49, 262, get_reply(0x8000, &[1, 0x20])),
-            (0x49, 84, absent),
-        ]);
+        let mut owned = prefix.to_vec();
+        owned.push((0x49, 262, get_reply(0x8000, &[1, 0x20])));
+        let mut verified = owned.clone();
+        verified.push((0x49, 84, absent));
         let mut not_deleted = verified.clone();
         not_deleted.extend([(0x46, 47, [0; 32]), (0x49, 47, get_reply(0x8000, &[0, 1]))]);
         let mut session = OmciSession::new(Script::new(not_deleted));
@@ -778,6 +793,23 @@ mod tests {
             verified.extend([(0x46, class, [0; 32]), (0x49, class, absent)]);
         }
         let mut session = OmciSession::new(Script::new(verified));
+        assert!(retire_slot_bridge(&mut session, gem, alloc, 1).unwrap());
+
+        // A present filter is removable only after both reads prove the
+        // transparent template. A non-default control or disappearing filter
+        // after the first read cannot authorize any DELETE.
+        owned.push((0x49, 84, get_reply(0x8000, &[0; 24])));
+        for reply in [get_reply(0x6000, &[0, 1]), absent] {
+            let mut protected = owned.clone();
+            protected.push((0x49, 84, reply));
+            let mut session = OmciSession::new(Script::new(protected));
+            assert!(!retire_slot_bridge(&mut session, gem, alloc, 1).unwrap());
+        }
+        owned.push((0x49, 84, get_reply(0x6000, &[0, 0])));
+        for class in [84, 47, 266, 268] {
+            owned.extend([(0x46, class, [0; 32]), (0x49, class, absent)]);
+        }
+        let mut session = OmciSession::new(Script::new(owned));
         assert!(retire_slot_bridge(&mut session, gem, alloc, 1).unwrap());
     }
 

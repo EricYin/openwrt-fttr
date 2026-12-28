@@ -53,7 +53,7 @@ fn omci_steps() -> Vec<Step> {
         header(254, 0x802ac00b),
         row(255, [1, 2, 3, 4, 5, 6, 7, 8]),
         row(0, [9, 10, 11, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe]),
-        write(0x921, &[1]),
+        write(0x921, &[0x0f]),
     ]
 }
 
@@ -183,7 +183,7 @@ fn omci_wraps_ring_decodes_header_and_drops_only_tail_padding() {
         read(0x917, 0x12345678),
         header(1, 1),
         row(2, [0x5a; 8]),
-        write(0x921, &[1]),
+        write(0x921, &[0x0f]),
     ]);
     let frame = rx
         .receive_omci_frame(policy(1), &mut proceed)
@@ -336,7 +336,7 @@ fn bounded_scan_can_find_a_wrapped_header_without_early_cursor_commit() {
             row(255, [0; 8]),
             header(0, 1),
             row(1, [0x5a; 8]),
-            write(0x921, &[1]),
+            write(0x921, &[0x0f]),
         ],
         0,
         254,
@@ -382,7 +382,7 @@ fn every_partial_row_length_and_maximum_raw_frame_use_exact_length_and_wrapping(
             bytes[..chunk.len()].copy_from_slice(chunk);
             steps.push(row(255u8.wrapping_add(i as u8), bytes));
         }
-        steps.push(write(0x921, &[1]));
+        steps.push(write(0x921, &[0x0f]));
         let (mut rx, bus) = rx_session(steps, 0, 254);
         assert_eq!(
             rx.receive_omci_frame(policy(1), &mut proceed)

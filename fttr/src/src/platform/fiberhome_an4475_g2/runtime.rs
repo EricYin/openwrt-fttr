@@ -2410,9 +2410,9 @@ async fn run_async(platform: PlatformContext) {
                                 }
                                 Ok(None) if record.frame[2] == PLOAM_MSG_ASSIGN_ALLOC_ID => {
                                     println!(
-                                        "[*] FSL Assign_Alloc-ID ACK onu_id={:?} enable={} seq={}",
+                                        "[*] FSL Assign_Alloc-ID ACK onu_id={:?} alloc_type={:#04x} seq={}",
                                         record.onu_id(),
-                                        record.frame[5],
+                                        record.frame[7],
                                         u16::from_be_bytes([record.frame[8], record.frame[9]])
                                     );
                                 }

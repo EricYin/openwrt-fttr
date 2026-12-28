@@ -1,4 +1,8 @@
-use super::protocol::{Bus, Fsl};
+use super::{
+    downstream::{OMCI_CONFIG, OMCI_STATUS},
+    interrupts::NNI_INT_MASK,
+    protocol::{Bus, Fsl},
+};
 use crate::platform::diagnostics::RegisterSpace;
 pub(crate) use fttr_core::fiberhome::diagnostics::FslDiagnostics;
 use std::{
@@ -45,6 +49,13 @@ pub(crate) fn read_pon_stats<B: Bus>(
     let onu_ds = read_mem_rows(fsl, 0x763, 16 * slot, 9)?;
 
     let mut phy_cfg = BTreeMap::new();
+    for (name, value) in [
+        ("us_omci_shm2adp", nni_us[9]),
+        ("us_omci_spi_logic_wr", nni_us[11]),
+        ("us_omci_spi_full_drop", nni_us[12]),
+    ] {
+        phy_cfg.insert(name.to_string(), serde_json::json!(value));
+    }
     for (name, addr) in [
         ("serdes_status", 0x110f),
         ("pon_sds_cfg", 0x101),
@@ -54,6 +65,9 @@ pub(crate) fn read_pon_stats<B: Bus>(
         ("rsm_alm", 0x810),
         ("nni_ds_alm", 0x930),
         ("nni_us_alm", 0x931),
+        ("omci_config", OMCI_CONFIG),
+        ("omci_irq_mask", NNI_INT_MASK),
+        ("omci_status", OMCI_STATUS),
         ("debug_pin_sel", 0x3),
         ("eth_type_cfg", 0x2),
         ("pon_sds_en", 0x100),

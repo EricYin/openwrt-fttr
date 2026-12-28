@@ -506,6 +506,13 @@ fn full_offline_olt_lifecycle_init_discover_activate_omci_fec_and_deactivate() {
     );
     assert_eq!(session.bus().get_reg_slice(PLOAM_RX_INT_MASK, 1), vec![1]);
     assert_eq!(session.bus().get_reg_slice(NNI_INT_MASK, 1)[0] & 1, 1);
+    assert_eq!(
+        session
+            .bus()
+            .get_reg_slice(super::super::downstream::OMCI_CONFIG, 1),
+        vec![0xd1],
+        "SPI OMCI must already be enabled before any ONU is activated"
+    );
 
     // Synthesize SN discovery (O3) PLOAMu from unassigned ONU (onu_id = 0xff, msg = 0x01).
     let test_sn = *b"TEST\x00\x00\x00\x01";

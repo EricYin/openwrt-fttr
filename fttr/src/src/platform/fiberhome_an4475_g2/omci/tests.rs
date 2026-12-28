@@ -89,6 +89,7 @@ impl Bus for SessionMock {
                 *self.omci_ctrl.lock().unwrap() = u32::from_be_bytes(tx[5..9].try_into().unwrap());
             }
             (1, OMCI_CONSUME) => {
+                assert_eq!(&tx[5..9], &0x0fu32.to_be_bytes());
                 self.rx_queue.lock().unwrap().pop_front();
                 let mut cur = self.cursor.lock().unwrap();
                 *cur = cur.wrapping_add(7);
@@ -199,7 +200,7 @@ fn rx_steps(cursor: u8, marker: u32, source: u8, omci: bool, bytes: &[u8; 48]) -
             low,
         ));
     }
-    steps.push(write(OMCI_CONSUME, &[1]));
+    steps.push(write(OMCI_CONSUME, &[0x0f]));
     steps
 }
 

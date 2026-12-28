@@ -696,6 +696,9 @@ impl<B: Bus> FslOltSession<B> {
         )?;
         self.base_b_all_set_thd = read_b_all_set_thd(&mut self.mgmt.fsl)?;
         self.dba_granularity_8x = read_eight_times_dba_granularity(&mut self.mgmt.fsl)?;
+        // An ONU may send upstream OMCI before our first request. Route it to
+        // the SPI reader before discovery and OMCC grants can start.
+        self.mgmt.configure_omci_spi(checkpoint)?;
         set_mask(&mut self.mgmt.fsl, GponInterrupt::PloamRx, true)?;
         set_mask(&mut self.mgmt.fsl, GponInterrupt::OmciRx, true)?;
         set_all_gpon_int_masks(&mut self.mgmt.fsl, true)?;

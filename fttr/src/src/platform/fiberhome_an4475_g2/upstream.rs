@@ -215,9 +215,9 @@ impl<B: Bus> Management<B> {
                     payload,
                 };
                 retained = Some(ReceivedFrame::Omci(frame.clone()));
-                // Descriptor defines only bit0 as RD_OVER_PLS. Do not copy the
-                // stock 0xf write into reserved bits, or RMW a pulse register.
-                self.submit(OMCI_CONSUME, 1, checkpoint)?;
+                // The stock reader writes 0xf to this pulse register after
+                // reading a complete frame; the descriptor only names bit 0.
+                self.submit(OMCI_CONSUME, 0x0f, checkpoint)?;
                 self.omci_cursor = Some(row.wrapping_add(1));
                 self.indeterminate = false;
                 return Ok(Some(frame));
