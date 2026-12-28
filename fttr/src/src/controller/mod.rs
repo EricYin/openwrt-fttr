@@ -9,6 +9,7 @@ pub(crate) mod health_policy;
 pub(crate) mod hl202;
 pub mod inventory;
 pub(crate) mod ipc_server;
+pub(crate) mod lan_scan;
 pub(crate) mod lifetime;
 pub mod management;
 #[cfg(feature = "mqtt")]

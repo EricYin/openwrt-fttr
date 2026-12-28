@@ -164,7 +164,7 @@ pub fn configure(
     crate::omci_auth::admit(id, || Ok(()))?;
     // Assign the platform-owned Alloc-ID to the model's T-CONT 0x8000.
     // Create GAL profile 1 and bridge profile 1 first.
-    me::ensure_bridge_profiles(session, 1, 1, me::ProfileProtection::Exact)?;
+    me::ensure_bridge_profiles_verified(session, 1, 1)?;
     assign_tcont(session, 0x8000, alloc)?;
     // Use the platform-owned GEM-ID, bidirectional, with queue pointers 0.
     // Bind MAC-bridged GEM interworking option 1 to bridge 1/GAL 1.

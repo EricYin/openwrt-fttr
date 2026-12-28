@@ -26,6 +26,14 @@ fn mod_channel(enabled: bool) -> TemperatureCompensationChannel {
     }
 }
 
+fn mark_channels_disabled(status: &mut TemperatureCompensationStatus) {
+    if let Some(channels) = status.channels.as_mut() {
+        for channel in channels {
+            channel.enabled = false;
+        }
+    }
+}
+
 fn decode_code_pair([hi, lo]: [u8; 2]) -> Option<u16> {
     (lo <= 3).then(|| (u16::from(hi) << 2) | u16::from(lo))
 }
@@ -227,6 +235,7 @@ impl Runtime {
             Err(e) => {
                 self.compensation.reason = "transition_failed".into();
                 self.compensation.error = Some(e.to_string());
+                mark_channels_disabled(&mut self.compensation);
                 Err(e)
             }
         }
@@ -419,6 +428,7 @@ impl Compensator {
             if runtime.compensation.error.is_none() {
                 runtime.compensation.reason = "owner_not_enabled".into();
             }
+            mark_channels_disabled(&mut runtime.compensation);
             return Ok(());
         }
         let snapshot = runtime.active.as_ref().expect("applied calibration exists");
@@ -430,10 +440,10 @@ impl Compensator {
         // immediately. After a failed write the status is disabled, but that must
         // not retry on every PLOAM loop tick; it should follow the 60 s cadence.
         let immediate = status.reason == "awaiting_first_check";
-        status.enabled = true;
         if !immediate && self.next.is_some_and(|next| now < next) {
             return Ok(());
         }
+        status.enabled = true;
         self.next = Some(now + std::time::Duration::from_secs(60));
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -469,6 +479,7 @@ impl Compensator {
                 status.enabled = false;
                 status.reason = "write_failed".into();
                 status.error = Some(e.to_string());
+                mark_channels_disabled(status);
                 Err(e)
             }
         }
@@ -562,6 +573,8 @@ mod tests {
         assert!(runtime
             .transition(Some(a), |_| Err(io::Error::other("readback mismatch")))
             .is_err());
+        assert!(!runtime.compensation.enabled);
+        assert!(!runtime.compensation.channels.as_ref().unwrap()[0].enabled);
         assert_eq!(
             runtime.active.as_ref().unwrap().version.effective_sha256,
             b.version.effective_sha256
@@ -671,30 +684,32 @@ mod tests {
         let mut hw = FakeIo::warm();
         hw.fail_write = Some(7);
         let mut task = Compensator::default();
-        assert!(task
-            .poll_runtime(&mut runtime, Instant::now(), true, &mut hw)
-            .is_err());
+        let now = Instant::now();
+        assert!(task.poll_runtime(&mut runtime, now, true, &mut hw).is_err());
         assert_eq!(hw.registers[&6], 0x42);
         assert!(runtime.hardware_applied);
         assert_eq!(runtime.compensation.reason, "write_failed");
+        assert!(!runtime.compensation.enabled);
         let channel = &runtime.compensation.channels.as_ref().unwrap()[0];
+        assert!(!channel.enabled);
         assert_eq!(channel.target_code, Some(266));
         assert_eq!(channel.current_code, None);
         assert_eq!(channel.in_sync, Some(false));
         assert!(channel.error.is_some());
         assert_eq!(channel.last_write_unix, None);
         let reads = hw.reads;
+        // Before the 60 s retry deadline the status stays disabled and no I/O runs.
+        task.poll_runtime(&mut runtime, now + Duration::from_secs(30), true, &mut hw)
+            .unwrap();
+        assert_eq!(hw.reads, reads);
+        assert!(!runtime.compensation.enabled);
+        assert!(!runtime.compensation.channels.as_ref().unwrap()[0].enabled);
         // A transient write failure must not park compensation (and hide the
         // diagnostics) until a reboot: the next 60 s cycle retries. Here the
         // partial write already left the code pair correct, so the retry reports
         // "unchanged" and succeeds.
-        task.poll_runtime(
-            &mut runtime,
-            Instant::now() + Duration::from_secs(60),
-            true,
-            &mut hw,
-        )
-        .unwrap();
+        task.poll_runtime(&mut runtime, now + Duration::from_secs(60), true, &mut hw)
+            .unwrap();
         assert!(hw.reads > reads);
         assert!(runtime.hardware_applied);
         let channel = &runtime.compensation.channels.as_ref().unwrap()[0];

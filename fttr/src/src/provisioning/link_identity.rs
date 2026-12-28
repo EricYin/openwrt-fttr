@@ -5,12 +5,46 @@ use std::io::{self, Read};
 
 const MAX_FDB_BYTES: u64 = 1024 * 1024;
 const USER_HZ: u32 = 100; // Linux bridge sysfs exposes USER_HZ ticks.
-const MAX_AGE_TICKS: u32 = 60 * USER_HZ;
+const IDENTITY_MAX_AGE_TICKS: u32 = 60 * USER_HZ;
 
 pub(crate) struct LearnedLink {
     pub onu_serial: String,
     pub bridge: String,
     pub age_seconds: Option<f64>,
+    pub ageing_seconds: Option<u32>,
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Read `/sys/class/net/<bridge>/bridge/ageing_time` and convert the kernel
+/// clock ticks (USER_HZ) into whole seconds.
+pub(crate) fn bridge_ageing_seconds(bridge: &str) -> Option<u32> {
+    if !valid_name(bridge) {
+        return None;
+    }
+    let ticks = std::fs::read_to_string(format!("/sys/class/net/{bridge}/bridge/ageing_time"))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    Some(ageing_seconds_from_ticks(ticks))
+}
+
+pub(crate) fn interface_bridge_ageing_seconds(interface: &str) -> Option<u32> {
+    if !valid_name(interface) {
+        return None;
+    }
+    let bridge = std::fs::read_link(format!("/sys/class/net/{interface}/master")).ok()?;
+    bridge_ageing_seconds(bridge.file_name()?.to_str()?)
+}
+
+fn ageing_seconds_from_ticks(ticks: u32) -> u32 {
+    ticks / USER_HZ
 }
 
 pub(crate) fn discover(
@@ -29,12 +63,26 @@ pub(crate) fn observe(
     onus: &BTreeMap<u16, String>,
     interfaces: &BTreeMap<u16, String>,
 ) -> Result<BTreeMap<String, LearnedLink>, String> {
-    read_links(onus, interfaces).map_err(|e| format!("ONU source-link discovery: {e}"))
+    read_links(onus, interfaces, Some(IDENTITY_MAX_AGE_TICKS))
+        .map_err(|e| format!("ONU source-link discovery: {e}"))
+}
+
+/// Full bridge FDB observation for topology reporting.
+///
+/// Unlike [`observe`], this does not impose a shorter freshness window. The
+/// kernel bridge already expires learned entries according to `ageing_time`,
+/// so every entry still present in `brforward` is a valid observation.
+pub(crate) fn observe_fdb(
+    onus: &BTreeMap<u16, String>,
+    interfaces: &BTreeMap<u16, String>,
+) -> Result<BTreeMap<String, LearnedLink>, String> {
+    read_links(onus, interfaces, None).map_err(|e| format!("ONU source-link discovery: {e}"))
 }
 
 fn read_links(
     onus: &BTreeMap<u16, String>,
     interfaces: &BTreeMap<u16, String>,
+    max_age_ticks: Option<u32>,
 ) -> io::Result<BTreeMap<String, LearnedLink>> {
     let mut bridges: BTreeMap<String, BTreeMap<u16, String>> = BTreeMap::new();
     for (onu, sn) in onus {
@@ -86,7 +134,8 @@ fn read_links(
                 "invalid or oversized bridge FDB",
             ));
         }
-        for (mac, (onu_serial, age)) in resolve_fdb(&data, &ports) {
+        let ageing_seconds = bridge_ageing_seconds(&bridge);
+        for (mac, (onu_serial, age)) in resolve_fdb(&data, &ports, max_age_ticks) {
             if result
                 .get(&mac)
                 .is_some_and(|old| old.onu_serial != onu_serial)
@@ -99,6 +148,7 @@ fn read_links(
                     onu_serial,
                     bridge: bridge.clone(),
                     age_seconds: age.map(|ticks| f64::from(ticks) / f64::from(USER_HZ)),
+                    ageing_seconds,
                 },
             );
         }
@@ -110,12 +160,15 @@ fn read_links(
 fn resolve_fdb(
     data: &[u8],
     ports: &BTreeMap<u16, String>,
+    max_age_ticks: Option<u32>,
 ) -> BTreeMap<String, (String, Option<u32>)> {
     let mut learned: BTreeMap<String, BTreeMap<u16, Option<u32>>> = BTreeMap::new();
     for entry in data.chunks_exact(16) {
         let age = u32::from_ne_bytes(entry[8..12].try_into().unwrap());
-        if entry[7] != 0 || entry[0] & 1 != 0 || age > MAX_AGE_TICKS {
-            continue; // Local, multicast and stale entries cannot identify MQTT senders.
+        if entry[7] != 0 || entry[0] & 1 != 0 || max_age_ticks.is_some_and(|limit| age > limit) {
+            // Local and multicast entries never identify a learned host. The
+            // optional freshness cutoff is only used for MQTT sender identity.
+            continue;
         }
         let mac = entry[..6]
             .iter()
@@ -160,23 +213,48 @@ mod tests {
     fn resolves_dynamic_mac_to_exact_online_onu_including_high_port_byte() {
         let ports = BTreeMap::from([(275, "H3CT12345678".into())]);
         assert_eq!(
-            resolve_fdb(&entry(275, false, 100), &ports)["02AABBCCDDEE"],
+            resolve_fdb(
+                &entry(275, false, 100),
+                &ports,
+                Some(IDENTITY_MAX_AGE_TICKS)
+            )["02AABBCCDDEE"],
             ("H3CT12345678".into(), Some(100))
         );
         for e in [
             entry(275, true, 0),
-            entry(275, false, MAX_AGE_TICKS + 1),
+            entry(275, false, IDENTITY_MAX_AGE_TICKS + 1),
             entry(18, false, 0),
         ] {
-            assert!(resolve_fdb(&e, &ports).is_empty());
+            assert!(resolve_fdb(&e, &ports, Some(IDENTITY_MAX_AGE_TICKS)).is_empty());
         }
+    }
+
+    #[test]
+    fn topology_observation_keeps_entries_up_to_kernel_ageing() {
+        let ports = BTreeMap::from([(19, "H3CT12345678".into())]);
+        let age = 300 * USER_HZ;
+        assert_eq!(
+            resolve_fdb(&entry(19, false, age), &ports, None)["02AABBCCDDEE"],
+            ("H3CT12345678".into(), Some(age))
+        );
+        let mut multicast = entry(19, false, 0);
+        multicast[0] |= 1;
+        for e in [entry(19, true, 0), multicast, entry(8, false, 0)] {
+            assert!(resolve_fdb(&e, &ports, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn ageing_ticks_convert_to_user_hz_seconds() {
+        assert_eq!(ageing_seconds_from_ticks(300 * USER_HZ), 300);
+        assert_eq!(ageing_seconds_from_ticks(0), 0);
     }
 
     #[test]
     fn only_nonzero_fdb_ages_can_establish_learning_time() {
         let ports = BTreeMap::from([(19, "H3CT12345678".into())]);
         assert_eq!(
-            resolve_fdb(&entry(19, false, 0), &ports)["02AABBCCDDEE"].1,
+            resolve_fdb(&entry(19, false, 0), &ports, None)["02AABBCCDDEE"].1,
             None
         );
         let data = [
@@ -185,13 +263,13 @@ mod tests {
             entry(19, false, 0),
         ]
         .concat();
-        assert_eq!(resolve_fdb(&data, &ports)["02AABBCCDDEE"].1, Some(75));
+        assert_eq!(resolve_fdb(&data, &ports, None)["02AABBCCDDEE"].1, Some(75));
     }
 
     #[test]
     fn conflicting_port_including_non_onu_port_is_not_an_identity() {
         let ports = BTreeMap::from([(19, "H3CT12345678".into())]);
         let data = [entry(19, false, 0), entry(8, false, 0)].concat();
-        assert!(resolve_fdb(&data, &ports).is_empty());
+        assert!(resolve_fdb(&data, &ports, None).is_empty());
     }
 }

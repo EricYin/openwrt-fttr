@@ -218,6 +218,7 @@ fn project(
         state: TopologySourceState::Ok,
         sampled_at,
         reason: None,
+        ageing_seconds: None,
     });
     let module = status.optical_transceiver;
     let mut nodes = vec![TopologyNode {
@@ -329,6 +330,7 @@ fn project(
                 state: TopologySourceState::Ok,
                 sampled_at: now.saturating_sub(extension.age_seconds),
                 reason: None,
+                ageing_seconds: None,
             });
         }
         links.push(TopologyLink {
@@ -569,18 +571,22 @@ fn collect_clients(
             }
         }
     }
-    let eligible: BTreeSet<String> = onus
-        .iter()
-        .filter_map(|(id, sn)| {
-            let interface = onu_interfaces.get(id)?;
-            std::path::Path::new(&format!("/sys/class/net/{}/brport/port_no", interface))
-                .exists()
-                .then(|| node_by_sn.get(sn).cloned())
-                .flatten()
-        })
-        .collect();
+    let mut eligible = BTreeSet::new();
+    let mut eligible_interfaces = BTreeSet::new();
+    for (id, sn) in onus {
+        let Some(interface) = onu_interfaces.get(id) else {
+            continue;
+        };
+        if !std::path::Path::new(&format!("/sys/class/net/{interface}/brport/port_no")).exists() {
+            continue;
+        }
+        if let Some(node) = node_by_sn.get(sn) {
+            eligible.insert(node.clone());
+            eligible_interfaces.insert(interface.clone());
+        }
+    }
     let learned = if !eligible.is_empty() {
-        crate::provisioning::link_identity::observe(onus, onu_interfaces).ok()
+        crate::provisioning::link_identity::observe_fdb(onus, onu_interfaces).ok()
     } else {
         None
     };
@@ -589,22 +595,31 @@ fn collect_clients(
     } else {
         BTreeSet::new()
     };
+    let bridge_available = !learned_available.is_empty();
+    let ageing_seconds = bridge_available
+        .then(|| {
+            eligible_interfaces
+                .iter()
+                .filter_map(|interface| {
+                    crate::provisioning::link_identity::interface_bridge_ageing_seconds(interface)
+                })
+                .min()
+        })
+        .flatten();
     sources.push(TopologySource {
         id: "bridge.fdb".into(),
-        state: if !learned_available.is_empty() {
-            TopologySourceState::Partial
+        state: if bridge_available {
+            TopologySourceState::Ok
         } else {
             TopologySourceState::Unavailable
         },
         sampled_at: unix_time(),
-        reason: Some(
-            if !learned_available.is_empty() {
-                "learned_sources_not_exhaustive_terminal_inventory"
-            } else {
-                "bridge_fdb_unavailable"
-            }
-            .into(),
-        ),
+        reason: if bridge_available {
+            None
+        } else {
+            Some("bridge_fdb_unavailable".into())
+        },
+        ageing_seconds,
     });
     for (mac, link) in learned.unwrap_or_default() {
         if let (Some(mac), Some(parent)) = (normalize_mac(&mac), node_by_sn.get(&link.onu_serial)) {
@@ -628,6 +643,7 @@ fn collect_clients(
                     bridge_learning: Some(TopologyBridgeLearning {
                         bridge: link.bridge,
                         age_seconds: link.age_seconds,
+                        ageing_seconds: link.ageing_seconds,
                     }),
                     wifi: None,
                 });

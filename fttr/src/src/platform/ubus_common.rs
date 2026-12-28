@@ -308,6 +308,19 @@ pub(crate) fn get_device_mac_hints(
     Ok(DeviceMacHintsReply { macs })
 }
 
+pub(crate) fn scan_topology_clients(jobs: &fttr_jobs::Jobs) -> Result<JobStartReply, i32> {
+    response(jobs.start(
+        "topology_scan",
+        || match crate::controller::lan_scan::scan() {
+            Ok(report) => serde_json::json!({
+                "scanned_hosts": report.scanned_hosts,
+                "bridges": report.bridges,
+            }),
+            Err(error) => fttr_jobs::error(&error),
+        },
+    ))
+}
+
 pub(crate) fn get_topology_clients(
     cache: &Arc<Mutex<topology::Cache>>,
     engine: &Arc<Mutex<PonEngine>>,

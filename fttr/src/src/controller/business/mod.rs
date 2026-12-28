@@ -22,9 +22,9 @@ pub use evto::{
     apply_transparent_evto_table, transparent_evto_rules, EvtoOutcome, EvtoTablePolicy,
 };
 pub use protection::{
-    delete_and_confirm_absent, delete_if_present, ensure_bridge_profiles, ensure_profile,
-    verify_bridge_profiles, verify_profile, EntityProof, ProfileEnsure, ProfileProtection,
-    ProofState,
+    delete_and_confirm_absent, delete_if_present, ensure_bridge_profiles,
+    ensure_bridge_profiles_verified, ensure_profile, verify_bridge_profiles, verify_profile,
+    EntityProof, ProfileEnsure, ProfileProtection, ProofState,
 };
 pub use session::ProvisionSession;
 

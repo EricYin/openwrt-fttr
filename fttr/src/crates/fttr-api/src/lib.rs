@@ -254,6 +254,7 @@ macro_rules! fttr_methods {
             GET_TOPOLOGY, get_topology, getTopology, EmptyRequest, TopologyReply, Read, Always, [];
             GET_TOPOLOGY_NODE, get_topology_node, getTopologyNode, TopologyNodeRequest, TopologyNodeReply, Read, Always, [node_id, snapshot_id];
             GET_TOPOLOGY_CLIENTS, get_topology_clients, getTopologyClients, TopologyClientsRequest, TopologyClientsReply, Read, Always, [node_id, snapshot_id, cursor, limit];
+            SCAN_TOPOLOGY_CLIENTS, scan_topology_clients, scanTopologyClients, EmptyRequest, JobStartReply, Write, Always, [];
             GET_DEVICE_MAC_HINTS, get_device_mac_hints, getDeviceMacHints, DeviceMacHintsRequest, DeviceMacHintsReply, Read, Always, [optical_sn];
             GET_SYNC, get_sync, getSync, EmptyRequest, SyncStatusReply, Read, Always, [];
             CONFIG_CHECK, config_check, configCheck, EmptyRequest, ConfigCheckReply, Read, Always, [];

@@ -183,6 +183,8 @@ impl Services {
         crate::omci_auth::forget(id);
         self.password_ports.remove(&id);
         if let Some(state) = self.states.lock().unwrap().get_mut(&id) {
+            // Keep `reboot_until` intact: platform owners hold a reboot-retired
+            // slot reserved until the accepted reboot grace window expires.
             state.phase = BusinessPhase::Offline;
             state.error = None;
             state.mib = None;

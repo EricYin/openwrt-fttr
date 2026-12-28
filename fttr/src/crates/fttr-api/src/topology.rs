@@ -38,6 +38,11 @@ pub struct TopologySource {
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
     pub sampled_at: u64,
     pub reason: Option<String>,
+    /// Kernel ageing window in seconds for dynamic caches (for example bridge
+    /// FDB entries observed through `bridge.fdb`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub ageing_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +327,10 @@ pub struct TopologyBridgeLearning {
     /// Time since the MAC was learned/refreshed, measured when the bridge was read.
     /// Zero-tick entries cannot distinguish recent activity from static state.
     pub age_seconds: Option<f64>,
+    /// Kernel bridge FDB ageing window in seconds, read when the snapshot was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub ageing_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

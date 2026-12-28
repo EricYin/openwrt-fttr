@@ -7,7 +7,7 @@ use std::io;
 
 pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io::Result<()> {
     let entity = 0x200u16;
-    me::ensure_bridge_profiles(session, 1, entity, me::ProfileProtection::Exact)?;
+    me::ensure_bridge_profiles_verified(session, 1, entity)?;
     assign_tcont(session, 0x8000, alloc)
         .inspect_err(|error| eprintln!("HWTC_TCONT_ASSIGN_FAILED instance=8000: {error}"))?;
     // Stable instances survive ONU-ID changes; queue 8000 belongs to T-CONT 8000.

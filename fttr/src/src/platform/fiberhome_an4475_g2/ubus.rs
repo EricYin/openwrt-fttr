@@ -132,6 +132,10 @@ impl Handlers {
             request,
         )
     }
+    fn scan_topology_clients(&self, _: EmptyRequest) -> Result<JobStartReply, i32> {
+        ubus_common::scan_topology_clients(&self.jobs)
+    }
+
     fn get_device_mac_hints(
         &self,
         request: DeviceMacHintsRequest,

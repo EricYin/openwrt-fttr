@@ -132,6 +132,7 @@ impl Reader {
             } else {
                 result.as_ref().err().map(|e| (*e).into())
             },
+            ageing_seconds: None,
         });
         result.ok()
     }

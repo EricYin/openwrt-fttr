@@ -8,8 +8,8 @@
 //! Also provides fixed-mask binding proofs used by bridge/uplink retirement and creation.
 
 use super::{
-    bridge_profile, create_or_reconcile, gal, validate_create_with_def, ReconcilePolicy,
-    WriteOutcome,
+    bridge_profile, create_or_reconcile, create_verified, gal, validate_create_with_def,
+    ReconcilePolicy, WriteOutcome,
 };
 use crate::pon_engine::omci::{
     attributes::{AttributeCodec, AttributeValue},
@@ -156,7 +156,16 @@ impl EntityProof {
     pub fn read(&self, session: &mut OmciSession) -> io::Result<Readback> {
         match session.get(self.class, self.instance, self.mask) {
             Ok(frame) => {
-                let data = frame.payload[3..3 + self.expected.len()].to_vec();
+                let data = frame
+                    .payload
+                    .get(3..3 + self.expected.len())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "GET response shorter than expected class={} instance={:04x}",
+                            self.class, self.instance
+                        ))
+                    })?
+                    .to_vec();
                 let state = self.evaluate(&data);
                 Ok(Readback { state, data })
             }
@@ -193,7 +202,9 @@ impl EntityProof {
             }
             (
                 ProofState::Missing,
-                ProfileProtection::Exact | ProfileProtection::ExactZeroAbsent,
+                ProfileProtection::Exact
+                | ProfileProtection::ExactZeroAbsent
+                | ProfileProtection::PreserveFactory,
             )
             | (ProofState::Zero, ProfileProtection::ExactZeroAbsent) => {
                 self.create_and_verify(session)
@@ -313,6 +324,21 @@ pub fn ensure_bridge_profiles(
         protection,
     )?;
     Ok(())
+}
+
+/// Ensure the GAL (ME 272) and MAC bridge service profile (ME 45) through
+/// [`create_verified`], keeping session-level readback verification.
+///
+/// Unlike [`ensure_bridge_profiles`], this preserves `verify_attributes`
+/// tolerance for vendor-locked attributes (ME 45 `PortBridgingInd`) and the
+/// retrying CREATE path used by legacy adapters (HL202/HWTC).
+pub fn ensure_bridge_profiles_verified(
+    session: &mut OmciSession,
+    gal_instance: u16,
+    bridge_instance: u16,
+) -> io::Result<()> {
+    create_verified(session, 272, gal_instance, &gal(), &[1])?;
+    create_verified(session, 45, bridge_instance, &bridge_profile(), &[1, 2, 3])
 }
 
 pub fn verify_bridge_profiles(
