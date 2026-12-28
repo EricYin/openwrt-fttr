@@ -37,11 +37,21 @@ impl BaselineFrame {
         }
     }
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() != 48 || bytes[3] != 0x0a {
+        if bytes.len() != 48 {
             return Err(invalid("unsupported baseline length/device"));
         }
-        if bytes[40..44] != [0, 0, 0, 0x28] || bytes[44..48] != crc32(&bytes[..44]).to_be_bytes() {
+        if bytes[44..48] != crc32(&bytes[..44]).to_be_bytes() {
             return Err(invalid("invalid GPON OMCI trailer/CRC"));
+        }
+        Self::from_hardware_crc_bytes(&bytes[..44])
+    }
+    /// Decode the baseline PDU after the transport hardware checked and stripped its CRC.
+    pub(crate) fn from_hardware_crc_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != 44 || bytes[3] != 0x0a {
+            return Err(invalid("unsupported baseline length/device"));
+        }
+        if bytes[40..44] != [0, 0, 0, 0x28] {
+            return Err(invalid("invalid GPON OMCI trailer length"));
         }
         if u16::from_be_bytes([bytes[0], bytes[1]]) == 0 && bytes[2] & 0x60 != 0 {
             return Err(invalid("zero transaction ID for request/response"));
@@ -55,7 +65,14 @@ impl BaselineFrame {
         ))
     }
     pub fn to_bytes(&self) -> [u8; 48] {
+        let pdu = self.to_hardware_crc_bytes();
         let mut bytes = [0; 48];
+        bytes[..44].copy_from_slice(&pdu);
+        bytes[44..].copy_from_slice(&crc32(&pdu).to_be_bytes());
+        bytes
+    }
+    pub(crate) fn to_hardware_crc_bytes(&self) -> [u8; 44] {
+        let mut bytes = [0; 44];
         bytes[..2].copy_from_slice(&self.transaction_id.to_be_bytes());
         bytes[2] = self.message_type;
         bytes[3] = 0x0a;
@@ -63,8 +80,6 @@ impl BaselineFrame {
         bytes[6..8].copy_from_slice(&self.instance_id.to_be_bytes());
         bytes[8..40].copy_from_slice(&self.payload);
         bytes[43] = 0x28;
-        let crc = crc32(&bytes[..44]);
-        bytes[44..].copy_from_slice(&crc.to_be_bytes());
         bytes
     }
     pub fn answers(&self, request: &Self) -> bool {

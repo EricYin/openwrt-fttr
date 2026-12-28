@@ -182,6 +182,7 @@ pub struct TemperatureCompensationStatus {
     pub channels: Option<Vec<TemperatureCompensationChannel>>,
 }
 
+/// Dedicated reply for `fttr get_temperature_compensation`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct TemperatureCompensationReply {

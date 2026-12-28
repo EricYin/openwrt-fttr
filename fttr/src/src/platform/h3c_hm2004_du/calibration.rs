@@ -4,6 +4,7 @@ use fttr_api::{
     CalibrationMode, CalibrationSource, CalibrationState, CalibrationVersion,
     TemperatureCompensationChannel, TemperatureCompensationStatus,
 };
+use fttr_core::ux3326_temp_comp::{temp_index_84, CompensatorSchedule};
 use std::{
     fs,
     io::{self, Read},
@@ -134,10 +135,10 @@ impl Snapshot {
                     "temperature offset exceeds signed 32-bit range",
                 )
             })?;
-        let index = ((q >> 8) + 40) >> 1;
-        Ok((0..84)
-            .contains(&index)
-            .then(|| (index as u8, self.table[index as usize])))
+        let Some(index) = temp_index_84(q >> 8, false) else {
+            return Ok(None);
+        };
+        Ok(Some((index, self.table[usize::from(index)])))
     }
 }
 
@@ -396,7 +397,7 @@ fn compensate_channel(
 
 #[derive(Default)]
 pub struct Compensator {
-    next: Option<std::time::Instant>,
+    schedule: CompensatorSchedule,
 }
 impl Compensator {
     pub fn poll(
@@ -417,7 +418,7 @@ impl Compensator {
         io: &mut impl CompensationIo,
     ) -> io::Result<()> {
         if !allowed || !runtime.hardware_applied {
-            self.next = None;
+            self.schedule.reset();
             // An owner which has left Enabled cannot vouch for the live register
             // image (for example after an unexpected reset observed by Status).
             if !allowed && runtime.hardware_applied {
@@ -440,11 +441,10 @@ impl Compensator {
         // immediately. After a failed write the status is disabled, but that must
         // not retry on every PLOAM loop tick; it should follow the 60 s cadence.
         let immediate = status.reason == "awaiting_first_check";
-        if !immediate && self.next.is_some_and(|next| now < next) {
+        if !self.schedule.claim(now, immediate) {
             return Ok(());
         }
         status.enabled = true;
-        self.next = Some(now + std::time::Duration::from_secs(60));
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()

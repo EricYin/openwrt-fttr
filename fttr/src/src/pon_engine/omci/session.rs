@@ -21,6 +21,16 @@ use std::{
 pub trait OmciTransport: Send {
     fn send(&mut self, frame: &BaselineFrame) -> io::Result<()>;
     fn receive(&mut self) -> io::Result<Option<BaselineFrame>>;
+    /// Wait until a matching frame arrives or `deadline` expires.
+    /// Non-blocking transports inherit `receive()`.
+    fn receive_until(&mut self, _deadline: Instant) -> io::Result<Option<BaselineFrame>> {
+        self.receive()
+    }
+    /// Returns `true` when `receive_until` blocks on OS readiness events so
+    /// `OmciSession` skips polling sleeps.
+    fn waits_internally(&self) -> bool {
+        false
+    }
     fn set_deadline(&mut self, _deadline: Option<Instant>) {}
 }
 
@@ -265,17 +275,19 @@ impl OmciSession {
             while Instant::now() < end {
                 self.check_active()
                     .map_err(SingleShotError::UncertainAfterSend)?;
+                let wait_end = self.deadline.map_or(end, |outer| outer.min(end));
                 match self
                     .transport
-                    .receive()
+                    .receive_until(wait_end)
                     .map_err(SingleShotError::UncertainAfterSend)?
                 {
                     Some(frame) if frame.answers(&request) => {
                         std::thread::sleep(Duration::from_millis(25));
                         return Ok(frame);
                     }
-                    Some(_) => std::thread::sleep(Duration::from_millis(2)),
-                    None => std::thread::sleep(Duration::from_millis(2)),
+                    Some(_) if self.transport.waits_internally() => {}
+                    None if self.transport.waits_internally() => {}
+                    Some(_) | None => std::thread::sleep(Duration::from_millis(2)),
                 }
             }
         }
@@ -560,8 +572,12 @@ impl OmciSession {
         };
         loop {
             self.check_active()?;
-            if pending.sent_at.is_some() {
-                if let Some(frame) = self.transport.receive()? {
+            if let Some(sent_at) = pending.sent_at {
+                let attempt_end = sent_at + timeout;
+                let wait_end = self
+                    .deadline
+                    .map_or(attempt_end, |outer| outer.min(attempt_end));
+                if let Some(frame) = self.transport.receive_until(wait_end)? {
                     if frame.answers(&pending.request) {
                         std::thread::sleep(Duration::from_millis(25));
                         return Ok(frame);
@@ -576,8 +592,9 @@ impl OmciSession {
                 self.transport.send(&pending.request)?;
                 pending.sent_at = Some(Instant::now());
                 pending.attempts += 1;
+            } else if !self.transport.waits_internally() {
+                std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 

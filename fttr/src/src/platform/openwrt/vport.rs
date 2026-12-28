@@ -155,6 +155,39 @@ fn verify_existing_port(profile: VportProfile, iface: &str, nni: &str, vid: u16)
     }
 }
 
+pub fn nni_present(nni: &str) -> bool {
+    Path::new(&format!("/sys/class/net/{nni}")).exists()
+}
+
+pub fn is_owned_port(profile: VportProfile, iface: &str, vid: u16) -> bool {
+    verify_existing_port_fast(profile, iface, profile.nni, vid).is_ok()
+}
+
+pub fn bring_nni_up(profile: VportProfile, stopping: &AtomicBool) -> io::Result<()> {
+    let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let nni = profile.nni;
+    if !nni_present(nni) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("kernel interface {nni} is missing"),
+        ));
+    }
+    let mtu = profile.nni_mtu.to_string();
+    run_ip_link(&["set", nni, "mtu", &mtu, "up"])?;
+    let carrier_path = format!("/sys/class/net/{nni}/carrier");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !stopping.load(Ordering::Acquire) {
+        if fs::read_to_string(&carrier_path).is_ok_and(|val| val.trim() == "1") {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if stopping.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopping"));
+    }
+    Ok(())
+}
+
 pub fn is_downstream_port(
     profile: VportProfile,
     resources: &Resources,
@@ -501,6 +534,56 @@ pub fn set_port_up(
     set_port_up_locked(profile, resources, onu_id, up, &vid_for_gem)
 }
 
+/// On-demand variant for platforms that create per-ONU VLAN subinterfaces
+/// when an ONU becomes active rather than pre-creating the full pool at boot.
+pub fn ensure_and_set_port_up(
+    profile: VportProfile,
+    resources: &Resources,
+    onu_id: u8,
+    up: bool,
+    vid_for_gem: impl Fn(u16) -> io::Result<u16>,
+) -> io::Result<()> {
+    let _guard = VPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !nni_present(profile.nni) {
+        if up {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("kernel interface {} is missing", profile.nni),
+            ));
+        }
+        return Ok(());
+    }
+    let iface = resources.interface(onu_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ONU {onu_id} has no assigned VPORT interface"),
+        )
+    })?;
+    let entry = resources.onu(onu_id)?;
+    let vid = vid_for_gem(entry.gem_id)?;
+    if up && !Path::new(&format!("/sys/class/net/{iface}")).exists() {
+        let vid_str = vid.to_string();
+        run_ip_link(&[
+            "add",
+            "link",
+            profile.nni,
+            "name",
+            iface,
+            "type",
+            "vlan",
+            "protocol",
+            profile.protocol.ip_arg(),
+            "id",
+            &vid_str,
+        ])?;
+        if let Err(err) = run_ip_link(&["set", iface, "mtu", "1500", "alias", profile.alias]) {
+            let _ = run_ip_link(&["del", iface]);
+            return Err(err);
+        }
+    }
+    set_port_up_locked(profile, resources, onu_id, up, &vid_for_gem)
+}
+
 pub fn set_ports_down(
     profile: VportProfile,
     resources: &Resources,
@@ -567,6 +650,9 @@ pub fn remove_ports(
             deleted.push(iface);
         }
     }
+    if commands.is_empty() {
+        return Ok(());
+    }
     let result = if run_ip_batch(&commands, COMMAND_TIMEOUT).is_ok() {
         Ok(())
     } else {
@@ -585,7 +671,13 @@ pub fn remove_ports(
             Err(io::Error::other(errors.join("; ")))
         }
     };
-    remove_downstream_receipts(&deleted);
+    let actually_removed: Vec<&str> = deleted
+        .into_iter()
+        .filter(|iface| !Path::new(&format!("/sys/class/net/{iface}")).exists())
+        .collect();
+    if !actually_removed.is_empty() {
+        remove_downstream_receipts(&actually_removed);
+    }
     result
 }
 

@@ -5,6 +5,13 @@
 #[global_allocator]
 static ALLOCATOR: openwrt_fttr::memory::Allocator = openwrt_fttr::memory::Allocator;
 
+fn select_platform() -> Result<
+    openwrt_fttr::platform::context::PlatformContext,
+    openwrt_fttr::platform::runtime::SelectionError,
+> {
+    openwrt_fttr::platform::context::PlatformContext::detect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--capabilities"] {
@@ -25,11 +32,10 @@ fn main() {
         eprintln!("Usage: fttrd [--capabilities|--platform-info|--platform-check]");
         std::process::exit(1);
     }
-    let platform =
-        openwrt_fttr::platform::context::PlatformContext::detect().unwrap_or_else(|error| {
-            eprintln!("[-] Platform selection failed closed: {error}");
-            std::process::exit(1);
-        });
+    let platform = select_platform().unwrap_or_else(|error| {
+        eprintln!("[-] Platform selection failed closed: {error}");
+        std::process::exit(1);
+    });
     if let Err(error) = openwrt_fttr::startup_config::initialize() {
         eprintln!("[-] Could not load startup configuration: {error}");
         std::process::exit(1);

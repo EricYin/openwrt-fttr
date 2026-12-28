@@ -74,10 +74,16 @@ Commands:\n  \
                 | "fpga-read"
                 | "fpga-write"
                 | "fpga-diag"
-                | "bosa-diag"
                 | "bosa-read"
                 | "bosa-write"
         ) {
+            continue;
+        }
+        if !cfg!(any(
+            feature = "platform-h3c-hm2004-du",
+            feature = "platform-tianyi-tyfza1"
+        )) && command == "bosa-diag"
+        {
             continue;
         }
         if !cfg!(feature = "platform-fiberhome-an4475-g2")

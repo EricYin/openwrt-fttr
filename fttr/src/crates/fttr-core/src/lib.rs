@@ -49,6 +49,7 @@ pub mod tianyi_fpga;
 pub mod tianyi_offline;
 #[cfg(feature = "platform-tianyi-tyfza1")]
 pub mod tianyi_optical;
+pub mod ux3326_temp_comp;
 
 /// Lowercase hex-encoded SHA-256 digest (64 chars).
 ///
