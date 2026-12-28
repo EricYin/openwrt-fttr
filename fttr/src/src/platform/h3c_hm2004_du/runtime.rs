@@ -1429,11 +1429,12 @@ async fn run_async(platform: PlatformContext) {
                         Err(_) => tx_errors += 1,
                     }
                 }
+                let reboot_pending = services.reboot_pending(now);
                 let departures: Vec<_> = {
                     let states = services.states.lock().unwrap();
                     online.iter().filter_map(|(&id, session)| {
                         let state = states.get(&id);
-                        if state.is_some_and(|state| state.reboot_pending(now)) {
+                        if reboot_pending.contains(&id) {
                             return Some((id, "OMCI reboot acknowledged"));
                         }
                         let evidence = state.map(|state| *state.omci_evidence.lock().unwrap()).unwrap_or_default();

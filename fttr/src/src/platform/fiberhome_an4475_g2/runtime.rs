@@ -178,10 +178,7 @@ pub(super) fn checked_epoch<B: Bus>(
     id: u8,
     expected: Option<u64>,
 ) -> io::Result<u64> {
-    session
-        .registration_epoch(id)
-        .filter(|&current| expected.is_none_or(|epoch| epoch == current))
-        .ok_or_else(registration_mismatch)
+    crate::platform::slot_epoch::validate_epoch(session.registration_epoch(id), expected)
 }
 
 pub(super) fn open_epoch(id: u8, expected: Option<u64>) -> io::Result<u64> {
@@ -2221,6 +2218,7 @@ async fn run_async(platform: PlatformContext) {
                 }
 
                 let run_timeouts = last_timeout_check.elapsed() >= Duration::from_secs(1);
+                let reboot_pending = services.reboot_pending(Instant::now());
                 let poll_result = with_session(|session| {
                     require_usable(session)?;
                     let report = session.poll_once(PLOAM_POLL_BUDGET, 16, &mut |delay| {
@@ -2291,6 +2289,18 @@ async fn run_async(platform: PlatformContext) {
                         println!("[*] FSL offline alarm ({reason}) for ONU {onu_id} -> deactivating");
                         if session.retire_onu(onu_id) {
                             deactivated.push(onu_id);
+                        }
+                    }
+                    for onu_id in &reboot_pending {
+                        if session
+                            .onu(*onu_id)
+                            .is_some_and(|onu| onu.state == FslOnuState::Active)
+                            && session.retire_onu(*onu_id)
+                        {
+                            println!(
+                                "[*] FSL ONU {onu_id} reboot acknowledged -> deactivating immediately"
+                            );
+                            deactivated.push(*onu_id);
                         }
                     }
 

@@ -92,9 +92,9 @@ impl PlatformBackend for Tyfza1 {
         _vendor: [u8; 4],
         requests: &Receiver<WorkerRequest>,
         wake: Arc<Wake>,
-        _evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
+        evidence: &std::sync::Mutex<crate::controller::health::OmciEvidence>,
     ) -> io::Result<()> {
-        health::watch(platform, id, cancellation, requests, wake)
+        health::watch(platform, id, cancellation, requests, wake, evidence)
     }
 
     fn run(&self, platform: PlatformContext) -> Result<(), SelectionError> {

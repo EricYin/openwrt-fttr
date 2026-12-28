@@ -33,7 +33,7 @@ use fttr_api::{
     SyncStatusReply,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::net::UnixStream,
@@ -202,25 +202,12 @@ pub(super) fn with_olt_or_open<T>(
     f(&mut olt)
 }
 
-fn registration_mismatch() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotConnected,
-        "ONU registration epoch is no longer active",
-    )
-}
-
 pub(super) fn open_epoch(id: u8, expected: Option<u64>) -> io::Result<u64> {
     let slots = runtime_state()
         .live_slots
         .lock()
         .map_err(|_| io::Error::other("TYFZA1 slot lock poisoned"))?;
-    let slot = slots.get(&id).ok_or_else(registration_mismatch)?;
-    if let Some(exp) = expected {
-        if slot.epoch != exp {
-            return Err(registration_mismatch());
-        }
-    }
-    Ok(slot.epoch)
+    crate::platform::slot_epoch::validate_epoch(slots.get(&id).map(|slot| slot.epoch), expected)
 }
 
 pub(super) fn send_omci(id: u8, epoch: Option<u64>, frame: &BaselineFrame) -> io::Result<()> {
@@ -256,13 +243,15 @@ fn with_olt_for_epoch<T>(
     f: impl FnOnce(&mut CaneOlt<CaneDevice>) -> io::Result<T>,
 ) -> io::Result<T> {
     with_olt(|olt| {
-        let Some(exp) = epoch else { return f(olt) };
-        let slots = runtime_state()
-            .live_slots
-            .lock()
-            .map_err(|_| io::Error::other("TYFZA1 slot lock poisoned"))?;
-        if !slots.get(&id).is_some_and(|slot| slot.epoch == exp) {
-            return Err(registration_mismatch());
+        if let Some(expected) = epoch {
+            let slots = runtime_state()
+                .live_slots
+                .lock()
+                .map_err(|_| io::Error::other("TYFZA1 slot lock poisoned"))?;
+            crate::platform::slot_epoch::validate_epoch(
+                slots.get(&id).map(|slot| slot.epoch),
+                Some(expected),
+            )?;
         }
         f(olt)
     })
@@ -1110,12 +1099,24 @@ fn poll_slots_once(
     services: &mut service::Services,
     full_identity_refresh: bool,
     stale_hold_mask: &mut u16,
+    reboot_hold_mask: &mut u16,
 ) -> io::Result<()> {
-    let prev_slots: BTreeMap<u8, LiveSlot> = runtime_state()
+    let mut prev_slots: BTreeMap<u8, LiveSlot> = runtime_state()
         .live_slots
         .lock()
         .map(|map| map.clone())
         .unwrap_or_default();
+    let reboot_pending: BTreeSet<u8> = services
+        .reboot_pending(Instant::now())
+        .into_iter()
+        .collect();
+    for &slot in &reboot_pending {
+        if prev_slots.remove(&slot).is_some() {
+            retire_slot(slot, pon_engine, services);
+            *reboot_hold_mask |= 1u16 << slot;
+            println!("[-] TYFZA1 ONU slot {slot} reboot acknowledged; retired immediately");
+        }
+    }
 
     let mut observations = Vec::with_capacity(usize::from(MAX_SLOTS));
     for slot in 0..MAX_SLOTS {
@@ -1138,6 +1139,13 @@ fn poll_slots_once(
         let current = prev_slots.get(&slot);
 
         if obs.online_o5 && obs.has_serial() {
+            if (*reboot_hold_mask & (1u16 << slot)) != 0 && reboot_pending.contains(&slot) {
+                // The ONU may still report O5 briefly before rebooting. Keep
+                // the retired slot reserved until O5 drops or grace expires.
+                *stale_hold_mask |= 1u16 << slot;
+                continue;
+            }
+            *reboot_hold_mask &= !(1u16 << slot);
             any_o5 = true;
             let same_onu =
                 current.is_some_and(|live| live.vendor == obs.vendor && live.serial == obs.serial);
@@ -1196,13 +1204,16 @@ fn poll_slots_once(
                     }
                 }
             }
-        } else if current.is_some() {
-            println!(
-                "[*] TYFZA1 ONU slot {slot} left O5 (status=0x{:08x}).",
-                obs.raw_status
-            );
-            retire_slot(slot, pon_engine, services);
-            *stale_hold_mask |= 1u16 << slot;
+        } else {
+            *reboot_hold_mask &= !(1u16 << slot);
+            if current.is_some() {
+                println!(
+                    "[*] TYFZA1 ONU slot {slot} left O5 (status=0x{:08x}).",
+                    obs.raw_status
+                );
+                retire_slot(slot, pon_engine, services);
+                *stale_hold_mask |= 1u16 << slot;
+            }
         }
     }
 
@@ -1968,6 +1979,7 @@ async fn run_async(platform: PlatformContext) {
             let mut poll_failures = 0u8;
             let mut poll_tick = 0u32;
             let mut stale_hold_mask = u16::MAX;
+            let mut reboot_hold_mask = 0u16;
 
             while ready_loop.load(Ordering::Acquire) && !stopping_loop.load(Ordering::Acquire) {
                 {
@@ -2024,6 +2036,7 @@ async fn run_async(platform: PlatformContext) {
                         &mut services,
                         full_identity_refresh,
                         &mut stale_hold_mask,
+                        &mut reboot_hold_mask,
                     ) {
                         Ok(()) => poll_failures = 0,
                         Err(error) => {

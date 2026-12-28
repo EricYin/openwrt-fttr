@@ -162,6 +162,20 @@ impl Services {
             password_ports: BTreeMap::new(),
         }
     }
+    /// IDs whose accepted OMCI reboot is still inside the platform retirement
+    /// window. Platform owners must retire their live registration promptly so
+    /// service workers do not re-provision the old generation during reboot.
+    pub fn reboot_pending(&self, now: Instant) -> Vec<u8> {
+        self.states
+            .lock()
+            .map(|states| {
+                states
+                    .iter()
+                    .filter_map(|(&id, state)| state.reboot_pending(now).then_some(id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     pub fn stop(&mut self, id: u8) {
         if let Some(token) = self.tokens.remove(&id) {
             token.store(true, Ordering::Release);
@@ -640,6 +654,46 @@ mod tests {
         assert_eq!(
             next.business_status_at(false, false, now).phase,
             BusinessPhase::CollectingIdentity
+        );
+    }
+
+    #[test]
+    fn reboot_pending_lists_only_accepted_reboots_within_grace() {
+        let now = super::Instant::now();
+        let states: super::States = Default::default();
+        {
+            let mut map = states.lock().unwrap();
+            let mut accepted = State {
+                generation: 1,
+                phase: BusinessPhase::Retrying,
+                ..State::default()
+            };
+            assert!(accepted.begin_reboot(1, now));
+            map.insert(1, accepted);
+            let mut stale = State {
+                generation: 2,
+                phase: BusinessPhase::Retrying,
+                ..State::default()
+            };
+            assert!(!stale.begin_reboot(1, now));
+            map.insert(2, stale);
+            map.insert(
+                3,
+                State {
+                    generation: 3,
+                    phase: BusinessPhase::Retrying,
+                    ..State::default()
+                },
+            );
+        }
+        let services = super::Services::new(
+            crate::platform::context::PlatformContext::test_context(),
+            states,
+        );
+        assert_eq!(services.reboot_pending(now), vec![1]);
+        assert_eq!(
+            services.reboot_pending(now + super::REBOOT_GRACE),
+            Vec::<u8>::new()
         );
     }
 

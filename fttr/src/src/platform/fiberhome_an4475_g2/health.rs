@@ -5,7 +5,7 @@
 
 use super::vport;
 use crate::{
-    controller::inventory,
+    controller::{health::OmciEvidence, inventory},
     platform::{
         context::PlatformContext,
         health_common::{watch_omci_liveness, WatchConfig},
@@ -23,6 +23,7 @@ pub(super) fn watch(
     cancellation: Arc<AtomicBool>,
     requests: &Receiver<inventory::WorkerRequest>,
     wake: Arc<Wake>,
+    evidence: &std::sync::Mutex<OmciEvidence>,
 ) -> io::Result<()> {
     watch_omci_liveness(
         platform,
@@ -30,6 +31,7 @@ pub(super) fn watch(
         cancellation,
         requests,
         wake,
+        evidence,
         WatchConfig {
             thread_name: "fsl-port-watch",
             label: "FSL",

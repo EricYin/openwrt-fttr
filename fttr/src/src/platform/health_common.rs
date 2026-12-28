@@ -7,7 +7,11 @@
 //! and stale-registration checks).
 
 use crate::{
-    controller::{attribute_probe, fec, inventory, omci_mailbox, onu_reboot, service, telemetry},
+    controller::{
+        attribute_probe, fec,
+        health::{mark_watch_lost, record_liveness, OmciEvidence},
+        inventory, omci_mailbox, onu_reboot, service, telemetry,
+    },
     platform::{
         context::PlatformContext,
         openwrt::{onu_lock::lock_onu, port_gate::PortGate, wake::Wake},
@@ -19,7 +23,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -133,6 +137,7 @@ pub(crate) fn watch_omci_liveness<F>(
     cancellation: Arc<AtomicBool>,
     requests: &Receiver<inventory::WorkerRequest>,
     wake: Arc<Wake>,
+    evidence: &Mutex<OmciEvidence>,
     config: WatchConfig<F>,
 ) -> io::Result<()>
 where
@@ -200,6 +205,7 @@ where
                 WorkerEffect::RebootAccepted => return Ok(()),
                 WorkerEffect::Responsive => {
                     last_response = Instant::now();
+                    record_liveness(Some(evidence), Some(last_response));
                     let _ = gate.responsive(last_response);
                 }
                 WorkerEffect::Probe => next_get = Instant::now(),
@@ -211,6 +217,7 @@ where
             }) {
                 Ok(_) => {
                     last_response = Instant::now();
+                    record_liveness(Some(evidence), Some(last_response));
                     if gate.responsive(last_response)? {
                         println!(
                             "VERIFIED_LINK_ENABLED interface={iface} OMCI_GET=true watch=true; management/Wi-Fi requires separate verification"
@@ -224,7 +231,10 @@ where
                 Err(error) if last_response.elapsed() < WATCH_LOSS_TIMEOUT => {
                     eprintln!("ONU {id} OMCI liveness sample unavailable: {error}");
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    mark_watch_lost(Some(evidence));
+                    return Err(error);
+                }
             }
             next_get = Instant::now() + Duration::from_secs(5);
         }

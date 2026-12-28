@@ -1,6 +1,9 @@
 //! Bounded OMCI GET diagnostic. The optional OMCC trial restores register settings on exit.
 use super::omci::fmcs::{decode_envelope, PacketSocket};
-use crate::controller::{health::OmciEvidence, health_policy as policy};
+use crate::controller::{
+    health::{mark_watch_lost, record_liveness, resume_after_omci, OmciEvidence},
+    health_policy as policy,
+};
 use crate::platform::{
     context::PlatformContext,
     openwrt::{onu_lock::lock_onu, wake::Wake},
@@ -567,9 +570,7 @@ fn run(
         }
         observations.report(id, Instant::now());
         if watch && last_get.unwrap_or(watchdog_start).elapsed() >= Duration::from_secs(30) {
-            if let Some(evidence) = evidence {
-                evidence.lock().unwrap().watch_lost = true;
-            }
+            mark_watch_lost(evidence);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "OMCI watch lost ONU; supervisor must revalidate service configuration",
@@ -609,44 +610,9 @@ fn run(
     Ok(())
 }
 
-fn record_liveness(evidence: Option<&std::sync::Mutex<OmciEvidence>>, response: Option<Instant>) {
-    if let (Some(evidence), Some(response)) = (evidence, response) {
-        evidence.lock().unwrap().responded(response);
-    }
-}
-
-fn resume_after_omci(
-    last_get: &mut Option<Instant>,
-    watchdog_start: &mut Instant,
-    responsive: bool,
-    evidence: Option<&std::sync::Mutex<OmciEvidence>>,
-) -> Instant {
-    let now = Instant::now();
-    *last_get = responsive.then_some(now);
-    *watchdog_start = now;
-    record_liveness(evidence, *last_get);
-    now
-}
-
 #[cfg(test)]
 mod tests {
     use super::data_gem_rx;
-    #[test]
-    fn serialized_collection_resumes_watch_without_crediting_failed_reads() {
-        // Given a collection longer than the health watchdog budget.
-        let old = std::time::Instant::now() - std::time::Duration::from_secs(61);
-        for responsive in [true, false] {
-            let mut last_get = Some(old);
-            let mut watchdog_start = old;
-            // When the serialized OMCI operation returns.
-            let next_get =
-                super::resume_after_omci(&mut last_get, &mut watchdog_start, responsive, None);
-            // Then a new health GET runs immediately with only validated liveness credited.
-            assert_eq!(watchdog_start, next_get);
-            assert_eq!(last_get, responsive.then_some(next_get));
-            assert!(watchdog_start > old);
-        }
-    }
     #[test]
     fn captured_child_topology_query_is_data_but_echo_and_omci_are_not() {
         let mut frame = [0u8; 60];
