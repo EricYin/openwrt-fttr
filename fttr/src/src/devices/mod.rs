@@ -2,11 +2,7 @@
 use crate::cwmp;
 use crate::model::BusinessPhase;
 
-#[cfg(any(
-    feature = "device-bcm68252",
-    feature = "device-scty",
-    feature = "device-fiberhome"
-))]
+#[cfg(any(feature = "device-bcm68252", feature = "device-fiberhome"))]
 mod bcm68252;
 #[cfg(feature = "device-cmiot")]
 pub(crate) mod cmiot;

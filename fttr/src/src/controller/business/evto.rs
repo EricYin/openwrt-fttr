@@ -8,6 +8,7 @@
 //! - Single-tagged frames (`0xF800_0000`, `0xE800_0000`) -> pass through unchanged
 //! - Double-tagged frames (`0xE800_0000`, `0xE800_0000`) -> pass through unchanged
 
+use super::{EntityProof, ProfileProtection, WriteOutcome};
 use crate::pon_engine::omci::{
     attributes::AttributeValue as V,
     error::{omci_result, result_code},
@@ -177,6 +178,46 @@ pub fn apply_transparent_evto_table(
                 rows_written,
             })
         }
+    }
+}
+
+/// Ensure an ME 171 EVTO instance with the requested protection semantics.
+pub(crate) fn ensure_evto(
+    session: &mut OmciSession,
+    instance: u16,
+    association: u8,
+    pointer: u16,
+    protection: ProfileProtection,
+) -> io::Result<WriteOutcome> {
+    let attributes = super::evto(association, pointer);
+    EntityProof::new(171, instance, &attributes, &[1, 7])?.ensure(session, protection)
+}
+
+/// Enable downstream transparent mode on a verified EVTO and verify readback.
+pub(crate) fn set_evto_downstream_transparent(
+    session: &mut OmciSession,
+    instance: u16,
+) -> io::Result<()> {
+    let mode = [(5, V::number(1))];
+    session.set_attributes(171, instance, &mode)?;
+    session.verify_attributes(171, instance, &mode)
+}
+
+/// Ensure a transparent ME 171 EVTO, enable downstream transparent mode, and
+/// optionally apply a transparent table policy.
+pub(crate) fn ensure_transparent_evto(
+    session: &mut OmciSession,
+    instance: u16,
+    association: u8,
+    pointer: u16,
+    protection: ProfileProtection,
+    table_policy: Option<EvtoTablePolicy>,
+) -> io::Result<Option<EvtoOutcome>> {
+    ensure_evto(session, instance, association, pointer, protection)?;
+    set_evto_downstream_transparent(session, instance)?;
+    match table_policy {
+        Some(policy) => apply_transparent_evto_table(session, instance, policy).map(Some),
+        None => Ok(None),
     }
 }
 

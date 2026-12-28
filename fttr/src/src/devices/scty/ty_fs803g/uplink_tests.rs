@@ -65,11 +65,8 @@ fn run(
 }
 
 fn ctp_only(session: &mut OmciSession) -> io::Result<()> {
-    ctp(PORT).ensure(
-        session,
-        PORT,
-        &me::gem_ctp(PORT, TY_FS803G_TCONT, TY_FS803G_PRIO_QUEUE),
-    )
+    ctp(PORT)?.ensure(session, me::ProfileProtection::ExactZeroAbsent)?;
+    Ok(())
 }
 
 #[test]

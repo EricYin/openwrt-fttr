@@ -2,7 +2,8 @@
 use super::inventory::BridgeInventory;
 use crate::controller::business as me;
 use crate::controller::business::{
-    assign_tcont, create_or_reconcile, verify, ProvisionSession, ReconcilePolicy, WriteOutcome,
+    assign_tcont, create_or_reconcile, ensure_profile, verify, ProfileEnsure, ProfileProtection,
+    ProvisionSession, ReconcilePolicy,
 };
 use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
@@ -504,27 +505,17 @@ fn create_profile_or_reuse(
         },
         // Factory/probed profiles (ME 45, ME 272) must NEVER be deleted on mismatch.
         |session| {
-            create_or_reconcile(
+            ensure_profile(
                 session,
                 class,
                 instance,
                 attributes,
                 read_indices,
-                ReconcilePolicy::PreserveExisting,
+                ProfileProtection::PreserveFactory,
             )
         },
     ) {
-        Ok(outcome) => {
-            if outcome == WriteOutcome::AcceptedWithoutReadback {
-                retry_transient(
-                    session,
-                    max_retries,
-                    pause,
-                    &still_active,
-                    |_, _| {},
-                    |session| session.read_attributes(class, instance, &[read_indices[0]]),
-                )?;
-            }
+        Ok(ProfileEnsure::Outcome(outcome)) => {
             if !outcome.is_fully_verified() {
                 println!(
                     "GENERIC_PROFILE_OUTCOME class={class} instance={instance:04x} outcome={outcome:?}"
@@ -532,20 +523,7 @@ fn create_profile_or_reuse(
             }
             Ok(())
         }
-        Err(error)
-            if matches!(result_code(&error), Some(2 | 3 | 7 | 9))
-                || error.kind() == io::ErrorKind::InvalidData =>
-        {
-            // CREATE rejection or profile parameter differences do not mean the
-            // referenced factory instance exists; confirm it independently.
-            retry_transient(
-                session,
-                max_retries,
-                pause,
-                &still_active,
-                |_, _| {},
-                |session| session.read_attributes(class, instance, &[read_indices[0]]),
-            )?;
+        Ok(ProfileEnsure::FactoryPreserved(error)) => {
             println!("{reused_tag} instance={instance:04x}: {error}");
             Ok(())
         }

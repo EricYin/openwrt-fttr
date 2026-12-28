@@ -7,8 +7,7 @@ use std::io;
 
 pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io::Result<()> {
     let entity = 0x200u16;
-    create_verified(session, 272, 1, &me::gal(), &[1])?;
-    create_verified(session, 45, entity, &me::bridge_profile(), &[1, 2, 3])?;
+    me::ensure_bridge_profiles(session, 1, entity, me::ProfileProtection::Exact)?;
     assign_tcont(session, 0x8000, alloc)
         .inspect_err(|error| eprintln!("HWTC_TCONT_ASSIGN_FAILED instance=8000: {error}"))?;
     // Stable instances survive ONU-ID changes; queue 8000 belongs to T-CONT 8000.
@@ -72,19 +71,13 @@ pub(super) fn configure(session: &mut OmciSession, port: u16, alloc: u16) -> io:
             continue;
         }
         let association = if tp == 11 { 10 } else { 2 };
-        create_verified(
-            session,
-            171,
-            instance,
-            &me::evto(association, pointer),
-            &[1, 7],
-        )?;
-        session.set_attributes(171, instance, &[(5, V::number(1))])?;
-        verify(session, 171, instance, 0x0800, &[1])?;
-        if let me::EvtoOutcome::PreservedExisting { .. } = me::apply_transparent_evto_table(
+        if let Some(me::EvtoOutcome::PreservedExisting { .. }) = me::evto::ensure_transparent_evto(
             session,
             instance,
-            me::EvtoTablePolicy::PreserveExisting,
+            association,
+            pointer,
+            me::ProfileProtection::Exact,
+            Some(me::EvtoTablePolicy::PreserveExisting),
         )? {
             println!("HWTC_EXISTING_EVTO_PRESERVED instance={instance:04x}");
         }

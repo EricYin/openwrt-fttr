@@ -5,7 +5,7 @@ use crate::controller::business::{
 };
 use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
-use crate::pon_engine::omci::{error::is_unknown_instance, OmciSession};
+use crate::pon_engine::omci::OmciSession;
 use crate::pon_engine::ploam::PloamFrame;
 use std::io;
 
@@ -49,55 +49,48 @@ fn retire_previous_ani(
         if old == current {
             continue;
         }
-        let entry = match session.get(47, old, 0xf000) {
-            Ok(entry) => entry,
-            Err(error) if is_unknown_instance(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let expected = [0, 1, 6, 5, (old >> 8) as u8, old as u8];
-        if entry.payload[3..9] != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("foreign ANI bridge profile {old:04x}; migration blocked"),
-            ));
+        let ani = me::EntityProof::new(47, old, &me::bridge_port(1, 6, 5, old), &[1, 2, 3, 4])?;
+        match ani.read(session)?.state {
+            me::ProofState::Missing => continue,
+            me::ProofState::Owned => {}
+            me::ProofState::Zero | me::ProofState::Foreign => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("foreign ANI bridge profile {old:04x}; migration blocked"),
+                ));
+            }
         }
         let mut entities = vec![(47, old)];
-        for (class, mask, expected) in [
+        for (class, proof) in [
             (
                 266,
-                0xf200,
-                vec![(old >> 8) as u8, old as u8, 1, 0, 1, 0, 0, 0, 1],
+                me::EntityProof::new(266, old, &me::gem_iw(old, 1, 1), &[1, 2, 3, 4, 7])?,
             ),
-            (268, 0xe000, vec![(old >> 8) as u8, old as u8, 0x80, 0, 3]),
-            (84, 0xc000, vec![0; 25]),
+            (
+                268,
+                me::EntityProof::new(268, old, &me::gem_ctp(old, 0x8000, 0), &[1, 2, 3])?,
+            ),
+            (
+                84,
+                me::EntityProof::new(84, old, &me::vlan_filter(), &[1, 2])?,
+            ),
         ] {
-            match session.get(class, old, mask) {
-                Ok(entry) if entry.payload[3..3 + expected.len()] == expected => {
-                    entities.push((class, old))
-                }
-                Err(error) if is_unknown_instance(&error) => {}
-                Err(error) => return Err(error),
-                _ => {
+            match proof.read(session)?.state {
+                me::ProofState::Missing => {}
+                me::ProofState::Owned => entities.push((class, old)),
+                me::ProofState::Zero | me::ProofState::Foreign => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
                             "foreign entity class={class} instance={old:04x}; migration blocked"
                         ),
-                    ))
+                    ));
                 }
             }
         }
         for (class, instance) in entities {
-            session.delete(class, instance)?;
-            match session.get(class, instance, if class == 84 { 0xc000 } else { 0x8000 }) {
-                Err(error) if is_unknown_instance(&error) => {}
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "retired ANI entity still present or GET failed",
-                    ))
-                }
-            }
+            let confirm = if class == 84 { &[1, 2][..] } else { &[1][..] };
+            me::delete_and_confirm_absent(session, class, instance, confirm)?;
             println!(
                 "PREVIOUS_ANI_RETIRED class={class} instance={instance:04x} new={current:04x}"
             );
@@ -171,8 +164,7 @@ pub fn configure(
     crate::omci_auth::admit(id, || Ok(()))?;
     // Assign the platform-owned Alloc-ID to the model's T-CONT 0x8000.
     // Create GAL profile 1 and bridge profile 1 first.
-    create_verified(session, 272, 1, &me::gal(), &[1])?;
-    create_verified(session, 45, 1, &me::bridge_profile(), &[1, 2, 3])?;
+    me::ensure_bridge_profiles(session, 1, 1, me::ProfileProtection::Exact)?;
     assign_tcont(session, 0x8000, alloc)?;
     // Use the platform-owned GEM-ID, bidirectional, with queue pointers 0.
     // Bind MAC-bridged GEM interworking option 1 to bridge 1/GAL 1.
@@ -219,22 +211,17 @@ pub fn configure(
     for index in 1..=5u16 {
         let association = if index == 5 { 10 } else { 2 };
         let pointer = if index == 5 { 0x401u16 } else { 0x100 + index };
-        create_verified(
-            session,
-            171,
-            index,
-            &me::evto(association, pointer),
-            &[1, 7],
-        )?;
         // Use downstream transparent forwarding; do not guess a VLAN rule.
-        session.set_attributes(171, index, &[(5, V::number(1))])?;
-        verify(session, 171, index, 0x0800, &[1])?;
-        if transparent {
-            match me::apply_transparent_evto_table(
-                session,
-                index,
-                me::EvtoTablePolicy::PreserveExisting,
-            )? {
+        let table = transparent.then_some(me::EvtoTablePolicy::PreserveExisting);
+        if let Some(outcome) = me::evto::ensure_transparent_evto(
+            session,
+            index,
+            association,
+            pointer,
+            me::ProfileProtection::Exact,
+            table,
+        )? {
+            match outcome {
                 me::EvtoOutcome::AppliedTransparent { bytes }
                 | me::EvtoOutcome::MergedTransparent { bytes, .. } => {
                     println!(

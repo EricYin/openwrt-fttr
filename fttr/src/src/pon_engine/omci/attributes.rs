@@ -272,7 +272,7 @@ impl AttributeCodec {
         }
         Ok((mask, bytes))
     }
-    pub(super) fn encode_value(
+    pub(crate) fn encode_value(
         attr: &AttributeDefinition,
         value: &AttributeValue,
     ) -> io::Result<Vec<u8>> {

@@ -15,10 +15,16 @@
 //!   - Annex A.1 / §A.3.2 / §A.3.6 / §A.3.8: Result codes and attribute error masks
 
 pub mod evto;
+pub mod protection;
 pub mod session;
 
 pub use evto::{
     apply_transparent_evto_table, transparent_evto_rules, EvtoOutcome, EvtoTablePolicy,
+};
+pub use protection::{
+    delete_and_confirm_absent, delete_if_present, ensure_bridge_profiles, ensure_profile,
+    verify_bridge_profiles, verify_profile, EntityProof, ProfileEnsure, ProfileProtection,
+    ProofState,
 };
 pub use session::ProvisionSession;
 
@@ -33,29 +39,15 @@ use crate::pon_engine::omci::{
 };
 use std::io;
 
-/// Explicit ownership policy for [`create_or_reconcile`].
+/// Ownership policy for [`create_or_reconcile`].
 ///
-/// Prevents deleting factory-owned or foreign OMCI entities on attribute mismatch
-/// or CREATE `result=7` collisions unless ownership is explicitly established.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ReconcilePolicy<'a> {
+/// Existing factory-owned or foreign OMCI entities are never deleted on attribute
+/// mismatch or CREATE `result=7` collisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcilePolicy {
     /// Never DELETE an existing differing entity; a CREATE collision requires
-    /// fresh matching readback before reuse. Use for factory/probed
-    /// profiles (ME 45, ME 272) and unowned/new instances.
+    /// fresh matching readback before reuse.
     PreserveExisting,
-    /// Permit DELETE + re-CREATE ONLY when the existing entity's readback matches
-    /// every ownership-identifying attribute in `identifying` (e.g. ME 266 attr 1
-    /// `GemCtpPointer == slot_gem_id` or ME 47 `(TpType=5, TpPointer=slot_gem_id)`).
-    ///
-    /// If any identifying attribute differs or cannot be read (e.g. `result=9`),
-    /// DELETE is refused.
-    ReplaceIfOwned {
-        identifying: &'a [(u8, AttributeValue)],
-    },
-    /// Replace an existing differing entity only when the caller has already
-    /// verified exclusive slot/instance ownership (for example a slot-keyed ME 84
-    /// or a Broadcom zero-initialized VEIP record verified by the model adapter).
-    ReplaceVerifiedSlotOwned,
 }
 
 /// Explicit verification classification for G.988 OMCI entity creation/reconciliation.
@@ -193,70 +185,13 @@ fn filter_readable_indices(def: &MeDefinition, indices: &[u8], problem_mask: u16
         .collect()
 }
 
-/// Confirms whether `policy` authorizes deleting an existing differing instance
-/// based on the already-read `response` (or an explicit identifying read when
-/// `response` does not cover all `identifying` attributes).
-fn verify_delete_ownership(
-    session: &mut OmciSession,
-    class: u16,
-    instance: u16,
-    policy: ReconcilePolicy<'_>,
-    response: Option<&crate::pon_engine::omci::attributes::AttributeBlock>,
-    allow_additional_get: bool,
-) -> io::Result<()> {
-    match policy {
-        ReconcilePolicy::PreserveExisting => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "existing entity differs class={class} instance={instance:04x}; refusing to delete"
-            ),
-        )),
-        ReconcilePolicy::ReplaceVerifiedSlotOwned => Ok(()),
-        ReconcilePolicy::ReplaceIfOwned { identifying } => {
-            if identifying.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ReplaceIfOwned requires at least one ownership-identifying attribute",
-                ));
-            }
-            if let Some(block) = response {
-                let all_present = identifying
-                    .iter()
-                    .all(|(idx, _)| block.attributes.iter().any(|a| a.definition.index == *idx));
-                if all_present {
-                    if block_matches(block, identifying) {
-                        return Ok(());
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "existing entity is not owned by this slot class={class} instance={instance:04x}; refusing to delete"
-                        ),
-                    ));
-                }
-            }
-            if !allow_additional_get {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "ownership attributes unreadable class={class} instance={instance:04x}; refusing to delete"
-                    ),
-                ));
-            }
-            let id_indices: Vec<u8> = identifying.iter().map(|(idx, _)| *idx).collect();
-            let probe = session.read_attributes(class, instance, &id_indices)?;
-            if block_matches(&probe, identifying) {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "existing entity is not owned by this slot class={class} instance={instance:04x}; refusing to delete"
-                    ),
-                ))
-            }
-        }
-    }
+fn preserve_existing_error(class: u16, instance: u16) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "existing entity differs class={class} instance={instance:04x}; refusing to delete"
+        ),
+    )
 }
 
 /// G.988-aligned CREATE/reconcile with explicit ownership enforcement.
@@ -278,8 +213,9 @@ pub fn create_or_reconcile(
     instance: u16,
     attributes: &[(u8, AttributeValue)],
     read_indices: &[u8],
-    policy: ReconcilePolicy<'_>,
+    policy: ReconcilePolicy,
 ) -> io::Result<WriteOutcome> {
+    let ReconcilePolicy::PreserveExisting = policy;
     let (def, expected) = validate_create_with_def(class, attributes, read_indices)?;
     match session.read_attributes(class, instance, read_indices) {
         Ok(response) => {
@@ -287,9 +223,7 @@ pub fn create_or_reconcile(
                 println!("EXISTING_READBACK_OK class={class} instance={instance:04x}");
                 return Ok(WriteOutcome::ExistingVerified);
             }
-            verify_delete_ownership(session, class, instance, policy, Some(&response), true)?;
-            println!("REPLACING_OWNED_ENTITY class={class} instance={instance:04x}");
-            session.delete(class, instance)?;
+            return Err(preserve_existing_error(class, instance));
         }
         Err(error) if is_unknown_instance(&error) => {}
         Err(error) if is_unknown_entity(&error) => {
@@ -316,9 +250,7 @@ pub fn create_or_reconcile(
             }
             // Do not issue another GET for attributes already reported unreadable by result=9:
             // ownership MUST be proven by the readable subset.
-            verify_delete_ownership(session, class, instance, policy, Some(&response), false)?;
-            println!("REPLACING_OWNED_ENTITY class={class} instance={instance:04x} (partial mask)");
-            session.delete(class, instance)?;
+            return Err(preserve_existing_error(class, instance));
         }
         Err(error) => return Err(error),
     }
@@ -434,23 +366,20 @@ pub(crate) fn ensure_bridge_profile(
     attributes: &[(u8, AttributeValue)],
     indices: &[u8],
 ) -> io::Result<()> {
-    match create_or_reconcile(
+    match ensure_profile(
         session,
         class,
         instance,
         attributes,
         indices,
-        ReconcilePolicy::PreserveExisting,
-    ) {
-        Ok(outcome) if outcome != WriteOutcome::AcceptedWithoutReadback => return Ok(()),
-        Ok(_) => {}
-        Err(error)
-            if error.kind() == io::ErrorKind::InvalidData
-                || matches!(result_code(&error), Some(2 | 3 | 7 | 9)) => {}
-        Err(error) => return Err(error),
+        ProfileProtection::PreserveFactory,
+    )? {
+        ProfileEnsure::Outcome(WriteOutcome::AcceptedWithoutReadback)
+        | ProfileEnsure::FactoryPreserved(_) => {
+            println!("FACTORY_PROFILE_REUSED class={class} instance={instance:04x}");
+        }
+        ProfileEnsure::Outcome(_) => {}
     }
-    session.read_attributes(class, instance, &[1])?;
-    println!("FACTORY_PROFILE_REUSED class={class} instance={instance:04x}");
     Ok(())
 }
 
@@ -541,23 +470,9 @@ pub fn retire_slot_bridge(
         if class == 84 && !has_filter {
             continue;
         }
-        match session.delete(class, gem) {
-            Ok(()) => {}
-            Err(error) if is_unknown_instance(&error) => {}
-            Err(error) => return Err(error),
-        }
         // An acknowledged DELETE is not sufficient to remove the next
         // dependency. Read an attribute that was readable in the preflight.
-        match session.read_attributes(class, gem, &[1]) {
-            Err(error) if is_unknown_instance(&error) => {}
-            Err(error) => return Err(error),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("OMCI DELETE not confirmed class={class} instance={gem:04x}"),
-                ))
-            }
-        }
+        delete_and_confirm_absent(session, class, gem, &[1])?;
     }
     Ok(true)
 }
@@ -852,7 +767,7 @@ mod tests {
             0x0100,
             &vlan_filter(),
             &[1, 2],
-            ReconcilePolicy::ReplaceVerifiedSlotOwned,
+            ReconcilePolicy::PreserveExisting,
         )
         .unwrap_err();
         assert_eq!(result_code(&err), Some(4));
@@ -871,7 +786,7 @@ mod tests {
             0x0100,
             &vlan_filter(),
             &[1, 2],
-            ReconcilePolicy::ReplaceVerifiedSlotOwned,
+            ReconcilePolicy::PreserveExisting,
         )
         .unwrap_err();
         assert_eq!(result_code(&err), Some(4));
@@ -940,57 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn replace_if_owned_requires_identifying_attribute_proof_before_delete() {
-        // Foreign ME 266 points to GEM CTP 0x0999 (not our 0x0106) -> DELETE is refused.
-        let mut get_foreign = [0u8; 32];
-        get_foreign[0] = 0;
-        get_foreign[1..3].copy_from_slice(&0xF200u16.to_be_bytes()); // attrs [1,2,3,4,7]
-        get_foreign[3..5].copy_from_slice(&0x0999u16.to_be_bytes()); // attr 1 foreign CTP
-        get_foreign[5] = 1; // attr 2
-        get_foreign[6..8].copy_from_slice(&1u16.to_be_bytes()); // attr 3
-        get_foreign[8..10].copy_from_slice(&0u16.to_be_bytes()); // attr 4
-        get_foreign[10..12].copy_from_slice(&1u16.to_be_bytes()); // attr 7
-        let mut session = OmciSession::new(Script::new(vec![(0x49, 266, get_foreign)]));
-        let err = create_or_reconcile(
-            &mut session,
-            266,
-            0x0106,
-            &gem_iw(0x0106, 1, 1),
-            &[1, 2, 3, 4, 7],
-            ReconcilePolicy::ReplaceIfOwned {
-                identifying: &numbers(&[(1, 0x0106)]),
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-        // Owned ME 266 points to our GEM CTP 0x0106, but wrong bridge 0x0002 -> DELETE + CREATE + VERIFY.
-        let mut get_owned = get_foreign;
-        get_owned[3..5].copy_from_slice(&0x0106u16.to_be_bytes()); // attr 1 owned CTP
-        get_owned[6..8].copy_from_slice(&2u16.to_be_bytes()); // attr 3 differs
-        let mut ok_verify = get_owned;
-        ok_verify[6..8].copy_from_slice(&1u16.to_be_bytes());
-        let mut session = OmciSession::new(Script::new(vec![
-            (0x49, 266, get_owned),
-            (0x46, 266, [0; 32]),
-            (0x44, 266, [0; 32]),
-            (0x49, 266, ok_verify),
-        ]));
-        let outcome = create_or_reconcile(
-            &mut session,
-            266,
-            0x0106,
-            &gem_iw(0x0106, 1, 1),
-            &[1, 2, 3, 4, 7],
-            ReconcilePolicy::ReplaceIfOwned {
-                identifying: &numbers(&[(1, 0x0106)]),
-            },
-        )
-        .unwrap();
-        assert_eq!(outcome, WriteOutcome::CreatedVerified);
-    }
-
-    #[test]
     fn get_result_9_narrows_to_supported_attributes_instead_of_blindly_deleting() {
         // Initial GET of ME 84 attrs [1, 2, 3] returns result=9 with attr 3 (mask 0x2000)
         // unsupported. Re-reading supported attrs [1, 2] matches -> ExistingPartiallyVerified,
@@ -1010,7 +874,7 @@ mod tests {
             0x0100,
             &vlan_filter(),
             &[1, 2, 3],
-            ReconcilePolicy::ReplaceVerifiedSlotOwned,
+            ReconcilePolicy::PreserveExisting,
         )
         .unwrap();
         assert_eq!(
@@ -1031,7 +895,7 @@ mod tests {
             0x0100,
             &vlan_filter(),
             &[1, 2, 3],
-            ReconcilePolicy::ReplaceVerifiedSlotOwned,
+            ReconcilePolicy::PreserveExisting,
         )
         .unwrap_err();
         assert_eq!(result_code(&err), Some(9));

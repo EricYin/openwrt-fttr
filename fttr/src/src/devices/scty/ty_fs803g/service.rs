@@ -14,7 +14,7 @@ use crate::controller::business as me;
 use crate::controller::business::{verify, ProvisionSession};
 use crate::platform::context::PlatformContext;
 use crate::pon_engine::omci::attributes::AttributeValue as V;
-use crate::pon_engine::omci::error::{invalid, is_instance_exists, is_unknown_instance};
+use crate::pon_engine::omci::error::is_instance_exists;
 use crate::pon_engine::omci::OmciSession;
 use std::{
     io,
@@ -83,56 +83,56 @@ pub fn configure(
 
     // Check or create VEIP Bridge Port (ME 47 instance 0x0201)
     let bp_inst = TY_FS803G_VEIP_BP;
-    let bp_present = read_veip_bridge(session, bp_inst)?;
-    if !bp_present {
-        uplink::create_and_check(
-            session,
-            47,
-            bp_inst,
-            &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, 1, 11, TY_FS803G_VEIP_ENDPOINT),
-            |session| match read_veip_bridge(session, bp_inst)? {
-                true => Ok(()),
-                false => Err(invalid("TY-FS803G VEIP bridge readback missing")),
-            },
-        )?;
-        println!("SCTY_TY_FS803G_VEIP_BP_CREATED instance={bp_inst:04x}");
-    } else {
-        println!("SCTY_TY_FS803G_VEIP_BP_REUSED instance={bp_inst:04x}");
+    let bp_rule = me::EntityProof::new_with_wildcards(
+        47,
+        bp_inst,
+        &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, 1, 11, TY_FS803G_VEIP_ENDPOINT),
+        &[1, 2, 3, 4],
+        &[2],
+    )?;
+    match bp_rule.ensure(session, me::ProfileProtection::ExactZeroAbsent)? {
+        me::WriteOutcome::ExistingVerified => {
+            println!("SCTY_TY_FS803G_VEIP_BP_REUSED instance={bp_inst:04x}");
+        }
+        _ => println!("SCTY_TY_FS803G_VEIP_BP_CREATED instance={bp_inst:04x}"),
     }
 
     // Check or create EVTO (ME 171 instance 0x0201)
     let evto_inst = TY_FS803G_VEIP_EVTO;
-    let evto_present = read_veip_evto(session, evto_inst)?;
-    if !evto_present {
-        uplink::create_and_check(
-            session,
-            171,
-            evto_inst,
-            &me::evto(10, TY_FS803G_VEIP_ENDPOINT),
-            |session| match read_veip_evto(session, evto_inst)? {
-                true => Ok(()),
-                false => Err(invalid("TY-FS803G VEIP EVTO readback missing")),
-            },
-        )?;
-        println!("SCTY_TY_FS803G_EVTO_CREATED instance={evto_inst:04x}");
-    } else {
-        println!("SCTY_TY_FS803G_EVTO_REUSED instance={evto_inst:04x}");
+    match me::evto::ensure_evto(
+        session,
+        evto_inst,
+        10,
+        TY_FS803G_VEIP_ENDPOINT,
+        me::ProfileProtection::ExactZeroAbsent,
+    )? {
+        me::WriteOutcome::ExistingVerified => {
+            println!("SCTY_TY_FS803G_EVTO_REUSED instance={evto_inst:04x}");
+        }
+        _ => println!("SCTY_TY_FS803G_EVTO_CREATED instance={evto_inst:04x}"),
     }
 
     // Downstream mode transparent
-    match session.set_attributes(171, evto_inst, &[(5, V::number(1))]) {
-        Ok(()) => {
-            let _ = verify(session, 171, evto_inst, 0x0800, &[1]);
-        }
-        Err(error) => {
-            println!(
-                "SCTY_TY_FS803G_EVTO_DOWNSTREAM_MODE_SKIPPED instance={evto_inst:04x}: {error}"
-            );
-        }
+    if let Err(error) = me::evto::set_evto_downstream_transparent(session, evto_inst) {
+        println!("SCTY_TY_FS803G_EVTO_DOWNSTREAM_MODE_SKIPPED instance={evto_inst:04x}: {error}");
     }
 
     if let Err(error) = session.with_timeout(Duration::from_secs(30), |session| {
-        apply_transparent_evto_table(session, evto_inst)
+        let outcome = me::apply_transparent_evto_table(
+            session,
+            evto_inst,
+            me::EvtoTablePolicy::MergeMissing,
+        )?;
+        if let me::EvtoOutcome::MergedTransparent {
+            bytes,
+            rows_written,
+        } = outcome
+        {
+            println!(
+                "SCTY_TY_FS803G_EVTO_TRANSPARENT_READY instance={evto_inst:04x} len={bytes} written={rows_written}"
+            );
+        }
+        Ok(())
     }) {
         if matches!(
             error.kind(),
@@ -178,52 +178,6 @@ pub fn configure(
     Ok(())
 }
 
-fn veip_bridge_present(data: &[u8]) -> io::Result<bool> {
-    // An all-zero reply is not proof of presence or ownership. A nonempty
-    // foreign binding, including a partially initialized one, blocks setup.
-    if data == [0; 6] {
-        return Ok(false);
-    }
-    if data.len() == 6
-        && data[..2] == TY_FS803G_BRIDGE_PROFILE.to_be_bytes()
-        && data[3] == 11
-        && data[4..6] == TY_FS803G_VEIP_ENDPOINT.to_be_bytes()
-    {
-        return Ok(true);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "VEIP bridge port association mismatch",
-    ))
-}
-
-fn read_veip_bridge(session: &mut OmciSession, instance: u16) -> io::Result<bool> {
-    match session.get(47, instance, 0xf000) {
-        Ok(frame) => veip_bridge_present(&frame.payload[3..9]),
-        Err(error) if is_unknown_instance(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn veip_evto_present(data: &[u8]) -> io::Result<bool> {
-    match data {
-        [0, 0, 0] => Ok(false),
-        [10, 0x04, 0x01] => Ok(true),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "VEIP EVTO association mismatch",
-        )),
-    }
-}
-
-fn read_veip_evto(session: &mut OmciSession, instance: u16) -> io::Result<bool> {
-    match session.get(171, instance, 0x8200) {
-        Ok(frame) => veip_evto_present(&frame.payload[3..6]),
-        Err(error) if is_unknown_instance(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 fn bind_tcont(
     session: &mut OmciSession,
     alloc: u16,
@@ -242,21 +196,6 @@ fn bind_tcont(
     session.set_attributes(262, TY_FS803G_TCONT, &[(1, V::number(alloc.into()))])?;
     settle(Duration::from_millis(50));
     verify(session, 262, TY_FS803G_TCONT, 0x8000, &alloc.to_be_bytes())
-}
-
-fn apply_transparent_evto_table(session: &mut OmciSession, instance: u16) -> io::Result<()> {
-    let outcome =
-        me::apply_transparent_evto_table(session, instance, me::EvtoTablePolicy::MergeMissing)?;
-    if let me::EvtoOutcome::MergedTransparent {
-        bytes,
-        rows_written,
-    } = outcome
-    {
-        println!(
-            "SCTY_TY_FS803G_EVTO_TRANSPARENT_READY instance={instance:04x} len={bytes} written={rows_written}"
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -359,7 +298,12 @@ mod tests {
         let table = transparent_rules().concat();
         let mut replies = table_replies(&table);
         replies.extend(table_replies(&table));
-        apply_transparent_evto_table(&mut session(replies), 0x0201).unwrap();
+        me::apply_transparent_evto_table(
+            &mut session(replies),
+            0x0201,
+            me::EvtoTablePolicy::MergeMissing,
+        )
+        .unwrap();
     }
     #[test]
     fn rejected_write_stops_before_reporting_ready() {
@@ -367,7 +311,12 @@ mod tests {
         let mut rejected = [0; 32];
         rejected[0] = 3;
         replies.push((0x48, rejected));
-        let error = apply_transparent_evto_table(&mut session(replies), 0x0201).unwrap_err();
+        let error = me::apply_transparent_evto_table(
+            &mut session(replies),
+            0x0201,
+            me::EvtoTablePolicy::MergeMissing,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("row=0"));
         assert!(error.to_string().contains("result=3"));
     }
@@ -376,22 +325,43 @@ mod tests {
         let mut replies = table_replies(&[]);
         replies.extend([(0x48, [0; 32]); 3]);
         replies.extend(table_replies(&[]));
-        let error = apply_transparent_evto_table(&mut session(replies), 0x0201).unwrap_err();
+        let error = me::apply_transparent_evto_table(
+            &mut session(replies),
+            0x0201,
+            me::EvtoTablePolicy::MergeMissing,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("missing transparent rules"));
     }
     #[test]
     fn factory_recovery_never_authorizes_replacing_a_foreign_veip_binding() {
-        assert!(!veip_bridge_present(&[0; 6]).unwrap());
-        assert!(!veip_evto_present(&[0; 3]).unwrap());
-        assert!(veip_bridge_present(&[0, 1, 1, 11, 4, 1]).unwrap());
+        let bridge = me::EntityProof::new_with_wildcards(
+            47,
+            TY_FS803G_VEIP_BP,
+            &me::bridge_port(TY_FS803G_BRIDGE_PROFILE, 1, 11, TY_FS803G_VEIP_ENDPOINT),
+            &[1, 2, 3, 4],
+            &[2],
+        )
+        .unwrap();
+        assert_eq!(bridge.evaluate(&[0; 6]), me::ProofState::Zero);
+        assert_eq!(bridge.evaluate(&[0, 1, 1, 11, 4, 1]), me::ProofState::Owned);
         // Reuse the actual port number rather than overwriting a valid endpoint.
-        assert!(veip_bridge_present(&[0, 1, 7, 11, 4, 1]).unwrap());
-        assert!(veip_evto_present(&[10, 4, 1]).unwrap());
+        assert_eq!(bridge.evaluate(&[0, 1, 7, 11, 4, 1]), me::ProofState::Owned);
         for foreign in [[0, 2, 1, 11, 4, 1], [0, 1, 1, 11, 4, 2], [0, 0, 1, 0, 0, 0]] {
-            assert!(veip_bridge_present(&foreign).is_err());
+            assert_eq!(bridge.evaluate(&foreign), me::ProofState::Foreign);
         }
-        assert!(veip_bridge_present(&[]).is_err());
-        assert!(veip_evto_present(&[10, 4, 2]).is_err());
-        assert!(veip_evto_present(&[0, 4, 1]).is_err());
+        assert_eq!(bridge.evaluate(&[]), me::ProofState::Foreign);
+
+        let evto = me::EntityProof::new(
+            171,
+            TY_FS803G_VEIP_EVTO,
+            &me::evto(10, TY_FS803G_VEIP_ENDPOINT),
+            &[1, 7],
+        )
+        .unwrap();
+        assert_eq!(evto.evaluate(&[0; 3]), me::ProofState::Zero);
+        assert_eq!(evto.evaluate(&[10, 4, 1]), me::ProofState::Owned);
+        assert_eq!(evto.evaluate(&[10, 4, 2]), me::ProofState::Foreign);
+        assert_eq!(evto.evaluate(&[0, 4, 1]), me::ProofState::Foreign);
     }
 }
