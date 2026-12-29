@@ -262,6 +262,7 @@ struct Controller {
     startup_pending: BTreeSet<String>,
     last_boot: BTreeMap<String, u64>,
     optical_epochs: BTreeMap<String, (u16, u64)>,
+    link_online: BTreeMap<String, (u16, Option<String>)>,
     recovered: BTreeMap<String, Value>,
     observations: BTreeMap<String, Value>,
     retired: Vec<Value>,
@@ -623,212 +624,693 @@ impl Controller {
         status
     }
 
-    fn business_snapshot(&self) -> Value {
-        let devices: Vec<_> = self.config.devices.iter().map(|d| {
-            let mut operation = self.business_operation(&d.id).map(Operation::view).or_else(|| self.recovered.get(&d.id).or_else(|| self.recovery_owner(d)).cloned()).unwrap_or_else(|| json!({"state":"not_started","items":d.items.iter().map(|i| json!({"id":i.id,"kind":i.kind,"service_type":i.service_type,"state":"not_started"})).collect::<Vec<_>>() }));
-            if let Some(observation) = self.observation_view(d) {
-                operation["recovery_observation"] = observation;
+    fn device_sync(&self, d: &Device) -> fttr_api::DeviceSync {
+        use fttr_api::*;
+
+        let desired_rev = self.config.device_revision(&d.id).to_owned();
+        let (onu_id, interface) = self
+            .link_online
+            .get(&d.optical_sn)
+            .map(|(id, iface)| (Some(*id), iface.clone()))
+            .unwrap_or((None, None));
+        let optical_online = onu_id.is_some()
+            || self
+                .management
+                .get(&d.id)
+                .is_some_and(|v| v["optical_online"] == true)
+            || self
+                .mqtt
+                .get(&d.id)
+                .is_some_and(|v| v["optical_online"] == true)
+            || self
+                .smartlink
+                .get(&d.id)
+                .is_some_and(|v| v["optical_online"] == true);
+
+        let omci_auth = crate::omci_auth::status(&d.optical_sn);
+        let reset = self.resets.blocks(&d.optical_sn).then(|| ResetFenceStatus {
+            reason: self
+                .resets
+                .reason(&d.optical_sn)
+                .unwrap_or("device reset pending")
+                .to_owned(),
+        });
+
+        let host_net_ready = self
+            .config
+            .management_network
+            .as_ref()
+            .is_none_or(super::management_network::matches_desired);
+
+        let mut channels = Vec::new();
+        if d.cwmp_enabled() {
+            let mut roles = Vec::new();
+            if d.backend() == "acs" {
+                roles.push(ChannelRole::Provisioning);
             }
-            operation["backend"] = d.backend_view();
-            if d.backend() == "disabled" {
-                operation = json!({"state":"disabled","items":[],"backend":d.backend_view(),"reason":"business provisioning is disabled for this device"});
+            if d.bootstrap_adapter != "none" {
+                roles.push(ChannelRole::Bootstrap);
             }
-            operation["desired_revision"] = json!(self.config.device_revision(&d.id));
-            operation["current_revision"] = json!(operation["revision"] == self.config.device_revision(&d.id));
-            if self.resets.blocks(&d.optical_sn) {
-                operation = json!({"state":"reset_pending","items":[],"reason":self.resets.reason(&d.optical_sn)});
-            }
-            let management_fresh = self.business_ready(d);
-            operation["management_fresh"] = json!(management_fresh);
-            if let Some(attempts) = self.attempts.get(&d.id) {
-                operation["attempts"] = json!(attempts);
-            }
-            if let Some(next_retry) = self.next_retry_at.get(&d.id) {
-                operation["next_retry_at"] = json!(next_retry);
-            }
-            operation["read_recovery"] = json!(self.read_recovery.get(&d.id));
-            operation["automatic_write_admission"] = json!(if self.automatic_write_admitted(d) {
-                "approved"
-            } else if d.uses_openwrt_omci() && !d.openwrt.managed {
-                "management_disabled"
+            let mgmt = self.management.get(&d.id);
+            let raw_state = mgmt.and_then(|m| m["state"].as_str());
+            let state = if !optical_online && raw_state != Some("online") {
+                CwmpChannelState::OpticalOffline
+            } else if !host_net_ready && d.backend() == "acs" {
+                CwmpChannelState::HostNetworkNotReady
             } else {
-                "explicit_apply_required"
+                match raw_state {
+                    Some("online") => CwmpChannelState::Online,
+                    Some("offline_or_stale") => CwmpChannelState::Stale,
+                    _ => CwmpChannelState::WaitingInform,
+                }
+            };
+            channels.push(TransportChannel::Cwmp {
+                roles,
+                ready: state == CwmpChannelState::Online,
+                state,
+                cwmp_id: mgmt
+                    .and_then(|m| m["cwmp_id"].as_str())
+                    .unwrap_or(&d.cwmp_id)
+                    .to_owned(),
+                product_class: mgmt
+                    .and_then(|m| m["product_class"].as_str())
+                    .map(str::to_owned),
+                last_inform: mgmt.and_then(|m| m["last_inform"].as_u64()),
+                age_seconds: mgmt.and_then(|m| m["age_seconds"].as_u64()),
+                acs_wake: mgmt
+                    .and_then(|m| m.get("acs_wake"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
             });
-            if !management_fresh && matches!(operation["state"].as_str(), Some("waiting" | "recovering")) {
-                operation["state"] = json!("waiting_management");
+        }
+
+        let mqtt_eligible = d.omci_adapter == "hl202"
+            || d.provisioning_adapter == "hl202-mqtt"
+            || d.bootstrap_adapter == "hl202-mqtt-acs"
+            || (d.omci_adapter == "auto" && d.optical_sn.starts_with("H3CT"));
+        if mqtt_eligible {
+            let mut roles = Vec::new();
+            if d.provisioning_adapter == "hl202-mqtt" {
+                roles.push(ChannelRole::Provisioning);
             }
-            if let Some(owned)=self.owned.get(&d.cwmp_id) { operation["wan_objects"]=json!(owned); }
-            if let Some(owned)=self.wifi_owned.get(&d.cwmp_id) { operation["wifi_objects"]=json!(owned); }
-            let previous=operation["items"].as_array().cloned().unwrap_or_default();
-            let items: Vec<_>=d.items.iter().filter(|_| d.backend() != "disabled").map(|desired| {
-                let mut item=previous.iter().find(|i| i["id"] == desired.id).cloned().unwrap_or_else(|| json!({"id":desired.id,"kind":desired.kind,"service_type":desired.service_type,"state":"not_started"}));
-                item["name"]=json!(self.config.labels.get(desired.id.rsplit("__").next().unwrap_or(&desired.id)));
-                item["current_revision"]=json!(item["revision"] == self.config.device_revision(&d.id));
-                item["management_fresh"]=operation["management_fresh"].clone();
+            if d.bootstrap_adapter == "hl202-mqtt-acs" {
+                roles.push(ChannelRole::Bootstrap);
+            }
+            if d.omci_adapter == "hl202"
+                || (d.omci_adapter == "auto" && d.optical_sn.starts_with("H3CT"))
+            {
+                roles.push(ChannelRole::Telemetry);
+            }
+            let raw_state = self.mqtt.get(&d.id).and_then(|m| m["state"].as_str());
+            let state = if !optical_online && raw_state != Some("online") {
+                MqttChannelState::OpticalOffline
+            } else if raw_state == Some("online") {
+                MqttChannelState::Online
+            } else {
+                MqttChannelState::WaitingTransport
+            };
+            let bridge = serde_json::from_value::<DeviceMqttBridgeStatus>(
+                crate::controller::mqtt_bridge::device_view(&d.optical_sn),
+            )
+            .ok();
+            channels.push(TransportChannel::Mqtt {
+                roles,
+                ready: state == MqttChannelState::Online,
+                state,
+                bridge,
+            });
+        }
+
+        if d.uses_hwtc_smartlink() {
+            let sl = self.smartlink.get(&d.id);
+            let raw_state = sl.and_then(|s| s["state"].as_str());
+            let state = if !optical_online && raw_state != Some("online") {
+                SmartLinkChannelState::OpticalOffline
+            } else {
+                match raw_state {
+                    Some("online") => SmartLinkChannelState::Online,
+                    Some("ambiguous_or_unavailable") => {
+                        SmartLinkChannelState::AmbiguousOrUnavailable
+                    }
+                    _ => SmartLinkChannelState::WaitingTransport,
+                }
+            };
+            channels.push(TransportChannel::SmartLink {
+                roles: vec![ChannelRole::Provisioning],
+                ready: state == SmartLinkChannelState::Online,
+                state,
+                generation: sl.and_then(|s| s["generation"].as_u64()),
+                heartbeat_age_seconds: sl.and_then(|s| s["heartbeat_age_seconds"].as_u64()),
+                peer_device_id: sl
+                    .and_then(|s| s["peer_device_id"].as_str())
+                    .map(str::to_owned),
+                reason: sl.and_then(|s| s["reason"].as_str()).map(str::to_owned),
+            });
+        }
+
+        if d.uses_openwrt_omci() {
+            let state = if optical_online {
+                OmciChannelState::Online
+            } else {
+                OmciChannelState::OpticalOffline
+            };
+            channels.push(TransportChannel::OpenwrtOmci {
+                roles: vec![ChannelRole::Provisioning],
+                ready: optical_online,
+                state,
+            });
+        }
+
+        let bootstrap = (d.bootstrap_adapter != "none").then(|| {
+            serde_json::from_value::<AcsBootstrap>(super::bootstrap::view(
+                d,
+                self.config.management.as_ref(),
+                &self.acs_status,
+            ))
+            .unwrap_or(AcsBootstrap::Unavailable {
+                state: BootstrapUnavailablePhase::Unavailable,
+                reason: "bootstrap snapshot decode failed".into(),
+            })
+        });
+        let omci_management = d
+            .omci_management()
+            .then(|| serde_json::from_value(self.omci_management_view(d)).ok())
+            .flatten();
+
+        let assignment = self
+            .config
+            .assignments
+            .get(&d.id)
+            .map(|(group_id, template_id)| DeviceAssignment {
+                group_id: group_id.clone(),
+                group_name: self.config.labels.get(group_id).cloned(),
+                template_id: template_id.clone(),
+                template_name: self.config.labels.get(template_id).cloned(),
+            });
+
+        let provisioning = if d.backend() == "disabled" {
+            DeviceProvisioning::Disabled {
+                reason: "business provisioning is disabled for this device".into(),
+            }
+        } else {
+            self.enabled_provisioning(d, &desired_rev, optical_online, &omci_auth, reset.as_ref())
+        };
+
+        DeviceSync {
+            device: d.id.clone(),
+            name: self.config.labels.get(&d.id).cloned(),
+            optical_sn: d.optical_sn.clone(),
+            assignment,
+            adapters: DeviceAdapters {
+                omci: d.omci_adapter.clone(),
+                bootstrap: d.bootstrap_adapter.clone(),
+                provisioning: d.provisioning_adapter.clone(),
+            },
+            link: DeviceLinkState {
+                optical_online,
+                onu_id,
+                interface,
+                omci_auth,
+                reset,
+            },
+            channels,
+            bootstrap,
+            omci_management,
+            provisioning,
+        }
+    }
+
+    fn enabled_provisioning(
+        &self,
+        d: &Device,
+        desired_rev: &str,
+        optical_online: bool,
+        omci_auth: &fttr_api::OmciAuthStatus,
+        reset: Option<&fttr_api::ResetFenceStatus>,
+    ) -> fttr_api::DeviceProvisioning {
+        use fttr_api::*;
+
+        let transport = if d.uses_openwrt_omci() {
+            ProvisioningTransport::Omci
+        } else if d.uses_hwtc_smartlink() {
+            ProvisioningTransport::SmartLink
+        } else if d.provisioning_adapter == "hl202-mqtt" {
+            ProvisioningTransport::Mqtt
+        } else {
+            ProvisioningTransport::Acs
+        };
+
+        let live_op = self.business_operation(&d.id);
+        let op_view = live_op.map(Operation::view).or_else(|| {
+            self.recovered
+                .get(&d.id)
+                .or_else(|| self.recovery_owner(d))
+                .cloned()
+        });
+        let management_fresh = self.business_ready(d);
+
+        let prev_items = op_view
+            .as_ref()
+            .and_then(|v| v["items"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let items: Vec<SyncItem> = d
+            .items
+            .iter()
+            .map(|desired| {
+                let mut item = prev_items
+                    .iter()
+                    .find(|i| i["id"] == desired.id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "id": desired.id,
+                            "kind": desired.kind,
+                            "service_type": desired.service_type,
+                            "state": "not_started"
+                        })
+                    });
+                item["name"] = json!(self
+                    .config
+                    .labels
+                    .get(desired.id.rsplit("__").next().unwrap_or(&desired.id)));
+                item["current_revision"] = json!(item["revision"] == desired_rev);
+                item["management_fresh"] = json!(management_fresh);
                 if item.get("service_type").is_none() {
                     item["service_type"] = json!(desired.service_type);
                 }
-                item
-            }).collect();
-            operation["items"]=json!(items);
-            let ssids: Vec<_> = items.iter().filter(|i| i["kind"] == "ssid").cloned().collect();
-            let services: Vec<_> = items.iter().filter(|i| i["kind"] != "ssid").cloned().collect();
-            let wifi_sync = if d.backend() == "disabled" {
-                "disabled"
-            } else if d.uses_openwrt_omci() && ssids.is_empty() {
-                if operation["effect_uncertain"] == true
-                    || operation["operation_error"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
-                {
-                    "attention_required"
-                } else if operation["state"] == "recovering" {
-                    "recovering"
-                } else if operation["readback_verified"] == true
-                    && operation["state"] == "completed"
-                {
-                    "verified"
-                } else if operation["state"] == "not_started" {
-                    "not_configured"
-                } else {
-                    "pending"
-                }
-            } else if operation["wifi_lifecycle"].as_object().is_some_and(|m| {
-                m.values().any(|i| {
-                    matches!(
-                        ItemOutcome::from_result(i),
-                        Some(ItemOutcome::Blocked | ItemOutcome::Failed | ItemOutcome::Unknown)
-                    )
+                serde_json::from_value(item).unwrap_or_else(|_| SyncItem {
+                    id: desired.id.clone(),
+                    name: self
+                        .config
+                        .labels
+                        .get(desired.id.rsplit("__").next().unwrap_or(&desired.id))
+                        .cloned(),
+                    kind: desired.kind,
+                    service_type: desired.service_type.clone(),
+                    state: SyncItemState::NotStarted,
+                    reason: None,
+                    revision: None,
+                    current_revision: Some(false),
+                    management_fresh: Some(management_fresh),
+                    operation_id: None,
+                    task_id: None,
+                    updated_at: None,
+                    changes: None,
                 })
-            }) {
-                "attention_required"
-            } else if operation["state"] == "recovering"
-                || ssids
-                    .iter()
-                    .any(|i| ItemOutcome::from_result(i) == Some(ItemOutcome::ReconcileRequired))
-            {
-                "recovering"
-            } else if operation["state"] == "waiting_management"
-                || (!management_fresh && operation["state"] != "completed")
-            {
-                "waiting_management"
-            } else if operation["wifi_stage"].is_string() && operation["wifi_stage"] != "done" {
-                "pending"
+            })
+            .collect();
+
+        let facts = live_op.map(Operation::facts).or_else(|| {
+            self.recovered
+                .get(&d.id)
+                .or_else(|| self.recovery_owner(d))
+                .map(facts::Facts::recovered)
+        });
+
+        let has_unverified = items
+            .iter()
+            .any(|i| i.state == SyncItemState::AcceptedUnverified);
+        let stale_revision = facts
+            .as_ref()
+            .is_some_and(|f| !f.revision.is_empty() && f.revision != desired_rev);
+
+        let compliance_state = if let Some(f) = &facts {
+            if f.unresolved {
+                ComplianceState::Uncertain
+            } else if f.failed {
+                ComplianceState::Blocked
+            } else if d.items.is_empty() && !d.uses_openwrt_omci() {
+                ComplianceState::Empty
+            } else if f.verified {
+                if stale_revision {
+                    ComplianceState::Drifted
+                } else {
+                    ComplianceState::InSync
+                }
+            } else if has_unverified {
+                ComplianceState::Unverified
+            } else if f.drift || stale_revision {
+                ComplianceState::Drifted
             } else {
-                aggregate(&ssids)
+                ComplianceState::NeverSynced
+            }
+        } else if d.items.is_empty() && !d.uses_openwrt_omci() {
+            ComplianceState::Empty
+        } else {
+            ComplianceState::NeverSynced
+        };
+
+        let affected_items: Vec<String> = items
+            .iter()
+            .filter(|i| i.state.needs_attention())
+            .map(|i| i.id.clone())
+            .collect();
+
+        let compliance = ComplianceStatus {
+            state: compliance_state,
+            verified_revision: facts
+                .as_ref()
+                .filter(|f| f.verified && !f.revision.is_empty())
+                .map(|f| f.revision.clone()),
+            verified_at: facts
+                .as_ref()
+                .filter(|f| f.verified)
+                .and_then(|f| f.completed_at),
+            stale_revision,
+            affected_items,
+        };
+
+        let mut blockers = Vec::new();
+        if !self.config.enabled {
+            blockers.push(ProvisioningBlocker::GlobalProvisioningDisabled);
+        }
+        if self.pending_config.is_some() {
+            blockers.push(ProvisioningBlocker::ConfigReloadPending);
+        }
+        if let Some(err) = self
+            .snapshots
+            .as_ref()
+            .filter(|s| s.blocked())
+            .and_then(|s| s.view()["error"].as_str().map(str::to_owned))
+        {
+            blockers.push(ProvisioningBlocker::RecoveryStorageBlocked { error: err });
+        }
+        if !optical_online {
+            blockers.push(ProvisioningBlocker::OpticalOffline);
+        }
+        if !crate::omci_auth::allowed(&d.optical_sn) {
+            blockers.push(ProvisioningBlocker::OmciAuthNotAuthorized {
+                auth_state: omci_auth.state,
+            });
+        }
+        if let Some(r) = reset {
+            blockers.push(ProvisioningBlocker::ResetPending {
+                reason: r.reason.clone(),
+            });
+        }
+        if transport == ProvisioningTransport::Acs
+            && self
+                .config
+                .management_network
+                .as_ref()
+                .is_some_and(|m| !super::management_network::matches_desired(m))
+        {
+            blockers.push(ProvisioningBlocker::ManagementNetworkNotReady);
+        } else if optical_online && !management_fresh {
+            blockers.push(ProvisioningBlocker::TransportNotReady {
+                channel: transport,
+                detail: match transport {
+                    ProvisioningTransport::Acs => "waiting for fresh CWMP Inform".into(),
+                    ProvisioningTransport::Mqtt => "waiting for MQTT binding".into(),
+                    ProvisioningTransport::SmartLink => "waiting for SmartLink session".into(),
+                    ProvisioningTransport::Omci => "waiting for optical O5".into(),
+                },
+            });
+        }
+        if let Some(old_id) = self
+            .recovery_owner(d)
+            .and_then(|op| op["operation_id"].as_u64())
+        {
+            blockers.push(ProvisioningBlocker::UnresolvedPriorWrite {
+                operation_id: old_id,
+            });
+        }
+        if d.uses_openwrt_omci() {
+            if d.openwrt.target.is_none() {
+                blockers.push(ProvisioningBlocker::OpenwrtTemplateMissing);
+            }
+            if !d.openwrt.managed {
+                blockers.push(ProvisioningBlocker::OpenwrtManagementDisabled);
+            }
+        }
+        let write_admission = if self.automatic_write_admitted(d) {
+            WriteAdmission::Approved
+        } else if d.uses_openwrt_omci() && !d.openwrt.managed {
+            WriteAdmission::ManagementDisabled
+        } else {
+            WriteAdmission::ExplicitApplyRequired
+        };
+
+        let active_op_obj = self.operations.get(&d.id).filter(|o| {
+            !matches!(
+                o.stage,
+                OperationPhase::Completed | OperationPhase::Interrupted
+            )
+        });
+        let common_block = self.snapshots.as_ref().is_some_and(|s| s.blocked())
+            || self.pending_config.is_some()
+            || reset.is_some()
+            || active_op_obj.is_some()
+            || self.unresolved_owner(d)
+            || (d.uses_openwrt_omci() && d.openwrt.target.is_none());
+        let can_plan = !common_block;
+        let can_apply = can_plan
+            && self.config.enabled
+            && crate::omci_auth::allowed(&d.optical_sn)
+            && !(d.uses_openwrt_omci() && !d.openwrt.managed)
+            && !(transport == ProvisioningTransport::Acs
+                && self
+                    .config
+                    .management_network
+                    .as_ref()
+                    .is_some_and(|m| !super::management_network::matches_desired(m)));
+
+        let active = active_op_obj.map(|op| ActiveOperation {
+            operation_id: op.id,
+            kind: if op.recovers().is_some() {
+                OperationKind::Recover
+            } else if op.observes().is_some() {
+                if op.command().is_some_and(|c| c.reboot_from.is_some()) {
+                    OperationKind::RecoverReboot
+                } else {
+                    OperationKind::Observe
+                }
+            } else if op.apply {
+                OperationKind::Apply
+            } else {
+                OperationKind::Plan
+            },
+            stage: op.stage,
+            revision: op.revision.clone(),
+            started_at: op.started,
+        });
+
+        let last = op_view.as_ref().and_then(|v| {
+            let phase = serde_json::from_value::<OperationPhase>(v["state"].clone()).ok()?;
+            if !matches!(
+                phase,
+                OperationPhase::Completed | OperationPhase::Interrupted
+            ) {
+                return None;
+            }
+            let op_id = v["operation_id"].as_u64()?;
+            let outcome = if phase == OperationPhase::Interrupted {
+                OperationOutcome::Interrupted
+            } else {
+                match facts.as_ref() {
+                    Some(f) if f.unresolved => OperationOutcome::Uncertain,
+                    Some(f) if f.failed => OperationOutcome::Blocked,
+                    Some(f) if f.verified => OperationOutcome::Verified,
+                    Some(f) if f.drift => OperationOutcome::Drifted,
+                    _ if has_unverified => OperationOutcome::Unverified,
+                    _ => OperationOutcome::Verified,
+                }
             };
-            let device_facts = self
-                .business_operation(&d.id)
-                .map(Operation::facts)
-                .or_else(|| {
-                    self.recovered
-                        .get(&d.id)
-                        .or_else(|| self.recovery_owner(d))
-                        .map(facts::Facts::recovered)
-                });
-            if d.backend() != "disabled" {
-                let phase = match operation["state"].as_str() {
-                    Some("discovering" | "reading" | "disabling_read") => "inventory",
-                    Some("wan_reconciling" | "wifi_reconciling") => "planning",
-                    Some("writing" | "disabling") => "writing",
-                    Some("settling") => "settling",
-                    Some("verifying" | "wan_verifying" | "recovering") => "verifying",
-                    Some("completed" | "interrupted" | "disabled") => "finished",
-                    _ => "queued",
-                };
-                operation["phase"] = json!(phase);
-                if let Some(facts) = device_facts.as_ref() {
-                    let outcome = if facts.unresolved {
-                        "unknown"
-                    } else if facts.failed {
-                        "blocked"
-                    } else if facts.drift {
-                        "drift"
-                    } else if facts.verified {
-                        "verified"
-                    } else if facts.reconcile {
-                        "retryable_failure"
-                    } else {
-                        "pending"
-                    };
-                    operation["outcome"] = json!(outcome);
-                    let rec_state = operation
-                        .get("recovery_observation")
-                        .and_then(|o| o["recovery_state"].as_str())
-                        .unwrap_or_else(|| {
-                            if facts.unresolved {
-                                "manual_required"
-                            } else if !management_fresh && operation["state"] != "completed" {
-                                "waiting_transport"
-                            } else if self.next_retry_at.get(&d.id).is_some_and(|&t| t > 0)
-                                || self
-                                    .read_recovery
-                                    .get(&d.id)
-                                    .is_some_and(|r| r.attempts > 0)
-                            {
-                                "retry_scheduled"
-                            } else {
-                                "none"
-                            }
-                        });
-                    operation["recovery_state"] = json!(rec_state);
-                    if let Some(action) = operation
-                        .get("recovery_observation")
-                        .and_then(|o| o["manual_action"].as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        operation["manual_action"] = json!(action);
-                    }
-                    if facts.verified {
-                        if let Some(at) = operation["completed_at"].as_u64() {
-                            operation["last_verified_at"] = json!(at);
-                        }
-                        if let Some(rev) = operation["revision"].as_str().filter(|s| !s.is_empty())
-                        {
-                            operation["verified_revision"] = json!(rev);
-                        }
-                    }
-                    let affected: Vec<_> = items
-                        .iter()
-                        .filter(|i| {
-                            matches!(
-                                i["state"].as_str(),
-                                Some(
-                                    "unknown"
-                                        | "blocked"
-                                        | "failed"
-                                        | "drift"
-                                        | "reconcile_required"
-                                )
-                            )
-                        })
-                        .filter_map(|i| i["id"].as_str().map(str::to_owned))
-                        .collect();
-                    if !affected.is_empty() {
-                        operation["affected_items"] = json!(affected);
-                    }
+            Some(CompletedOperation {
+                operation_id: op_id,
+                kind: match v["mode"].as_str() {
+                    Some("plan") => OperationKind::Plan,
+                    Some("observe") => OperationKind::Observe,
+                    Some("recover") => OperationKind::Recover,
+                    Some("recover_reboot") => OperationKind::RecoverReboot,
+                    _ => OperationKind::Apply,
+                },
+                revision: v["revision"].as_str().unwrap_or("").to_owned(),
+                outcome,
+                write_performed: v["write_performed"]
+                    .as_bool()
+                    .unwrap_or(v["mode"] == "apply"),
+                readback_verified: v["readback_verified"]
+                    .as_bool()
+                    .unwrap_or(facts.as_ref().is_some_and(|f| f.verified)),
+                started_at: v["started_at"].as_u64().unwrap_or(0),
+                completed_at: v["completed_at"].as_u64().unwrap_or(0),
+                error: v["operation_error"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                error_stage: v["error_stage"].as_str().map(str::to_owned),
+                reconcile_reason: v["reconcile_reason"].as_str().map(str::to_owned),
+            })
+        });
+
+        let retry = self
+            .attempts
+            .get(&d.id)
+            .copied()
+            .filter(|&a| a > 0)
+            .map(|attempts| RetrySchedule {
+                attempts,
+                next_retry_at: self.next_retry_at.get(&d.id).copied().unwrap_or(0),
+            });
+
+        let recovery = self.observation_view(d).and_then(|obs| {
+            let unresolved_operation_id = obs["recovers_operation_id"]
+                .as_u64()
+                .or_else(|| obs["observes_operation_id"].as_u64())?;
+            Some(RecoveryStatus {
+                unresolved_operation_id,
+                state: serde_json::from_value(obs["recovery_state"].clone())
+                    .unwrap_or(RecoveryState::ManualRequired),
+                manual_action: obs["manual_action"].as_str().map(str::to_owned),
+            })
+        });
+
+        let domains = summarize_domains(&items, compliance_state);
+
+        let backend = match transport {
+            ProvisioningTransport::Acs => {
+                let v = op_view.as_ref();
+                BackendTelemetry::Acs {
+                    cwmp_id: d.cwmp_id.clone(),
+                    contract: v
+                        .and_then(|v| serde_json::from_value(v["cwmp_contract"].clone()).ok()),
+                    wan_stage: v.and_then(|v| serde_json::from_value(v["wan_stage"].clone()).ok()),
+                    wifi_stage: v
+                        .and_then(|v| serde_json::from_value(v["wifi_stage"].clone()).ok()),
+                    wifi_cleanup: v
+                        .and_then(|v| serde_json::from_value(v["wifi_cleanup"].clone()).ok()),
+                    wan_objects: self
+                        .owned
+                        .get(&d.cwmp_id)
+                        .and_then(|m| serde_json::from_value(json!(m)).ok())
+                        .unwrap_or_default(),
+                    wan_lifecycle: v
+                        .and_then(|v| serde_json::from_value(v["wan_lifecycle"].clone()).ok())
+                        .unwrap_or_default(),
+                    wifi_objects: self
+                        .wifi_owned
+                        .get(&d.cwmp_id)
+                        .and_then(|m| serde_json::from_value(json!(m)).ok()),
+                    wifi_lifecycle: v
+                        .and_then(|v| serde_json::from_value(v["wifi_lifecycle"].clone()).ok())
+                        .unwrap_or_default(),
                 }
             }
-            let assignment = self.config.assignments.get(&d.id);
-            // Command backends have no CWMP session, so publish the contract's
-            // modes here instead of relying on the CWMP status block.
-            let contract_id = d.resolved_contract.as_deref().unwrap_or(
-                if d.provisioning_adapter == "hl202-mqtt" {
+            ProvisioningTransport::Omci => {
+                let v = op_view.as_ref();
+                BackendTelemetry::OpenwrtOmci {
+                    managed: d.openwrt.managed,
+                    preflight: v.and_then(|v| serde_json::from_value(v["preflight"].clone()).ok()),
+                    checklist: v
+                        .and_then(|v| serde_json::from_value(v["checklist"].clone()).ok())
+                        .unwrap_or_default(),
+                    bearers: v.and_then(|v| serde_json::from_value(v["bearers"].clone()).ok()),
+                    pending_cleanup: v
+                        .and_then(|v| v["pending_cleanup"].as_bool())
+                        .unwrap_or(false),
+                }
+            }
+            ProvisioningTransport::Mqtt | ProvisioningTransport::SmartLink => {
+                let v = op_view.as_ref();
+                BackendTelemetry::Command {
+                    publication_state: v
+                        .and_then(|v| v["publication_state"].as_str())
+                        .map(str::to_owned),
+                    remote_execution_state: v
+                        .and_then(|v| v["remote_execution_state"].as_str())
+                        .map(str::to_owned),
+                    write_attempted: v.and_then(|v| v["write_attempted"].as_bool()),
+                    terminal_received: v.and_then(|v| v["terminal_received"].as_bool()),
+                    write_verified: v.and_then(|v| v["write_verified"].as_bool()),
+                    effect_uncertain: v
+                        .and_then(|v| v["effect_uncertain"].as_bool())
+                        .unwrap_or(false),
+                    native_ownership: v
+                        .and_then(|v| serde_json::from_value(v["native_ownership"].clone()).ok())
+                        .unwrap_or_default(),
+                }
+            }
+        };
+
+        let contract_id =
+            d.resolved_contract
+                .as_deref()
+                .unwrap_or(if d.provisioning_adapter == "hl202-mqtt" {
                     "hl202-cu"
                 } else {
                     d.provisioning_adapter.as_str()
-                },
-            );
-            let wlan_modes = if d.uses_hwtc_smartlink() {
-                crate::devices::smartlink_wlan_modes()
-            } else {
-                crate::cwmp::registry::lookup(contract_id)
-                    .map(|c| c.wlan_modes())
-                    .unwrap_or_default()
-            };
-            json!({"device":d.id,"name":self.config.labels.get(&d.id),"group":assignment.map(|a|&a.0),"group_name":assignment.and_then(|a|self.config.labels.get(&a.0)),"template":assignment.map(|a|&a.1),"template_name":assignment.and_then(|a|self.config.labels.get(&a.1)),"optical_sn":d.optical_sn,"omci_adapter":d.omci_adapter,"bootstrap_adapter":d.bootstrap_adapter,"provisioning_adapter":d.provisioning_adapter,"wlan_modes":wlan_modes,"omci_auth":crate::omci_auth::view(&d.optical_sn),"omci_management":self.omci_management_view(d),"management":self.management.get(&d.id),"mqtt":self.mqtt.get(&d.id),"mqtt_bridge":crate::controller::mqtt_bridge::device_view(&d.optical_sn),"smartlink":self.smartlink.get(&d.id),"acs_bootstrap":super::bootstrap::view(d,self.config.management.as_ref(),&self.acs_status),"provisioning":operation,"services":services,"ssids":ssids,"wifi_sync":wifi_sync})
-        }).collect();
-        json!({"enabled":self.config.enabled,"mode":if self.config.automatic {"auto"} else {"manual"},"method":"diff","revision":self.config.revision,"triggers":self.config.triggers,"interval_minutes":self.config.interval_seconds / 60,"omci_management":{"desired":self.config.management,"state":"not_verified"},"management_network":super::management_network::view(self.config.management_network.as_ref()),"mqtt_bridge":crate::controller::mqtt_bridge::global_view(),"smartlink":crate::devices::smartlink_global_view(),"acs_bridge":crate::controller::acs_bridge::global_view(),"groups":self.config.groups.iter().map(|(id,t)|json!({"id":id,"name":self.config.labels.get(id),"template":t})).collect::<Vec<_>>(),"error":self.failure,"devices":devices,"pending_devices":devices.iter().filter(|d| !matches!(d["provisioning"]["state"].as_str(),Some("completed" | "disabled"))).map(|d| d["device"].clone()).collect::<Vec<_>>()})
+                });
+        let wlan_modes = if d.uses_hwtc_smartlink() {
+            crate::devices::smartlink_wlan_modes()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            crate::cwmp::registry::lookup(contract_id)
+                .map(|c| c.wlan_modes().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+
+        DeviceProvisioning::Enabled(Box::new(EnabledProvisioning {
+            transport,
+            desired_revision: desired_rev.to_owned(),
+            compliance,
+            readiness: ProvisioningReadiness {
+                can_plan,
+                can_apply,
+                write_admission,
+                blockers,
+            },
+            execution: ExecutionStatus {
+                active,
+                last,
+                retry,
+                recovery,
+            },
+            domains,
+            items,
+            wlan_modes,
+            backend,
+        }))
+    }
+
+    fn business_snapshot(&self) -> Value {
+        let devices: Vec<fttr_api::DeviceSync> = self
+            .config
+            .devices
+            .iter()
+            .map(|d| self.device_sync(d))
+            .collect();
+        let pending_devices: Vec<String> = devices
+            .iter()
+            .filter(|d| match &d.provisioning {
+                fttr_api::DeviceProvisioning::Disabled { .. } => false,
+                fttr_api::DeviceProvisioning::Enabled(e) => !matches!(
+                    e.compliance.state,
+                    fttr_api::ComplianceState::InSync | fttr_api::ComplianceState::Empty
+                ),
+            })
+            .map(|d| d.device.clone())
+            .collect();
+        json!({
+            "enabled": self.config.enabled,
+            "mode": if self.config.automatic { "auto" } else { "manual" },
+            "method": "diff",
+            "revision": self.config.revision,
+            "triggers": self.config.triggers,
+            "interval_minutes": self.config.interval_seconds / 60,
+            "omci_management": {"desired": self.config.management, "state": "not_verified"},
+            "management_network": super::management_network::view(self.config.management_network.as_ref()),
+            "mqtt_bridge": crate::controller::mqtt_bridge::global_view(),
+            "smartlink": crate::devices::smartlink_global_view(),
+            "acs_bridge": crate::controller::acs_bridge::global_view(),
+            "groups": self.config.groups.iter().map(|(id, t)| json!({"id": id, "name": self.config.labels.get(id), "template": t})).collect::<Vec<_>>(),
+            "error": self.failure,
+            "devices": devices,
+            "pending_devices": pending_devices
+        })
     }
 
     fn business_ready(&self, device: &Device) -> bool {
@@ -837,7 +1319,10 @@ impl Controller {
         }
         match device.backend() {
             "command" => {
-                if device.uses_hwtc_smartlink() {
+                if device.uses_openwrt_omci() {
+                    self.link_online.contains_key(&device.optical_sn)
+                        || self.optical_epochs.contains_key(&device.optical_sn)
+                } else if device.uses_hwtc_smartlink() {
                     self.smartlink
                         .get(&device.id)
                         .is_some_and(|s| s["state"] == "online")
@@ -868,40 +1353,61 @@ fn discovered_identity<'a>(devices: &'a DeviceObservations, optical_sn: &str) ->
     let (id, _) = matches.next()?;
     matches.next().is_none().then_some(id.as_str())
 }
-fn aggregate(items: &[Value]) -> &str {
-    if items.is_empty() {
-        "not_configured"
-    } else if items
-        .iter()
-        .all(|i| ItemOutcome::from_result(i) == Some(ItemOutcome::Verified))
-    {
-        if items.iter().any(|i| i["current_revision"] != true) {
-            "stale_revision"
-        } else if items.iter().any(|i| i["management_fresh"] != true) {
-            "stale_management"
-        } else {
-            "verified"
+fn summarize_domains(
+    items: &[fttr_api::SyncItem],
+    fallback: fttr_api::ComplianceState,
+) -> Vec<fttr_api::DomainSummary> {
+    use fttr_api::{ComplianceState, DomainSummary, SyncDomain, SyncItemKind, SyncItemState};
+    let mut out = Vec::new();
+    for (domain, filter) in [
+        (SyncDomain::Wifi, SyncItemKind::Ssid),
+        (SyncDomain::Wan, SyncItemKind::DeviceService),
+        (SyncDomain::PortBinding, SyncItemKind::PortBinding),
+    ] {
+        let group: Vec<_> = items.iter().filter(|i| i.kind == filter).collect();
+        if group.is_empty() {
+            continue;
         }
-    } else if items.iter().any(|i| {
-        matches!(
-            ItemOutcome::from_result(i),
-            Some(ItemOutcome::Failed | ItemOutcome::Blocked | ItemOutcome::Unknown)
-        )
-    }) {
-        "attention_required"
-    } else if items
-        .iter()
-        .any(|i| ItemOutcome::from_result(i) == Some(ItemOutcome::ReconcileRequired))
-    {
-        "recovering"
-    } else if items
-        .iter()
-        .any(|i| ItemOutcome::from_result(i) == Some(ItemOutcome::AcceptedUnverified))
-    {
-        "accepted_unverified"
-    } else {
-        "pending"
+        let total = group.len() as u32;
+        let verified = group
+            .iter()
+            .filter(|i| i.state == SyncItemState::Verified)
+            .count() as u32;
+        let drifted = group
+            .iter()
+            .filter(|i| i.state == SyncItemState::Drift)
+            .count() as u32;
+        let failed = group.iter().filter(|i| i.state.is_failure()).count() as u32;
+        let state = if group.iter().any(|i| i.state == SyncItemState::Unknown) {
+            ComplianceState::Uncertain
+        } else if failed > 0 {
+            ComplianceState::Blocked
+        } else if verified == total {
+            if group.iter().any(|i| i.current_revision == Some(false)) {
+                ComplianceState::Drifted
+            } else {
+                ComplianceState::InSync
+            }
+        } else if drifted > 0 {
+            ComplianceState::Drifted
+        } else if group
+            .iter()
+            .any(|i| i.state == SyncItemState::AcceptedUnverified)
+        {
+            ComplianceState::Unverified
+        } else {
+            fallback
+        };
+        out.push(DomainSummary {
+            domain,
+            state,
+            total,
+            verified,
+            drifted,
+            failed,
+        });
     }
+    out
 }
 pub fn snapshot() -> Value {
     controller().lock().unwrap().snapshot()
@@ -1207,11 +1713,13 @@ mod tests {
         assert!(!c.wifi_owned.contains_key(&device.cwmp_id));
         assert!(c.wifi_owned.contains_key("other"));
         let snapshot = c.snapshot();
+        assert_eq!(snapshot["devices"][0]["provisioning"]["status"], "enabled");
         assert_eq!(
-            snapshot["devices"][0]["provisioning"]["state"],
-            "not_started"
+            snapshot["devices"][0]["provisioning"]["compliance"]["state"],
+            "never_synced"
         );
-        assert!(snapshot["devices"][0]["provisioning"]["operation_id"].is_null());
+        assert!(snapshot["devices"][0]["provisioning"]["execution"]["active"].is_null());
+        assert!(snapshot["devices"][0]["provisioning"]["execution"]["last"].is_null());
         let history: Value = serde_json::from_str(&c.history()).unwrap();
         assert_eq!(history["operations"].as_array().unwrap().len(), 1);
         assert_eq!(history["operations"][0]["device"], "other");
@@ -1287,12 +1795,16 @@ mod tests {
         d.bootstrap_adapter = "manual-acs".into();
         c.config.devices.push(d);
         let view = c.business_snapshot();
-        assert_eq!(view["devices"][0]["provisioning"]["state"], "disabled");
-        assert_eq!(view["devices"][0]["wifi_sync"], "disabled");
-        assert_eq!(view["devices"][0]["management"]["state"], "online");
-        assert_eq!(view["devices"][0]["mqtt"]["state"], "online");
+        assert_eq!(view["devices"][0]["provisioning"]["status"], "disabled");
+        let channels = view["devices"][0]["channels"].as_array().unwrap();
+        assert!(channels
+            .iter()
+            .any(|ch| ch["kind"] == "cwmp" && ch["state"] == "online"));
+        assert!(channels
+            .iter()
+            .any(|ch| ch["kind"] == "mqtt" && ch["state"] == "online"));
         assert_eq!(view["pending_devices"], json!([]));
-        assert_ne!(view["devices"][0]["acs_bootstrap"]["state"], "not_required");
+        assert_ne!(view["devices"][0]["bootstrap"]["state"], "not_required");
     }
 
     #[test]
@@ -1330,8 +1842,15 @@ mod tests {
         } else {
             json!([])
         };
-        assert_eq!(view["devices"][0]["wlan_modes"], expected_modes);
-        assert_eq!(view["devices"][0]["smartlink"]["state"], "online");
+        assert_eq!(
+            view["devices"][0]["provisioning"]["wlan_modes"],
+            expected_modes
+        );
+        assert!(view["devices"][0]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ch| ch["kind"] == "smart_link" && ch["state"] == "online"));
     }
     #[test]
     fn hwtc_identity_matches_serial_across_models() {
@@ -1932,15 +2451,25 @@ mod tests {
             let typed: fttr_api::SyncStatusReply = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(typed.devices.len(), 1);
             assert_eq!(typed.devices[0].device, "child");
-            assert_eq!(typed.devices[0].ssids[0].id, "wifi");
+            let fttr_api::DeviceProvisioning::Enabled(prov) = &typed.devices[0].provisioning else {
+                panic!("expected enabled provisioning");
+            };
+            assert_eq!(prov.items[0].id, "wifi");
             assert_eq!(
-                serde_json::to_value(&typed.devices[0].provisioning.state).unwrap(),
-                value["devices"][0]["provisioning"]["state"]
+                serde_json::to_value(prov.compliance.state).unwrap(),
+                value["devices"][0]["provisioning"]["compliance"]["state"]
             );
-            assert_eq!(
-                serde_json::to_value(typed.devices[0].wifi_sync).unwrap(),
-                value["devices"][0]["wifi_sync"]
-            );
+            if let Some(expected_phase) = phase {
+                if expected_phase == OperationPhase::Waiting {
+                    assert_eq!(
+                        prov.execution.active.as_ref().unwrap().stage,
+                        OperationPhase::Waiting
+                    );
+                } else {
+                    assert!(prov.execution.active.is_none());
+                    assert!(prov.execution.last.is_some());
+                }
+            }
         }
     }
 
@@ -1957,10 +2486,20 @@ mod tests {
 
         let snap = c.snapshot();
         let dev = &snap["devices"][0];
-        assert_eq!(dev["provisioning"]["state"], "waiting_management");
-        assert_eq!(dev["provisioning"]["attempts"], 2);
-        assert_eq!(dev["provisioning"]["next_retry_at"], 12345678);
-        assert_eq!(dev["wifi_sync"], "waiting_management");
+        assert_eq!(
+            dev["provisioning"]["execution"]["active"]["stage"],
+            "waiting"
+        );
+        assert_eq!(dev["provisioning"]["execution"]["retry"]["attempts"], 2);
+        assert_eq!(
+            dev["provisioning"]["execution"]["retry"]["next_retry_at"],
+            12345678
+        );
+        assert!(dev["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ch| ch["kind"] == "cwmp" && ch["ready"] == false));
     }
 
     #[test]
@@ -1985,7 +2524,14 @@ mod tests {
 
         let snap = c.snapshot();
         let dev = &snap["devices"][0];
-        assert_eq!(dev["wifi_sync"], "recovering");
+        assert_eq!(
+            dev["provisioning"]["items"][0]["state"],
+            "reconcile_required"
+        );
+        assert_eq!(
+            dev["provisioning"]["compliance"]["affected_items"],
+            json!(["wifi"])
+        );
     }
 
     #[test]

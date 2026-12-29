@@ -152,11 +152,7 @@ pub(crate) fn snapshot(
                 pon_mode: onu.pon_mode.clone(),
                 upstream_phy_rate_gbps: onu.upstream_phy_rate_gbps,
                 omci_auth: Some(crate::omci_auth::status(&sn_str)),
-                management: desired.and_then(|d| d.management.clone()),
-                provisioning: desired.map(|d| d.provisioning.clone()),
-                services: desired.map(|d| d.services.clone()).unwrap_or_default(),
-                ssids: desired.map(|d| d.ssids.clone()).unwrap_or_default(),
-                wifi_sync: desired.map(|d| d.wifi_sync).unwrap_or_default(),
+                sync: desired.map(fttr_api::DeviceSync::summary),
                 business_status: {
                     let verified = onu.state == OnuState::O5Operation
                         && fs::read_to_string(format!(
@@ -170,9 +166,7 @@ pub(crate) fn snapshot(
                         .registered_business_status(
                             onu.state,
                             verified,
-                            desired
-                                .and_then(|d| d.management.as_ref())
-                                .is_some_and(|m| m.state == fttr_api::ManagementState::Online),
+                            desired.is_some_and(fttr_api::DeviceSync::cwmp_online),
                         )
                 },
                 identity: identity.clone(),

@@ -164,11 +164,9 @@ pub struct TopologyOnu {
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub upstream_phy_rate_gbps: Option<f32>,
     pub business: Option<BusinessStatus>,
-    pub management: Option<ManagementStatus>,
-    pub provisioning: Option<ProvisioningStatus>,
-    pub services: Vec<SyncItem>,
-    pub ssids: Vec<SyncItem>,
-    pub wifi_sync: Option<WifiSync>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub sync: Option<DeviceSyncSummary>,
     pub identity: Option<OnuIdentity>,
     pub identity_current: bool,
     #[cfg_attr(feature = "codegen", ts(type = "number | null"))]

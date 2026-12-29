@@ -315,11 +315,9 @@ pub struct SubGatewayStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub omci_auth: Option<crate::OmciAuthStatus>,
-    pub management: Option<crate::ManagementStatus>,
-    pub provisioning: Option<crate::ProvisioningStatus>,
-    pub services: Vec<crate::SyncItem>,
-    pub ssids: Vec<crate::SyncItem>,
-    pub wifi_sync: crate::WifiSync,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub sync: Option<crate::DeviceSyncSummary>,
     pub identity: Option<OnuIdentity>,
     #[cfg_attr(feature = "codegen", ts(type = "number | null"))]
     pub identity_age_seconds: Option<u64>,

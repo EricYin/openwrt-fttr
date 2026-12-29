@@ -575,17 +575,40 @@ fn print_status_table(status: &FttrSystemStatus) {
                 );
             }
             println!("    Business:       {}", sg.business_status);
-            if let Some(provisioning) = &sg.provisioning {
-                println!(
-                    "    CWMP:           {} | Sync: {} | Wi-Fi: {}",
-                    sg.management
-                        .as_ref()
-                        .map(|m| wire_name(&m.state))
-                        .unwrap_or_else(|| "unknown".into()),
-                    wire_name(&provisioning.state),
-                    wire_name(&sg.wifi_sync)
-                );
-                for item in sg.services.iter().chain(sg.ssids.iter()) {
+            if let Some(sync) = &sg.sync {
+                let channels = if sync.channels.is_empty() {
+                    "none".to_string()
+                } else {
+                    sync.channels
+                        .iter()
+                        .map(|ch| match ch {
+                            fttr_api::TransportChannel::Cwmp { state, .. } => {
+                                format!("cwmp:{}", wire_name(state))
+                            }
+                            fttr_api::TransportChannel::Mqtt { state, .. } => {
+                                format!("mqtt:{}", wire_name(state))
+                            }
+                            fttr_api::TransportChannel::SmartLink { state, .. } => {
+                                format!("smartlink:{}", wire_name(state))
+                            }
+                            fttr_api::TransportChannel::OpenwrtOmci { state, .. } => {
+                                format!("omci:{}", wire_name(state))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let state_str = if !sync.provisioning_enabled {
+                    "disabled".into()
+                } else if let Some(active) = &sync.active {
+                    format!("{} ({})", wire_name(&active.stage), wire_name(&active.kind))
+                } else {
+                    sync.compliance
+                        .map(|c| wire_name(&c))
+                        .unwrap_or_else(|| "unknown".into())
+                };
+                println!("    Channels:       {} | Sync: {}", channels, state_str);
+                for item in &sync.items {
                     println!(
                         "      {} [{}]: {} {}",
                         item.id,

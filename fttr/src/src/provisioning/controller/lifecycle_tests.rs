@@ -348,7 +348,7 @@ fn renamed_device_keeps_identity_ownership_but_drops_old_id_state() {
     assert!(c.wifi_owned.contains_key("id"));
     assert!(c.omci_management.contains_key("H3CT12345678"));
     assert_eq!(
-        c.snapshot()["devices"][0]["provisioning"]["wan_objects"]["old-wan"]["parent"],
+        c.snapshot()["devices"][0]["provisioning"]["backend"]["wan_objects"]["old-wan"]["parent"],
         4
     );
 }
@@ -522,7 +522,7 @@ fn startup_filters_history_and_ownership_to_configured_identities() {
     assert_eq!(c.recovered.len(), 1);
     assert_eq!(c.owned.len(), 1);
     assert_eq!(
-        c.snapshot()["devices"][0]["provisioning"]["state"],
+        c.snapshot()["devices"][0]["provisioning"]["execution"]["last"]["outcome"],
         "interrupted"
     );
     assert_eq!(c.owned["id"]["old-wan"].parent, 4);
@@ -559,7 +559,7 @@ fn partial_start_preserves_other_results_before_releasing_recovered_shadow() {
     assert!(!c.operations["child"].results.contains_key("wifi"));
     assert_eq!(c.operations["child"].wan.owned["old-wan"].parent, 4);
     assert_eq!(
-        c.snapshot()["devices"][0]["provisioning"]["state"],
+        c.snapshot()["devices"][0]["provisioning"]["execution"]["active"]["stage"],
         "waiting"
     );
 }
@@ -681,7 +681,7 @@ fn discovered_template_replacement_prunes_previous_resolved_history_and_ownershi
     assert!(c.recovered.is_empty());
     assert!(c.owned.is_empty());
     assert_eq!(
-        c.snapshot()["devices"][0]["provisioning"]["state"],
-        "not_started"
+        c.snapshot()["devices"][0]["provisioning"]["compliance"]["state"],
+        "empty"
     );
 }

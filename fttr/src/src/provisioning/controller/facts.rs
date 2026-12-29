@@ -92,9 +92,9 @@ impl Facts {
         facts.failed |= snapshot["operation_error"]
             .as_str()
             .is_some_and(|s| !s.is_empty());
-        if snapshot["provisioning_adapter"] == crate::adapters::provisioning::OPENWRT_OMCI
-            && snapshot["items"].as_array().is_some_and(|a| a.is_empty())
-            && snapshot["readback_verified"] == true
+        if snapshot["items"].as_array().is_some_and(|a| a.is_empty())
+            && (snapshot["backend"]["effective"] != "command"
+                || snapshot["readback_verified"] == true)
             && phase == Some(OperationPhase::Completed)
             && !facts.failed
             && !facts.unresolved
@@ -131,8 +131,7 @@ impl Operation {
             facts.failed |= result["operation_error"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty());
-            if self.device.uses_openwrt_omci()
-                && self.device.items.is_empty()
+            if self.device.items.is_empty()
                 && result["readback_verified"] == true
                 && self.stage == OperationPhase::Completed
                 && !facts.failed

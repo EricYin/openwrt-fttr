@@ -48,6 +48,54 @@ wire_enum!(SyncItemKind {
     PortBinding => "port_binding", WanActivation => "wan_activation",
 });
 
+wire_enum!(SyncItemState {
+    NotStarted => "not_started",
+    Pending => "pending",
+    Verified => "verified",
+    Drift => "drift",
+    ReconcileRequired => "reconcile_required",
+    AcceptedPendingApply => "accepted_pending_apply",
+    AcceptedUnverified => "accepted_unverified",
+    Created => "created",
+    Deleted => "deleted",
+    Disabled => "disabled",
+    Blocked => "blocked",
+    Failed => "failed",
+    Unknown => "unknown",
+});
+
+impl SyncItemState {
+    pub const fn is_failure(self) -> bool {
+        matches!(self, Self::Blocked | Self::Failed | Self::Unknown)
+    }
+
+    pub const fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            Self::Drift | Self::ReconcileRequired | Self::Blocked | Self::Failed | Self::Unknown
+        )
+    }
+
+    pub const fn blocks_cli_exit(self) -> bool {
+        matches!(
+            self,
+            Self::Failed
+                | Self::Blocked
+                | Self::Unknown
+                | Self::AcceptedPendingApply
+                | Self::AcceptedUnverified
+        )
+    }
+}
+
+wire_enum!(RecoveryState {
+    None => "none",
+    CheckingExecution => "checking_execution",
+    WaitingTransport => "waiting_transport",
+    RetryScheduled => "retry_scheduled",
+    ManualRequired => "manual_required",
+});
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
@@ -66,7 +114,7 @@ pub struct SyncItem {
     pub name: Option<String>,
     pub kind: SyncItemKind,
     pub service_type: String,
-    pub state: String,
+    pub state: SyncItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub reason: Option<String>,
@@ -96,7 +144,7 @@ pub struct SyncItem {
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
 pub struct Lifecycle {
-    pub state: String,
+    pub state: SyncItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub reason: Option<String>,
@@ -175,7 +223,7 @@ pub struct ManagementDesired {
     pub priority: u32,
     pub acs_url: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct AcsListener {
     pub enabled: bool,
@@ -205,7 +253,7 @@ pub enum BootstrapPhase {
     ConfiguringManagementWan,
     VerifyingManagementWan,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct BootstrapSnapshot {
     pub state: BootstrapPhase,
@@ -251,7 +299,7 @@ pub struct BootstrapSnapshot {
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub manual_steps: Option<Vec<String>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BootstrapUnavailablePhase {
@@ -259,7 +307,7 @@ pub enum BootstrapUnavailablePhase {
     Pending,
     Unavailable,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[serde(untagged)]
 pub enum AcsBootstrap {
@@ -643,7 +691,7 @@ pub struct OmciManagement {
     pub desired: Option<ManagementDesired>,
     pub state: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct DeviceOmciManagement {
     pub state: String,
@@ -935,38 +983,506 @@ pub struct DeviceSmartLinkStatus {
     pub reason: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRole {
+    Provisioning,
+    Bootstrap,
+    Telemetry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CwmpChannelState {
+    Online,
+    WaitingInform,
+    Stale,
+    HostNetworkNotReady,
+    OpticalOffline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum MqttChannelState {
+    Online,
+    WaitingTransport,
+    OpticalOffline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SmartLinkChannelState {
+    Online,
+    WaitingTransport,
+    OpticalOffline,
+    AmbiguousOrUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OmciChannelState {
+    Online,
+    OpticalOffline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransportChannel {
+    Cwmp {
+        roles: Vec<ChannelRole>,
+        state: CwmpChannelState,
+        ready: bool,
+        cwmp_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        product_class: Option<String>,
+        #[cfg_attr(feature = "codegen", ts(type = "number | null"))]
+        last_inform: Option<u64>,
+        #[cfg_attr(feature = "codegen", ts(type = "number | null"))]
+        age_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        acs_wake: Option<AcsWakeStatus>,
+    },
+    Mqtt {
+        roles: Vec<ChannelRole>,
+        state: MqttChannelState,
+        ready: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        bridge: Option<DeviceMqttBridgeStatus>,
+    },
+    SmartLink {
+        roles: Vec<ChannelRole>,
+        state: SmartLinkChannelState,
+        ready: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(type = "number | null", optional = nullable))]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(type = "number | null", optional = nullable))]
+        heartbeat_age_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        peer_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        reason: Option<String>,
+    },
+    OpenwrtOmci {
+        roles: Vec<ChannelRole>,
+        state: OmciChannelState,
+        ready: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceAssignment {
+    pub group_id: String,
+    pub group_name: Option<String>,
+    pub template_id: String,
+    pub template_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceAdapters {
+    pub omci: String,
+    pub bootstrap: String,
+    pub provisioning: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ResetFenceStatus {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceLinkState {
+    pub optical_online: bool,
+    pub onu_id: Option<u16>,
+    pub interface: Option<String>,
+    pub omci_auth: OmciAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub reset: Option<ResetFenceStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisioningTransport {
+    Acs,
+    Mqtt,
+    SmartLink,
+    Omci,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceState {
+    Empty,
+    NeverSynced,
+    InSync,
+    Drifted,
+    Unverified,
+    Uncertain,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ComplianceStatus {
+    pub state: ComplianceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub verified_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(type = "number | null", optional = nullable))]
+    pub verified_at: Option<u64>,
+    pub stale_revision: bool,
+    #[serde(default)]
+    pub affected_items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum WriteAdmission {
+    Approved,
+    ExplicitApplyRequired,
+    ManagementDisabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ProvisioningBlocker {
+    GlobalProvisioningDisabled,
+    ConfigReloadPending,
+    RecoveryStorageBlocked {
+        error: String,
+    },
+    OpticalOffline,
+    OmciAuthNotAuthorized {
+        auth_state: OmciAuthState,
+    },
+    ResetPending {
+        reason: String,
+    },
+    TransportNotReady {
+        channel: ProvisioningTransport,
+        detail: String,
+    },
+    ManagementNetworkNotReady,
+    UnresolvedPriorWrite {
+        #[cfg_attr(feature = "codegen", ts(type = "number"))]
+        operation_id: u64,
+    },
+    WriteAdmissionRequired,
+    OpenwrtTemplateMissing,
+    OpenwrtManagementDisabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ProvisioningReadiness {
+    pub can_plan: bool,
+    pub can_apply: bool,
+    pub write_admission: WriteAdmission,
+    #[serde(default)]
+    pub blockers: Vec<ProvisioningBlocker>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    Plan,
+    Apply,
+    Observe,
+    Recover,
+    RecoverReboot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OperationOutcome {
+    Verified,
+    Drifted,
+    Unverified,
+    Blocked,
+    Interrupted,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ActiveOperation {
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub operation_id: u64,
+    pub kind: OperationKind,
+    pub stage: OperationPhase,
+    pub revision: String,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub started_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct CompletedOperation {
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub operation_id: u64,
+    pub kind: OperationKind,
+    pub revision: String,
+    pub outcome: OperationOutcome,
+    pub write_performed: bool,
+    pub readback_verified: bool,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub started_at: u64,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub completed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub error_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub reconcile_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct RetrySchedule {
+    pub attempts: u32,
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub next_retry_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct RecoveryStatus {
+    #[cfg_attr(feature = "codegen", ts(type = "number"))]
+    pub unresolved_operation_id: u64,
+    pub state: RecoveryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub manual_action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct ExecutionStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub active: Option<ActiveOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub last: Option<CompletedOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub retry: Option<RetrySchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub recovery: Option<RecoveryStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDomain {
+    Wifi,
+    Wan,
+    PortBinding,
+    OpenwrtNetwork,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DomainSummary {
+    pub domain: SyncDomain,
+    pub state: ComplianceState,
+    pub total: u32,
+    pub verified: u32,
+    pub drifted: u32,
+    pub failed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackendTelemetry {
+    Acs {
+        cwmp_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        contract: Option<CwmpContract>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        wan_stage: Option<WanStage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        wifi_stage: Option<WifiStage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        wifi_cleanup: Option<WifiCleanup>,
+        #[serde(default)]
+        wan_objects: BTreeMap<String, WanOwned>,
+        #[serde(default)]
+        wan_lifecycle: BTreeMap<String, Lifecycle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        wifi_objects: Option<WifiOwned>,
+        #[serde(default)]
+        wifi_lifecycle: BTreeMap<String, Lifecycle>,
+    },
+    Command {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        publication_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        remote_execution_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        write_attempted: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        terminal_received: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        write_verified: Option<bool>,
+        effect_uncertain: bool,
+        #[serde(default)]
+        native_ownership: BTreeMap<String, NativeWanOwned>,
+    },
+    OpenwrtOmci {
+        managed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        preflight: Option<OpenwrtPreflight>,
+        #[serde(default)]
+        checklist: Vec<OpenwrtChecklistItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+        bearers: Option<OpenwrtBearerReply>,
+        pending_cleanup: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct EnabledProvisioning {
+    pub transport: ProvisioningTransport,
+    pub desired_revision: String,
+    pub compliance: ComplianceStatus,
+    pub readiness: ProvisioningReadiness,
+    pub execution: ExecutionStatus,
+    #[serde(default)]
+    pub domains: Vec<DomainSummary>,
+    #[serde(default)]
+    pub items: Vec<SyncItem>,
+    #[serde(default)]
+    pub wlan_modes: Vec<String>,
+    pub backend: BackendTelemetry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeviceProvisioning {
+    Disabled { reason: String },
+    Enabled(Box<EnabledProvisioning>),
+}
+
+/// Lightweight sync summary embedded in high-frequency status and topology endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+pub struct DeviceSyncSummary {
+    pub adapters: DeviceAdapters,
+    #[serde(default)]
+    pub channels: Vec<TransportChannel>,
+    pub provisioning_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub compliance: Option<ComplianceState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub active: Option<ActiveOperation>,
+    #[serde(default)]
+    pub domains: Vec<DomainSummary>,
+    #[serde(default)]
+    pub items: Vec<SyncItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct DeviceSync {
     pub device: String,
     pub name: Option<String>,
-    pub group: Option<String>,
-    pub group_name: Option<String>,
-    pub template: Option<String>,
-    pub template_name: Option<String>,
     pub optical_sn: String,
-    pub omci_adapter: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", ts(optional))]
-    pub omci_auth: Option<OmciAuthStatus>,
-    pub bootstrap_adapter: String,
-    pub provisioning_adapter: String,
-    pub omci_management: DeviceOmciManagement,
-    pub management: Option<ManagementStatus>,
-    pub mqtt: Option<MqttStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", ts(optional))]
-    pub mqtt_bridge: Option<DeviceMqttBridgeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
-    pub smartlink: Option<DeviceSmartLinkStatus>,
-    pub acs_bootstrap: AcsBootstrap,
-    pub provisioning: ProvisioningStatus,
-    pub services: Vec<SyncItem>,
-    pub ssids: Vec<SyncItem>,
-    pub wifi_sync: WifiSync,
-    /// Encryption modes the device's resolved contract supports, even when the
-    /// backend is a command transport and no CWMP session exists.
+    pub assignment: Option<DeviceAssignment>,
+    pub adapters: DeviceAdapters,
+    pub link: DeviceLinkState,
     #[serde(default)]
-    pub wlan_modes: Vec<String>,
+    pub channels: Vec<TransportChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub bootstrap: Option<AcsBootstrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional = nullable))]
+    pub omci_management: Option<DeviceOmciManagement>,
+    pub provisioning: DeviceProvisioning,
+}
+
+impl DeviceSync {
+    pub fn summary(&self) -> DeviceSyncSummary {
+        match &self.provisioning {
+            DeviceProvisioning::Disabled { .. } => DeviceSyncSummary {
+                adapters: self.adapters.clone(),
+                channels: self.channels.clone(),
+                provisioning_enabled: false,
+                compliance: None,
+                active: None,
+                domains: Vec::new(),
+                items: Vec::new(),
+            },
+            DeviceProvisioning::Enabled(enabled) => DeviceSyncSummary {
+                adapters: self.adapters.clone(),
+                channels: self.channels.clone(),
+                provisioning_enabled: true,
+                compliance: Some(enabled.compliance.state),
+                active: enabled.execution.active.clone(),
+                domains: enabled.domains.clone(),
+                items: enabled.items.clone(),
+            },
+        }
+    }
+
+    pub fn cwmp_online(&self) -> bool {
+        self.channels.iter().any(|ch| {
+            matches!(
+                ch,
+                TransportChannel::Cwmp {
+                    state: CwmpChannelState::Online,
+                    ..
+                }
+            )
+        })
+    }
 }

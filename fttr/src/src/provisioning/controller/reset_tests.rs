@@ -82,10 +82,13 @@ fn reset_retries_each_persistence_failure_without_touching_other_devices() {
         assert!(result.unwrap_err().starts_with("reset pending"));
         assert!(fixture.controller.resets.blocks("H3CT12345678"));
         assert!(fixture.controller.start("child", false, false).is_err());
-        assert_eq!(
-            fixture.controller.snapshot()["devices"][0]["provisioning"]["state"],
-            "reset_pending"
-        );
+        let snap = fixture.controller.snapshot();
+        assert!(snap["devices"][0]["link"]["reset"].is_object());
+        assert!(snap["devices"][0]["provisioning"]["readiness"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "reset_pending"));
         if stage == "intent" {
             assert!(fixture.controller.operations.contains_key("child"));
         } else {
@@ -229,10 +232,13 @@ fn reload_blocks_retained_intents_before_start_without_replaying_cleanup() {
         c.replace_config(config).unwrap();
 
         assert!(c.resets.blocks(&target.optical_sn));
-        assert_eq!(
-            c.snapshot()["devices"][1]["provisioning"]["state"],
-            "reset_pending"
-        );
+        let snap = c.snapshot();
+        assert!(snap["devices"][1]["link"]["reset"].is_object());
+        assert!(snap["devices"][1]["provisioning"]["readiness"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "reset_pending"));
         for (selected, apply) in [("all", true), ("child", true), ("child", false)] {
             let err = c.start(selected, apply, false).unwrap_err();
             assert_eq!(err.code, fttr_api::SyncErrorCode::DeviceResetPending);

@@ -75,6 +75,10 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
     );
     let mut c = controller().lock().unwrap();
     c.acs_status = acs_status;
+    c.link_online = online_onus
+        .iter()
+        .map(|(id, sn)| (sn.clone(), (*id, interfaces.get(id).cloned())))
+        .collect();
     c.resolve_pending_identities(&devices);
     let config = c.config.clone();
     bootstrap::retain_devices(
@@ -117,31 +121,26 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
     let mut history_changed = false;
     let mut finished_sessions = Vec::new();
     for d in &config.devices {
-        if !crate::omci_auth::allowed(&d.optical_sn) {
-            continue;
-        }
-        if c.resets.blocks(&d.optical_sn) {
-            continue;
-        }
-        // Observe both channels and advance bootstrap independently of business transport.
+        // Always observe physical and enabled transport channels regardless of auth/reset fences.
+        let optical_online = online.contains(&d.optical_sn);
         let observed = devices.get(&d.cwmp_id);
         let at = observed.and_then(|value| c.acs_status.current_inform(value));
-        let cwmp_reachable = online.contains(&d.optical_sn)
+        let cwmp_reachable = optical_online
             && at.is_some_and(|at| {
                 at <= time
                     && time - at <= d.connection_request.effective_freshness(config.freshness)
             });
-        let state = if !d.cwmp_enabled() {
-            "disabled"
-        } else if cwmp_reachable {
-            "online"
-        } else if at.is_none() {
-            "waiting_inform"
-        } else {
-            "offline_or_stale"
-        };
-        let mut management = json!({"cwmp_id":d.cwmp_id,"product_class":observed.map(|d| &d.product_class),"state":state,"optical_online":online.contains(&d.optical_sn),"last_inform":at,"age_seconds":at.map(|at| time.saturating_sub(at))});
         if d.cwmp_enabled() {
+            let state = if !optical_online {
+                "optical_offline"
+            } else if cwmp_reachable {
+                "online"
+            } else if at.is_none() {
+                "waiting_inform"
+            } else {
+                "offline_or_stale"
+            };
+            let mut management = json!({"cwmp_id":d.cwmp_id,"product_class":observed.map(|d| &d.product_class),"state":state,"optical_online":optical_online,"last_inform":at,"age_seconds":at.map(|at| time.saturating_sub(at))});
             if let Some(observed) = observed.filter(|_| at.is_some()) {
                 if let Some(wake_status) = acs_wake_status(d, observed) {
                     management["acs_wake"] = json!(wake_status);
@@ -166,9 +165,16 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                     management["acs_wake"] = json!(wake_status);
                 }
             }
+            c.management.insert(d.id.clone(), management);
+        } else {
+            c.management.remove(&d.id);
         }
-        c.management.insert(d.id.clone(), management);
-        let mqtt_reachable = online.contains(&d.optical_sn)
+        let mqtt_eligible = d.omci_adapter == "hl202"
+            || d.provisioning_adapter == "hl202-mqtt"
+            || d.bootstrap_adapter == "hl202-mqtt-acs"
+            || (d.omci_adapter == "auto" && d.optical_sn.starts_with("H3CT"));
+        let mqtt_reachable = mqtt_eligible
+            && optical_online
             && crate::mqtt_identity::shared()
                 .lock()
                 .unwrap()
@@ -176,16 +182,35 @@ pub(super) fn tick(engine: &Arc<Mutex<crate::pon_engine::PonEngine>>, batch: Rea
                 .ok()
                 .flatten()
                 .is_some();
-        c.mqtt.insert(d.id.clone(), json!({"state":if mqtt_reachable {"online"} else {"waiting_transport"},"optical_online":online.contains(&d.optical_sn)}));
-        let smartlink_status = crate::devices::smartlink_device_view(
-            &d.optical_sn,
-            online.contains(&d.optical_sn),
-            time,
-        );
-        if d.uses_hwtc_smartlink() {
-            c.smartlink.insert(d.id.clone(), smartlink_status.clone());
+        if mqtt_eligible {
+            let state = if !optical_online {
+                "optical_offline"
+            } else if mqtt_reachable {
+                "online"
+            } else {
+                "waiting_transport"
+            };
+            c.mqtt.insert(
+                d.id.clone(),
+                json!({"state":state,"optical_online":optical_online}),
+            );
+        } else {
+            c.mqtt.remove(&d.id);
+        }
+        let smartlink_status = if d.uses_hwtc_smartlink() {
+            let view = crate::devices::smartlink_device_view(&d.optical_sn, optical_online, time);
+            c.smartlink.insert(d.id.clone(), view.clone());
+            view
         } else {
             c.smartlink.remove(&d.id);
+            Value::Null
+        };
+
+        if !crate::omci_auth::allowed(&d.optical_sn) {
+            continue;
+        }
+        if c.resets.blocks(&d.optical_sn) {
+            continue;
         }
         let boot = observed.is_some_and(|device| device.boot);
         let new_boot = boot && at.is_some() && at != c.last_boot.get(&d.id).copied();

@@ -104,25 +104,17 @@ pub fn run(command: &str, args: &[String]) -> io::Result<i32> {
                     || ["wan_lifecycle", "wifi_lifecycle"].iter().any(|key| {
                         o[*key].as_object().is_some_and(|m| {
                             m.values().any(|i| {
-                                matches!(
-                                    i["state"].as_str(),
-                                    Some("failed" | "blocked" | "unknown")
+                                serde_json::from_value::<fttr_api::SyncItemState>(
+                                    i["state"].clone(),
                                 )
+                                .is_ok_and(fttr_api::SyncItemState::is_failure)
                             })
                         })
                     })
                     || o["items"].as_array().is_some_and(|items| {
                         items.iter().any(|i| {
-                            matches!(
-                                i["state"].as_str(),
-                                Some(
-                                    "failed"
-                                        | "blocked"
-                                        | "unknown"
-                                        | "accepted_pending_apply"
-                                        | "accepted_unverified"
-                                )
-                            )
+                            serde_json::from_value::<fttr_api::SyncItemState>(i["state"].clone())
+                                .is_ok_and(fttr_api::SyncItemState::blocks_cli_exit)
                         })
                     })
             })

@@ -494,11 +494,11 @@ mod tests {
             assert_eq!(c.operation_view(id).unwrap()["settled_operation_id"], 15);
             let device_view = &c.business_snapshot()["devices"][0];
             assert_eq!(
-                device_view["wifi_sync"],
+                device_view["provisioning"]["compliance"]["state"],
                 if matches_current {
-                    "verified"
+                    "in_sync"
                 } else {
-                    "pending"
+                    "drifted"
                 }
             );
             assert_eq!(
