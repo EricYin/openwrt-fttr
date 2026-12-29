@@ -288,23 +288,65 @@ pub fn compile_device(device: &mut crate::provisioning::model::Device, endpoints
 pub fn retain_applicable(device: &mut crate::provisioning::model::Device, contract: &Contract) {
     use crate::provisioning::model::{EndpointRef, ItemKind};
 
-    if contract.capability_groups.wlan != Support::Unsupported {
+    if contract.capability_groups.wlan == Support::Unsupported {
+        let wired = |endpoint: &EndpointRef| !matches!(endpoint, EndpointRef::Ssid { .. });
+        device.items.retain_mut(|item| {
+            if item.kind == ItemKind::Ssid {
+                return false;
+            }
+            if let Some(intent) = &mut item.wan_intent {
+                intent.bindings.retain(wired);
+            }
+            if let Some(intent) = &mut item.binding_intent {
+                intent.endpoints.retain(wired);
+                return !intent.endpoints.is_empty();
+            }
+            true
+        });
         return;
     }
-    let wired = |endpoint: &EndpointRef| !matches!(endpoint, EndpointRef::Ssid { .. });
-    device.items.retain_mut(|item| {
-        if item.kind == ItemKind::Ssid {
-            return false;
+
+    if contract.capability_groups.binding == Support::Unsupported {
+        let bound_ssids: std::collections::BTreeSet<EndpointRef> = device
+            .items
+            .iter()
+            .flat_map(|item| {
+                let wan = item
+                    .wan_intent
+                    .iter()
+                    .flat_map(|intent| intent.bindings.iter());
+                let binding = item
+                    .binding_intent
+                    .iter()
+                    .flat_map(|intent| intent.endpoints.iter());
+                wan.chain(binding)
+            })
+            .filter(|endpoint| matches!(endpoint, EndpointRef::Ssid { .. }))
+            .cloned()
+            .collect();
+        if !bound_ssids.is_empty() {
+            let mut skipped = Vec::new();
+            device.items.retain(|item| {
+                let skip = item.kind == ItemKind::Ssid
+                    && item
+                        .wlan_intent
+                        .as_ref()
+                        .is_some_and(|intent| bound_ssids.contains(&intent.endpoint));
+                if skip {
+                    skipped.push(item.id.clone());
+                }
+                !skip
+            });
+            if !skipped.is_empty() {
+                eprintln!(
+                    "[provisioning] {}: contract {} does not support binding; skipped VLAN-bound SSID(s) [{}]",
+                    device.id,
+                    contract.id,
+                    skipped.join(", "),
+                );
+            }
         }
-        if let Some(intent) = &mut item.wan_intent {
-            intent.bindings.retain(wired);
-        }
-        if let Some(intent) = &mut item.binding_intent {
-            intent.endpoints.retain(wired);
-            return !intent.endpoints.is_empty();
-        }
-        true
-    });
+    }
 }
 
 pub fn compile_wan(
@@ -737,5 +779,73 @@ mod tests {
         };
         let plan = compile_binding(&binding, c, &objects, &endpoints).unwrap();
         assert!(plan.parameters.is_empty());
+    }
+
+    #[cfg(feature = "device-hwtc")]
+    #[test]
+    fn binding_unsupported_skips_vlan_bound_ssids_and_keeps_unbound() {
+        use crate::provisioning::model::{Device, EndpointRef, Item, ItemKind, WlanIntent};
+        let c = super::super::registry::lookup("hwtc-k155-hw").unwrap();
+        let mk_ssid = |id: &str, radio: u8, slot: u32, ssid: &str| Item {
+            id: id.into(),
+            kind: ItemKind::Ssid,
+            service_type: String::new(),
+            wan_ref: None,
+            auto_instance: None,
+            parameters: Vec::new(),
+            guard: None,
+            blocked: None,
+            wlan_intent: Some(WlanIntent {
+                endpoint: EndpointRef::Ssid { radio, slot },
+                ssid: ssid.into(),
+                security: None,
+                key: None,
+                enabled: Some(true),
+                broadcast: Some(true),
+            }),
+            binding_intent: None,
+            wan_intent: None,
+        };
+        let mut device = Device {
+            id: "d1".into(),
+            optical_sn: "HWTC0000CAFE".into(),
+            cwmp_id: String::new(),
+            omci_adapter: "hwtc".into(),
+            bootstrap_adapter: "none".into(),
+            provisioning_adapter: "hwtc-k155-hw".into(),
+            openwrt: Default::default(),
+            resolved_contract: None,
+            connection_request: Default::default(),
+            wifi_cleanup: "preserve".into(),
+            wifi_cleanup_reserved: false,
+            wifi_preserve: std::collections::BTreeSet::new(),
+            items: vec![
+                mk_ssid("w_unbound", 2, 1, "Default"),
+                mk_ssid("w_bound", 5, 1, "Guest"),
+                Item {
+                    id: "b1".into(),
+                    kind: ItemKind::PortBinding,
+                    service_type: String::new(),
+                    wan_ref: Some("n1".into()),
+                    auto_instance: None,
+                    parameters: Vec::new(),
+                    guard: None,
+                    blocked: None,
+                    wlan_intent: None,
+                    binding_intent: Some(BindingIntent {
+                        endpoints: vec![EndpointRef::Ssid { radio: 5, slot: 1 }],
+                    }),
+                    wan_intent: None,
+                },
+            ],
+        };
+        retain_applicable(&mut device, c);
+        let ssids: Vec<_> = device
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Ssid)
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(ssids, vec!["w_unbound"]);
     }
 }

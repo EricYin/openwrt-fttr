@@ -788,6 +788,21 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         }
         let group = get(&all, d.get("group"), "group")?;
         let template_id = group.get("template");
+        let wlan_only = fttr_core::adapters::is_hwtc_smartlink(d.get("provisioning_adapter"));
+        let mut bound_wifi_ids = BTreeSet::new();
+        let mut skipped_networks = Vec::new();
+        let mut skipped_ssids = Vec::new();
+        if wlan_only {
+            for (id, s) in all
+                .iter()
+                .filter(|(_, s)| s.kind == "network" && s.get("template") == template_id)
+            {
+                skipped_networks.push(id.clone());
+                for reference in list(s, "ssid") {
+                    bound_wifi_ids.insert(resolve_wifi(&all, template_id, reference)?);
+                }
+            }
+        }
         let mut wifi_instances = BTreeMap::new();
         let mut slots = [0u32; 2];
         let mut ids = Vec::new();
@@ -801,6 +816,10 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
                 return Err(format!("{template_id}: too many SSIDs for radio"));
             }
             wifi_instances.insert(id.clone(), slots[band] + if band == 1 { 4 } else { 0 });
+            if wlan_only && bound_wifi_ids.contains(id.as_str()) {
+                skipped_ssids.push(id.clone());
+                continue;
+            }
             let profile = format!("{device}__profile__{id}");
             let mut p = s.clone();
             p.options
@@ -829,82 +848,83 @@ pub(super) fn compile_view(view: &crate::config::View) -> Result<Config, String>
         }
         let mut network_ids = Vec::new();
         let mut bindings = Vec::new();
-        if fttr_core::adapters::is_hwtc_smartlink(d.get("provisioning_adapter"))
-            && all
+        if wlan_only {
+            if !skipped_networks.is_empty() || !skipped_ssids.is_empty() {
+                eprintln!(
+                    "[provisioning] {device}: HWTC SmartLink skipped unsupported WAN network(s) [{}] and VLAN-bound SSID(s) [{}]",
+                    skipped_networks.join(", "),
+                    skipped_ssids.join(", "),
+                );
+            }
+        } else {
+            for (id, s) in all
                 .iter()
-                .any(|(_, s)| s.kind == "network" && s.get("template") == template_id)
-        {
-            return Err(format!(
-                "{device}: HWTC SmartLink supports WLAN provisioning only; WAN networks are unsupported"
-            ));
-        }
-        for (id, s) in all
-            .iter()
-            .filter(|(_, s)| s.kind == "network" && s.get("template") == template_id)
-        {
-            let service = format!("{device}__service__{id}");
-            let configured = s.options.get("service_list").cloned().unwrap_or_default();
-            let labels = config::normalize_custom_vlan_service_list(&configured)?;
-            // Business classification is independent of the device's OMCI family.
-            let mut service_config = s.clone();
-            if service_config.get("type").is_empty() {
-                service_config.options.insert(
-                    "type".into(),
-                    vec![if labels.iter().any(|label| label == "INTERNET") {
-                        "internet".into()
-                    } else {
-                        "iptv".into()
-                    }],
-                );
-            }
-            emit(&mut expanded, "service", &service, &service_config);
-            let name = format!("{device}__network__{id}");
-            network_ids.push(name.clone());
-            let label = labels.join(",");
-            emit(
-                &mut expanded,
-                "device_service",
-                &name,
-                &section(
+                .filter(|(_, s)| s.kind == "network" && s.get("template") == template_id)
+            {
+                let service = format!("{device}__service__{id}");
+                let configured = s.options.get("service_list").cloned().unwrap_or_default();
+                let labels = config::normalize_custom_vlan_service_list(&configured)?;
+                // Business classification is independent of the device's OMCI family.
+                let mut service_config = s.clone();
+                if service_config.get("type").is_empty() {
+                    service_config.options.insert(
+                        "type".into(),
+                        vec![if labels.iter().any(|label| label == "INTERNET") {
+                            "internet".into()
+                        } else {
+                            "iptv".into()
+                        }],
+                    );
+                }
+                emit(&mut expanded, "service", &service, &service_config);
+                let name = format!("{device}__network__{id}");
+                network_ids.push(name.clone());
+                let label = labels.join(",");
+                emit(
+                    &mut expanded,
                     "device_service",
-                    &[
-                        ("device", device),
-                        ("service", &service),
-                        ("service_list", &label),
-                        (
-                            "enabled",
-                            if s.get("enabled").is_empty() {
-                                "1"
-                            } else {
-                                s.get("enabled")
-                            },
-                        ),
-                    ],
-                ),
-            );
-            if list(s, "tagged_port").next().is_some() {
-                return Err(format!("{id}: tagged LAN is not supported by this backend"));
-            }
-            let interfaces: Vec<String> = list(s, "ssid")
-                .map(|reference| {
-                    let id = resolve_wifi(&all, template_id, reference)?;
-                    Ok(format!(
-                        "ssid:{}:{}",
-                        if wifi_instances[id] <= 4 { 2 } else { 5 },
-                        (wifi_instances[id] - 1) % 4 + 1
-                    ))
-                })
-                .chain(list(s, "port").map(|p| Ok(format!("lan:{}", &p[3..]))))
-                .collect::<Result<_, String>>()?;
-            if !interfaces.is_empty() {
-                let binding = format!("{device}__binding__{id}");
-                bindings.push(binding.clone());
-                let mut b = section(
-                    "port_binding",
-                    &[("device", device), ("device_service", &name)],
+                    &name,
+                    &section(
+                        "device_service",
+                        &[
+                            ("device", device),
+                            ("service", &service),
+                            ("service_list", &label),
+                            (
+                                "enabled",
+                                if s.get("enabled").is_empty() {
+                                    "1"
+                                } else {
+                                    s.get("enabled")
+                                },
+                            ),
+                        ],
+                    ),
                 );
-                b.options.insert("interface".into(), interfaces);
-                emit(&mut expanded, "port_binding", &binding, &b);
+                if list(s, "tagged_port").next().is_some() {
+                    return Err(format!("{id}: tagged LAN is not supported by this backend"));
+                }
+                let interfaces: Vec<String> = list(s, "ssid")
+                    .map(|reference| {
+                        let id = resolve_wifi(&all, template_id, reference)?;
+                        Ok(format!(
+                            "ssid:{}:{}",
+                            if wifi_instances[id] <= 4 { 2 } else { 5 },
+                            (wifi_instances[id] - 1) % 4 + 1
+                        ))
+                    })
+                    .chain(list(s, "port").map(|p| Ok(format!("lan:{}", &p[3..]))))
+                    .collect::<Result<_, String>>()?;
+                if !interfaces.is_empty() {
+                    let binding = format!("{device}__binding__{id}");
+                    bindings.push(binding.clone());
+                    let mut b = section(
+                        "port_binding",
+                        &[("device", device), ("device_service", &name)],
+                    );
+                    b.options.insert("interface".into(), interfaces);
+                    emit(&mut expanded, "port_binding", &binding, &b);
+                }
             }
         }
         network_ids.extend(ids.into_iter().map(|id| format!("{device}__{id}")));
@@ -2136,9 +2156,16 @@ mod tests {
             .all(|i| i.kind == ItemKind::Ssid && i.wlan_intent.is_some()));
 
         let with_wan = format!(
-            "{wlan_only}\nconfig network 'wan'\n option template 't'\n option vlan '100'\n list service_list 'INTERNET'"
+            "{wlan_only}\nconfig network 'wan'\n option template 't'\n option vlan '100'\n list service_list 'INTERNET'\n list ssid 'w5'"
         );
-        assert!(compile(&with_wan).is_err());
+        let degraded = compile(&with_wan).unwrap();
+        let degraded_device = &degraded.devices[0];
+        assert_eq!(degraded_device.items.len(), 1);
+        assert_eq!(degraded_device.items[0].kind, ItemKind::Ssid);
+        assert_eq!(
+            degraded_device.items[0].wlan_intent.as_ref().unwrap().ssid,
+            "SmartLink2G"
+        );
         assert!(compile(&wlan_only.replace("hwtc-smartlink", "k155-smartlink")).is_err());
     }
 
