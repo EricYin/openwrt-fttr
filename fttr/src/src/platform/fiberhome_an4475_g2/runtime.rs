@@ -989,7 +989,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
             Ok(mut engine) => {
                 let ids: Vec<_> = engine.active_onus.iter().map(|onu| onu.onu_id).collect();
                 for id in ids {
-                    engine.mark_offline(id);
+                    engine.mark_offline(id, self.services.registration_identity(id).as_ref());
                 }
             }
             Err(error) => errors.push(error.to_string()),
@@ -2225,6 +2225,7 @@ async fn run_async(platform: PlatformContext) {
                         thread::sleep(delay);
                         Ok(())
                     })?;
+                    let alarm_at = Instant::now();
                     for (kind, phase, error) in &report.errors {
                         eprintln!("[-] FSL {kind:?} {phase}: {error}");
                     }
@@ -2285,7 +2286,7 @@ async fn run_async(platform: PlatformContext) {
                     }
 
                     let mut deactivated = Vec::new();
-                    for (onu_id, reason) in report.offline {
+                    for (onu_id, reason) in report.alarms.offline {
                         println!("[*] FSL offline alarm ({reason}) for ONU {onu_id} -> deactivating");
                         if session.retire_onu(onu_id) {
                             deactivated.push(onu_id);
@@ -2495,18 +2496,18 @@ async fn run_async(platform: PlatformContext) {
                     passwords.retain(|f| !newly_active.iter().any(|onu| onu.onu_id == f.onu_id));
                     let rx_drained = clean_poll
                         && report.ploams.len() + report.flagged_ploams < PLOAM_POLL_BUDGET;
-                    Ok((deactivated, newly_active, active, private_frames, passwords, clean_poll, rx_drained))
+                    Ok((deactivated, newly_active, active, private_frames, passwords, clean_poll, rx_drained, (alarm_at, report.alarms.optical_loss)))
                 });
 
                 match poll_result {
-                    Ok((deactivated, newly_active, active, private_frames, passwords, clean_poll, rx_drained)) => {
+                    Ok((deactivated, newly_active, active, private_frames, passwords, clean_poll, rx_drained, (alarm_at, optical_loss))) => {
                         poll_failures = if clean_poll { 0 } else { poll_failures + 1 };
                         #[cfg(not(feature = "device-hwtc"))]
                         let _ = (active, private_frames);
                         for &id in &deactivated {
                             forget_status_port(id);
                             if let Ok(mut engine) = pon_engine_loop.lock() {
-                                engine.mark_offline(id);
+                                engine.mark_offline(id, services.registration_identity(id).as_ref());
                             }
                             if let Ok(mut queues) = runtime_state().omci_rx.lock() {
                                 queues.remove(&id);
@@ -2515,6 +2516,15 @@ async fn run_async(platform: PlatformContext) {
                             if let Err(error) = super::vport::set_port_up(id, false) {
                                 eprintln!("[-] FSL ONU {id} VPORT withdrawal failed: {error}");
                                 runtime_state().revoke_failed.store(true, Ordering::Release);
+                            }
+                        }
+                        // Withdraw retired registrations before publishing alarms,
+                        // and publish before any replacement can enter O5.
+                        if !optical_loss.is_empty() {
+                            if let Ok(mut engine) = pon_engine_loop.lock() {
+                                for (id, loss) in optical_loss {
+                                    engine.observe_optical_loss(id, loss, alarm_at);
+                                }
                             }
                         }
                         for id in deactivated {

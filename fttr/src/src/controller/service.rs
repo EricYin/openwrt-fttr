@@ -176,6 +176,12 @@ impl Services {
             })
             .unwrap_or_default()
     }
+    pub(crate) fn registration_identity(&self, id: u8) -> Option<fttr_api::OnuIdentity> {
+        // An offline state may retain identity for a previous occupant.
+        self.tokens.get(&id)?;
+        self.states.lock().ok()?.get(&id)?.identity.clone()
+    }
+
     pub fn stop(&mut self, id: u8) {
         if let Some(token) = self.tokens.remove(&id) {
             token.store(true, Ordering::Release);

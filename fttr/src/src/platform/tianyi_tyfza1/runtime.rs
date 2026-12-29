@@ -1013,7 +1013,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
         if let Ok(mut engine) = self.engine.lock() {
             let ids: Vec<u8> = engine.active_onus.iter().map(|onu| onu.onu_id).collect();
             for id in ids {
-                engine.mark_offline(id);
+                engine.mark_offline(id, self.services.registration_identity(id).as_ref());
             }
         }
         if let Ok(hub) = runtime_state().omci.lock() {
@@ -1171,21 +1171,22 @@ fn poll_slots_once(
                 if let Ok(mut map) = runtime_state().live_slots.lock() {
                     map.insert(slot, live);
                 }
-                if let Ok(mut engine) = pon_engine.lock() {
-                    if let Ok(displaced) = engine.confirm_platform_onu_with_rate(
-                        slot,
-                        obs.vendor,
-                        obs.serial,
-                        obs.eqd,
-                        Some("GPON"),
-                        Some(1.244),
-                    ) {
-                        for old in displaced {
-                            if old != slot {
-                                retire_slot(old, pon_engine, services);
-                                *stale_hold_mask |= 1u16 << old;
-                            }
-                        }
+                let displaced = pon_engine.lock().ok().and_then(|mut engine| {
+                    engine
+                        .confirm_platform_onu_with_rate(
+                            slot,
+                            obs.vendor,
+                            obs.serial,
+                            obs.eqd,
+                            Some("GPON"),
+                            Some(1.244),
+                        )
+                        .ok()
+                });
+                for old in displaced.into_iter().flatten() {
+                    if old != slot {
+                        retire_slot(old, pon_engine, services);
+                        *stale_hold_mask |= 1u16 << old;
                     }
                 }
                 println!(
@@ -1225,6 +1226,7 @@ fn retire_slot(slot: u8, pon_engine: &Mutex<PonEngine>, services: &mut service::
     if let Ok(mut map) = runtime_state().live_slots.lock() {
         map.remove(&slot);
     }
+    let identity = services.registration_identity(slot);
     services.stop(slot);
     if let Ok(hub) = runtime_state().omci.lock() {
         if let Some(hub) = hub.as_ref() {
@@ -1233,7 +1235,7 @@ fn retire_slot(slot: u8, pon_engine: &Mutex<PonEngine>, services: &mut service::
     }
     let _ = vport::set_port_up(slot, false);
     if let Ok(mut engine) = pon_engine.lock() {
-        engine.mark_offline(slot);
+        engine.mark_offline(slot, identity.as_ref());
     }
     let _ = with_olt(|olt| olt.deactivate_slot_dba(slot));
     if let Ok(mut sample) = runtime_state().status.lock() {

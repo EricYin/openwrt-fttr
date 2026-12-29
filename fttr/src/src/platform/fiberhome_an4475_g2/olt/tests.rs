@@ -926,17 +926,29 @@ fn alarm_interrupts_respect_stock_losi_lofi_and_dying_gasp_thresholds() {
     assert_eq!(session.find_onu_by_sn(&sn).map(|o| o.onu_id), Some(0));
 
     // Stock LOSi threshold is >5 hits before deactivating.
-    session
-        .bus_mut()
-        .regs
-        .insert(GPON_LOSI_ALM, vec![1 << onu.onu_index, 0, 0, 0]);
+    session.bus_mut().regs.insert(
+        GPON_LOSI_ALM,
+        vec![(1 << onu.onu_index) | (1 << 15), 0, 0, 0],
+    );
     for _ in 0..5 {
-        assert!(session
-            .evaluate_alarm_interrupts(&[GponInterrupt::Losi], |_, err| panic!("{err}"))
-            .is_empty());
+        let report =
+            session.evaluate_alarm_interrupts(&[GponInterrupt::Losi], |_, err| panic!("{err}"));
+        assert!(report.offline.is_empty());
+        assert_eq!(
+            report.optical_loss,
+            BTreeMap::from([(
+                0,
+                OnuOpticalLoss {
+                    losi: true,
+                    lofi: false
+                }
+            )])
+        );
     }
     assert_eq!(
-        session.evaluate_alarm_interrupts(&[GponInterrupt::Losi], |_, err| panic!("{err}")),
+        session
+            .evaluate_alarm_interrupts(&[GponInterrupt::Losi], |_, err| panic!("{err}"))
+            .offline,
         vec![(0, "losi")]
     );
 
@@ -946,12 +958,24 @@ fn alarm_interrupts_respect_stock_losi_lofi_and_dying_gasp_thresholds() {
         .regs
         .insert(GPON_LOFI_ALM, vec![1 << onu.onu_index, 0, 0, 0]);
     for _ in 0..2 {
-        assert!(session
-            .evaluate_alarm_interrupts(&[GponInterrupt::Lofi], |_, err| panic!("{err}"))
-            .is_empty());
+        let report =
+            session.evaluate_alarm_interrupts(&[GponInterrupt::Lofi], |_, err| panic!("{err}"));
+        assert!(report.offline.is_empty());
+        assert_eq!(
+            report.optical_loss,
+            BTreeMap::from([(
+                0,
+                OnuOpticalLoss {
+                    losi: false,
+                    lofi: true
+                }
+            )])
+        );
     }
     assert_eq!(
-        session.evaluate_alarm_interrupts(&[GponInterrupt::Lofi], |_, err| panic!("{err}")),
+        session
+            .evaluate_alarm_interrupts(&[GponInterrupt::Lofi], |_, err| panic!("{err}"))
+            .offline,
         vec![(0, "lofi")]
     );
 
@@ -960,10 +984,10 @@ fn alarm_interrupts_respect_stock_losi_lofi_and_dying_gasp_thresholds() {
         .bus_mut()
         .regs
         .insert(GPON_DYING_GASP_ALM, vec![1 << onu.onu_index, 0, 0, 0]);
-    assert_eq!(
-        session.evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}")),
-        vec![(0, "dying_gasp")]
-    );
+    let report =
+        session.evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}"));
+    assert_eq!(report.offline, vec![(0, "dying_gasp")]);
+    assert!(report.optical_loss.is_empty());
 }
 
 fn active_onu(id: u8, sn: [u8; 8]) -> ManagedOnu {
@@ -993,7 +1017,9 @@ fn a_latched_dying_gasp_bit_fires_once_and_never_kills_a_reused_slot() {
         .regs
         .insert(GPON_DYING_GASP_ALM, vec![1, 0, 0, 0]);
     assert_eq!(
-        session.evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}")),
+        session
+            .evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}"))
+            .offline,
         vec![(0, "dying_gasp")]
     );
     session
@@ -1010,6 +1036,7 @@ fn a_latched_dying_gasp_bit_fires_once_and_never_kills_a_reused_slot() {
         assert!(
             session
                 .evaluate_alarm_interrupts(&[GponInterrupt::DyingGasp], |_, err| panic!("{err}"))
+                .offline
                 .is_empty(),
             "a stale latched bit must not deactivate the new occupant"
         );
@@ -1066,7 +1093,7 @@ fn receive_and_ack_failures_preserve_unrelated_frames_and_alarms() {
             (GponInterrupt::PloamRx, phase)
         );
         assert_eq!(report.omci_frames[0].payload, payload);
-        assert_eq!(report.offline, vec![(0, "dying_gasp")]);
+        assert_eq!(report.alarms.offline, vec![(0, "dying_gasp")]);
     }
 }
 

@@ -100,6 +100,10 @@ pub struct StatusReply {
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub downstream: Option<DownstreamStatus>,
     pub sub_gateways: Vec<crate::SubGatewayStatus>,
+    /// Recently retired O5 registrations, newest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub recent_offline_onus: Option<Vec<crate::RecentOfflineOnu>>,
     pub telemetry_gateways: Vec<crate::TelemetryGatewayInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]

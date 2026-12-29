@@ -37,6 +37,7 @@ use super::{
     upstream::{OmciFrame, PloamRecord, ReceiveError},
 };
 use crate::pon_engine::ploam::PloamFrame;
+use fttr_api::OnuOpticalLoss;
 use fttr_core::diagnostics::RegisterSpace;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -126,12 +127,18 @@ pub struct ManagedOnu {
 #[derive(Debug, Default)]
 pub struct OltPollReport {
     pub errors: Vec<(GponInterrupt, &'static str, io::Error)>,
-    pub offline: Vec<(u8, &'static str)>,
+    pub(super) alarms: AlarmReport,
     pub interrupts: Vec<GponInterrupt>,
     pub ploams: Vec<PloamRecord>,
     /// Records skipped for the same metadata flag as the stock dispatcher.
     pub flagged_ploams: usize,
     pub omci_frames: Vec<OmciFrame>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AlarmReport {
+    pub(super) offline: Vec<(u8, &'static str)>,
+    pub(super) optical_loss: BTreeMap<u8, OnuOpticalLoss>,
 }
 
 /// Timing and capability configuration for `FslOltSession`.
@@ -487,14 +494,14 @@ impl<B: Bus> FslOltSession<B> {
     /// - `Lofi`: >2 hits (`fslstack_gpon_lofi_direct_handler`)
     /// - `DyingGasp`: active ONU bit set (`fslstack_gpon_dying_gasp_direct_handler`)
     ///
-    /// Returns `(onu_id, reason)` pairs to deactivate; caller performs teardown so
-    /// platform-specific business GEM/T-CONT resources and host services are released.
-    pub fn evaluate_alarm_interrupts(
+    /// Reports matched optical alarms independently of the retirement threshold.
+    /// The caller performs teardown for the `(onu_id, reason)` pairs in `offline`.
+    fn evaluate_alarm_interrupts(
         &mut self,
         interrupts: &[GponInterrupt],
         mut on_read_error: impl FnMut(GponInterrupt, io::Error),
-    ) -> Vec<(u8, &'static str)> {
-        let mut offline = Vec::new();
+    ) -> AlarmReport {
+        let mut report = AlarmReport::default();
         let active: Vec<(u8, u16)> = self
             .onus
             .values()
@@ -523,9 +530,9 @@ impl<B: Bus> FslOltSession<B> {
             for &(onu_id, onu_index) in &active {
                 if alarm_bitmap_contains(&bitmap, onu_index)
                     && !alarm_bitmap_contains(&self.last_dying_gasp_bitmap, onu_index)
-                    && !offline.iter().any(|&(id, _)| id == onu_id)
+                    && !report.offline.iter().any(|&(id, _)| id == onu_id)
                 {
-                    offline.push((onu_id, "dying_gasp"));
+                    report.offline.push((onu_id, "dying_gasp"));
                 }
             }
             self.last_dying_gasp_bitmap = bitmap;
@@ -539,14 +546,15 @@ impl<B: Bus> FslOltSession<B> {
         if let Some(bitmap) = read(GponInterrupt::Losi, GPON_LOSI_ALM) {
             for &(onu_id, onu_index) in &active {
                 if alarm_bitmap_contains(&bitmap, onu_index) {
+                    report.optical_loss.entry(onu_id).or_default().losi = true;
                     let count = self.losi_counts.entry(onu_id).or_insert(0);
                     *count = count.saturating_add(1);
                     println!(
                         "[*] FSL alarm bitmap match: kind=losi onu={onu_id} index={onu_index} count={count} word0={:#010x}",
                         bitmap[0]
                     );
-                    if *count > 5 && !offline.iter().any(|&(id, _)| id == onu_id) {
-                        offline.push((onu_id, "losi"));
+                    if *count > 5 && !report.offline.iter().any(|&(id, _)| id == onu_id) {
+                        report.offline.push((onu_id, "losi"));
                     }
                 }
             }
@@ -554,19 +562,20 @@ impl<B: Bus> FslOltSession<B> {
         if let Some(bitmap) = read(GponInterrupt::Lofi, GPON_LOFI_ALM) {
             for &(onu_id, onu_index) in &active {
                 if alarm_bitmap_contains(&bitmap, onu_index) {
+                    report.optical_loss.entry(onu_id).or_default().lofi = true;
                     let count = self.lofi_counts.entry(onu_id).or_insert(0);
                     *count = count.saturating_add(1);
                     println!(
                         "[*] FSL alarm bitmap match: kind=lofi onu={onu_id} index={onu_index} count={count} word0={:#010x}",
                         bitmap[0]
                     );
-                    if *count > 2 && !offline.iter().any(|&(id, _)| id == onu_id) {
-                        offline.push((onu_id, "lofi"));
+                    if *count > 2 && !report.offline.iter().any(|&(id, _)| id == onu_id) {
+                        report.offline.push((onu_id, "lofi"));
                     }
                 }
             }
         }
-        offline
+        report
     }
 
     fn require_initialized(&self) -> io::Result<()> {
@@ -723,7 +732,7 @@ impl<B: Bus> FslOltSession<B> {
         })?;
         let mut report = OltPollReport {
             errors,
-            offline: Vec::new(),
+            alarms: AlarmReport::default(),
             interrupts,
             ploams: Vec::new(),
             flagged_ploams: 0,
@@ -784,7 +793,7 @@ impl<B: Bus> FslOltSession<B> {
             }
         }
 
-        report.offline = self.evaluate_alarm_interrupts(&report.interrupts, |kind, error| {
+        report.alarms = self.evaluate_alarm_interrupts(&report.interrupts, |kind, error| {
             report.errors.push((kind, "read bitmap", error));
         });
         Ok(report)

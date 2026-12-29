@@ -278,6 +278,8 @@ mod tests {
         assert!(types.contains("total_packets: number"));
         assert!(!types.contains("bigint"));
         assert!(types.contains("optical_transceiver: OpticalTransceiverStatus"));
+        assert!(types.contains("recent_offline_onus?: Array<RecentOfflineOnu>"));
+        assert!(types.contains("optical_loss_pending?: OnuOpticalLoss"));
         assert!(types.contains("devices: Array<DeviceSync>"));
         assert!(types.contains("report: MibReport"));
         assert!(!types.contains("Array<unknown>"));

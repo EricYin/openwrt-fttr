@@ -7,6 +7,7 @@
 #[cfg(any(feature = "platform-fiberhome-an4475-g2", test))]
 pub(crate) mod discovery;
 pub mod omci;
+mod onu_history;
 pub mod onu_id;
 pub mod ploam;
 
@@ -24,12 +25,111 @@ pub struct PonEngine {
     pub active_onus: Vec<GponOnu>,
     pub(crate) onu_pins: std::collections::BTreeMap<String, u8>,
     pub(crate) pin_error: Option<String>,
+    onu_history: onu_history::OnuHistory,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fttr_api::{OnuIdentity, OnuOpticalLoss};
+    use std::time::{Duration, Instant};
     const ONU_SLOTS: u8 = 16;
+
+    #[test]
+    fn offline_history_tracks_retired_o5_by_serial_across_reuse() {
+        let mut engine = test_engine();
+        let serial = [1; 4];
+        let peer = [2; 4];
+        let expected_sn = GponOnu::new(0, *b"TEST", serial).full_sn_str();
+        let discovered = engine.try_register_onu(*b"TEST", serial).unwrap();
+        engine.mark_offline(discovered.onu_id, None);
+        assert!(engine.recent_offline_onus(Instant::now()).is_empty());
+
+        engine
+            .confirm_platform_onu(0, *b"TEST", serial, 42)
+            .unwrap();
+        let before_retire = Instant::now();
+        engine.mark_offline(
+            0,
+            Some(&OnuIdentity {
+                equipment_id: Some("Test model".into()),
+                software_images: vec!["test-firmware".into()],
+                ..Default::default()
+            }),
+        );
+        let after_retire = Instant::now();
+        engine.confirm_platform_onu(0, *b"TEST", peer, 42).unwrap();
+        let observed_at = after_retire + Duration::from_secs(3);
+        let rows = engine.recent_offline_onus(observed_at);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].serial_number, expected_sn);
+        assert_eq!(rows[0].last_onu_id, 0);
+        assert!(
+            (3..=observed_at.duration_since(before_retire).as_secs() as u32)
+                .contains(&rows[0].offline_seconds)
+        );
+        assert_eq!(rows[0].model, "Test model");
+        assert_eq!(rows[0].firmware_version, "test-firmware");
+
+        engine
+            .confirm_platform_onu(1, *b"TEST", serial, 42)
+            .unwrap();
+        assert!(engine.recent_offline_onus(Instant::now()).is_empty());
+        engine.mark_offline(1, None);
+        let rows = engine.recent_offline_onus(Instant::now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].last_onu_id, 1);
+        assert_eq!(rows[0].model, "Test model");
+        assert!(engine
+            .recent_offline_onus(Instant::now() + Duration::from_secs(120))
+            .is_empty());
+    }
+
+    #[test]
+    fn optical_loss_expires_per_bit_and_does_not_follow_reused_slot() {
+        let mut engine = test_engine();
+        let now = Instant::now();
+        let losi = OnuOpticalLoss {
+            losi: true,
+            lofi: false,
+        };
+        let lofi = OnuOpticalLoss {
+            losi: false,
+            lofi: true,
+        };
+        let first = engine.try_register_onu(*b"TEST", [1; 4]).unwrap();
+        engine.observe_optical_loss(0, losi, now);
+        engine
+            .confirm_platform_onu(0, *b"TEST", first.serial_number, 42)
+            .unwrap();
+        assert_eq!(
+            engine.optical_loss_pending(now, &engine.active_onus[0]),
+            None
+        );
+
+        engine.observe_optical_loss(0, losi, now);
+        engine.observe_optical_loss(0, lofi, now + Duration::from_secs(1));
+        assert_eq!(
+            engine.optical_loss_pending(now + Duration::from_millis(2500), &engine.active_onus[0]),
+            Some(lofi)
+        );
+        assert_eq!(
+            engine.optical_loss_pending(now + Duration::from_secs(4), &engine.active_onus[0]),
+            None
+        );
+
+        // Replacing an O5 occupant directly must retire its identity and clear its alarm.
+        engine
+            .confirm_platform_onu(0, *b"TEST", [2; 4], 42)
+            .unwrap();
+        assert_eq!(
+            engine.optical_loss_pending(now, &engine.active_onus[0]),
+            None
+        );
+        let rows = engine.recent_offline_onus(Instant::now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].serial_number, first.full_sn_str());
+    }
 
     #[test]
     fn pins_reserve_offline_slots_and_survive_reordered_discovery_after_restart() {
@@ -55,7 +155,7 @@ mod tests {
                         .onu_id,
                     id
                 );
-                engine.mark_offline(id);
+                engine.mark_offline(id, None);
                 assert_eq!(
                     engine
                         .register_onu(*b"TEST", [0, 0, 0, serial])
@@ -102,7 +202,7 @@ mod tests {
             );
         }
         assert_eq!(engine.active_onus.len(), 16);
-        engine.mark_offline(15);
+        engine.mark_offline(15, None);
         assert!(engine.register_onu(*b"TEST", [0, 0, 0, 16]).is_none());
         assert_eq!(
             engine.register_onu(*b"TEST", [0, 0, 0, 15]).unwrap().onu_id,
@@ -164,7 +264,7 @@ mod tests {
         assert_eq!(RESOURCES.onu(72).unwrap().gem_id, 1201);
         assert!(RESOURCES.onu(0).is_err());
         assert!(!RESOURCES.owns_gem(0x100 + 72));
-        engine.mark_offline(72);
+        engine.mark_offline(72, None);
         assert_eq!(
             engine.register_onu(*b"TEST", [0, 0, 0, 1]).unwrap().onu_id,
             72
@@ -224,7 +324,7 @@ mod tests {
         let old = engine.register_onu(*b"TEST", [1, 2, 3, 4]).unwrap();
         engine.active_onus[0].state = OnuState::O5Operation;
         engine.active_onus[0].eq_delay = Some(248248);
-        engine.mark_offline(old.onu_id);
+        engine.mark_offline(old.onu_id, None);
         assert_eq!(engine.active_onus[0].state, OnuState::O1Initial);
         assert_eq!(engine.active_onus[0].eq_delay, None);
         let again = engine
@@ -271,6 +371,7 @@ impl PonEngine {
             active_onus: Vec::new(),
             onu_pins: Default::default(),
             pin_error: None,
+            onu_history: Default::default(),
         }
     }
 
@@ -337,19 +438,19 @@ impl PonEngine {
         if !self.resources.onu_ids.contains(&id) {
             return Err(format!("platform ONU-ID {id} is unavailable"));
         }
-        let displaced = self
-            .active_onus
-            .iter()
-            .filter(|onu| {
-                (onu.onu_id == id && (onu.vendor_id != vendor || onu.serial_number != sn))
-                    || (onu.onu_id != id && onu.vendor_id == vendor && onu.serial_number == sn)
-            })
-            .map(|onu| onu.onu_id)
-            .collect();
+        let now = std::time::Instant::now();
+        let mut displaced = Vec::new();
         self.active_onus.retain(|onu| {
-            !((onu.onu_id == id && (onu.vendor_id != vendor || onu.serial_number != sn))
-                || (onu.onu_id != id && onu.vendor_id == vendor && onu.serial_number == sn))
+            let same_serial = onu.vendor_id == vendor && onu.serial_number == sn;
+            if (onu.onu_id == id) != same_serial {
+                self.onu_history.remember_offline(now, onu, None);
+                displaced.push(onu.onu_id);
+                false
+            } else {
+                true
+            }
         });
+        self.onu_history.clear_loss(id);
         if !self.active_onus.iter().any(|onu| onu.onu_id == id) {
             self.active_onus.push(GponOnu::new(id, vendor, sn));
         }
@@ -433,13 +534,49 @@ impl PonEngine {
     }
 
     /// Forget activation evidence while retaining the serial-to-slot assignment.
-    pub fn mark_offline(&mut self, onu_id: u8) {
+    pub fn mark_offline(&mut self, onu_id: u8, identity: Option<&fttr_api::OnuIdentity>) {
         if let Some(onu) = self.active_onus.iter_mut().find(|o| o.onu_id == onu_id) {
+            self.onu_history
+                .remember_offline(std::time::Instant::now(), onu, identity);
             // Retain identity/slot only, never evidence from the previous activation.
             onu.state = OnuState::O1Initial;
             onu.eq_delay = None;
             onu.pon_mode = None;
             onu.upstream_phy_rate_gbps = None;
+        }
+    }
+
+    pub(crate) fn recent_offline_onus(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<fttr_api::RecentOfflineOnu> {
+        self.onu_history.recent_offline(now, &self.active_onus)
+    }
+
+    pub(crate) fn optical_loss_pending(
+        &self,
+        now: std::time::Instant,
+        onu: &GponOnu,
+    ) -> Option<fttr_api::OnuOpticalLoss> {
+        if onu.state != OnuState::O5Operation {
+            return None;
+        }
+        self.onu_history.pending_loss(now, onu.onu_id)
+    }
+
+    #[cfg(any(feature = "platform-fiberhome-an4475-g2", test))]
+    pub(crate) fn observe_optical_loss(
+        &mut self,
+        id: u8,
+        loss: fttr_api::OnuOpticalLoss,
+        at: std::time::Instant,
+    ) {
+        if self
+            .active_onus
+            .iter()
+            .any(|onu| onu.onu_id == id && onu.state == OnuState::O5Operation)
+        {
+            self.onu_history.observe_loss(at, id, loss);
         }
     }
 

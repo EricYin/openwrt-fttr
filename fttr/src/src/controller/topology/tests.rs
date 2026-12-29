@@ -66,6 +66,26 @@ fn readonly_source_sample_projection() {
     );
 }
 
+#[test]
+fn status_accepts_legacy_payload_and_preserves_onu_observations() {
+    let mut wire = serde_json::to_value(status(vec![onu("TEST00000001", 0)])).unwrap();
+    assert!(wire.get("recent_offline_onus").is_none());
+    assert!(wire["sub_gateways"][0]
+        .get("optical_loss_pending")
+        .is_none());
+    let legacy: StatusReply = serde_json::from_value(wire.clone()).unwrap();
+    assert!(legacy.recent_offline_onus.is_none());
+    assert!(legacy.sub_gateways[0].optical_loss_pending.is_none());
+
+    wire["recent_offline_onus"] = json!([{
+        "serial_number": "TEST00000002", "last_onu_id": 0, "vendor": "TEST",
+        "model": "test-onu", "firmware_version": "test-firmware", "offline_seconds": 12
+    }]);
+    wire["sub_gateways"][0]["optical_loss_pending"] = json!({"losi": true, "lofi": false});
+    let current: StatusReply = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(current).unwrap(), wire);
+}
+
 fn status(onus: Vec<SubGatewayStatus>) -> StatusReply {
     StatusReply {
         ubus: None,
@@ -81,6 +101,7 @@ fn status(onus: Vec<SubGatewayStatus>) -> StatusReply {
         switch_ports: Vec::new(),
         downstream: None,
         sub_gateways: onus,
+        recent_offline_onus: None,
         telemetry_gateways: Vec::new(),
         optical_transceiver: OpticalTransceiverStatus {
             calibration_sha256: None,
@@ -107,6 +128,7 @@ fn onu(sn: &str, id: u8) -> SubGatewayStatus {
         model: "test-onu".into(),
         serial_number: sn.into(),
         state: RegistrationState::O5Operation,
+        optical_loss_pending: None,
         pon_mode: None,
         upstream_phy_rate_gbps: None,
         business_status: BusinessStatus::default(),

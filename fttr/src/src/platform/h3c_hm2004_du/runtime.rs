@@ -49,8 +49,9 @@ fn retire_online(
 ) {
     if online.remove(&id).is_some() {
         slot_epochs().deactivate(id);
+        let identity = services.registration_identity(id);
         services.stop(id);
-        engine.lock().unwrap().mark_offline(id);
+        engine.lock().unwrap().mark_offline(id, identity.as_ref());
         let _ = super::vport::set_port_up(id, false);
         pending_cleanup.insert(id);
         println!("[-] ONU {id} left O5 ({reason}); independent cleanup scheduled");
@@ -83,9 +84,10 @@ impl RuntimeOptics<'_> {
         slot_epochs().clear_all();
         let mut errors = Vec::new();
         for &id in self.pending_cleanup.iter() {
+            let identity = self.services.registration_identity(id);
             self.services.stop(id);
             match self.engine.lock() {
-                Ok(mut engine) => engine.mark_offline(id),
+                Ok(mut engine) => engine.mark_offline(id, identity.as_ref()),
                 Err(error) => errors.push(error.to_string()),
             }
             if let Err(error) = lower_carrier(id) {
@@ -445,8 +447,9 @@ pub(crate) fn ipc_handler(
                 .and_then(|command| {
                     crate::controller::omci_mailbox::dispatch(command, &services, &stream)
                 });
-            let response =
-                result.unwrap_or_else(|error| serde_json::json!({"status": "error", "error": error.to_string()}));
+            let response = result.unwrap_or_else(
+                |error| serde_json::json!({"status": "error", "error": error.to_string()}),
+            );
             let _ = serde_json::to_writer(&mut stream, &response);
             let _ = stream.write_all(b"\n");
         } else if let Some(request) = line.strip_prefix("MIB ") {
@@ -1463,7 +1466,7 @@ async fn run_async(platform: PlatformContext) {
                 if let Some(session) = ranging.as_ref().filter(|s| s.expired(Instant::now())) {
                     let id = session.id;
                     println!("[-] ONU {id} activation expired (confirmed={}); revoke O5/EqD and re-register", session.confirmed);
-                    pon_engine_ploam.lock().unwrap().mark_offline(id);
+                    pon_engine_ploam.lock().unwrap().mark_offline(id, None);
                     if let Err(e) = super::vport::set_port_up(id, false) {
                         eprintln!("[-] ONU {id} port down: {e}");
                     }
