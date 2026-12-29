@@ -1,12 +1,16 @@
 use crate::provisioning::model::ConnectionRequest;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{header, Request, StatusCode};
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper::body::Incoming;
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper::{header, HeaderMap, Request, StatusCode, Uri};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::connect::HttpConnector;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
+use tower_service::Service;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -118,52 +122,85 @@ pub(super) async fn request_async(
     .unwrap_or(Outcome::TransportError)
 }
 
-type HttpClient = Client<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    Empty<Bytes>,
->;
+type Connector = HttpsConnector<HttpConnector>;
 
-fn client() -> &'static HttpClient {
-    static CLIENT: OnceLock<HttpClient> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+fn connector() -> &'static Connector {
+    static CONNECTOR: OnceLock<Connector> = OnceLock::new();
+    CONNECTOR.get_or_init(|| {
+        let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(Duration::from_secs(2)));
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
+        hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
             .enable_http1()
-            .wrap_connector(http);
-        Client::builder(TokioExecutor::new())
-            .http1_title_case_headers(true)
-            .http1_max_buf_size(16 * 1024)
-            .retry_canceled_requests(false)
-            // Some CPEs bind the digest nonce to the TCP connection that
-            // issued the 401 challenge. The challenge and the authenticated
-            // retry must therefore share one connection; keep a single idle
-            // connection per host so hyper reuses it. Without this, the
-            // unauthenticated and authenticated GETs land on different
-            // sockets and the second is rejected with 401.
-            .pool_max_idle_per_host(1)
-            .build(https)
+            .wrap_connector(http)
     })
 }
 
-async fn get(
+/// A single live HTTP/1 connection. Some CPEs bind the digest nonce to the TCP
+/// connection that issued the 401 challenge, so the authenticated retry is
+/// written to this socket whenever the CPE keeps it open.
+struct Connection {
+    sender: SendRequest<Empty<Bytes>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn connect(url: &str) -> Result<Connection, Outcome> {
+    let uri: Uri = url.parse().map_err(|_| Outcome::InvalidUrl)?;
+    let mut connector = connector().clone();
+    std::future::poll_fn(|cx| connector.poll_ready(cx))
+        .await
+        .map_err(|_| Outcome::TransportError)?;
+    let stream = connector
+        .call(uri)
+        .await
+        .map_err(|_| Outcome::TransportError)?;
+    let (sender, connection) = http1::Builder::new()
+        .title_case_headers(true)
+        .max_buf_size(16 * 1024)
+        .handshake::<_, Empty<Bytes>>(stream)
+        .await
+        .map_err(|_| Outcome::TransportError)?;
+    let task = crate::runtime::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(Connection { sender, task })
+}
+
+fn build_request(
     url: &str,
     authorization: Option<String>,
-) -> Result<(StatusCode, hyper::HeaderMap), Outcome> {
-    let mut request = Request::get(url);
+) -> Result<Request<Empty<Bytes>>, Outcome> {
+    let uri: Uri = url.parse().map_err(|_| Outcome::InvalidUrl)?;
+    let authority = uri.authority().ok_or(Outcome::InvalidUrl)?.as_str();
+    let target = uri.path_and_query().map_or_else(
+        || "/".to_owned(),
+        |path| {
+            let path = path.as_str();
+            if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            }
+        },
+    );
+    let mut request = Request::get(target.as_str()).header(header::HOST, authority);
     if let Some(value) = authorization {
         request = request.header(header::AUTHORIZATION, value);
     }
-    let request = request
-        .body(Empty::new())
-        .map_err(|_| Outcome::InvalidUrl)?;
-    let response = client()
-        .request(request)
-        .await
-        .map_err(|_| Outcome::TransportError)?;
+    request.body(Empty::new()).map_err(|_| Outcome::InvalidUrl)
+}
+
+async fn read_response(
+    response: hyper::Response<Incoming>,
+) -> Result<(StatusCode, HeaderMap), Outcome> {
     let (parts, body) = response.into_parts();
     if parts
         .headers
@@ -190,6 +227,48 @@ async fn get(
     Ok((parts.status, parts.headers))
 }
 
+async fn get(
+    connection: &mut Connection,
+    url: &str,
+    authorization: Option<String>,
+) -> Result<(StatusCode, HeaderMap), Outcome> {
+    let request = build_request(url, authorization)?;
+    let response = connection
+        .sender
+        .send_request(request)
+        .await
+        .map_err(|_| Outcome::TransportError)?;
+    read_response(response).await
+}
+
+async fn retry(
+    connection: &mut Connection,
+    url: &str,
+    authorization: String,
+) -> Result<(StatusCode, HeaderMap), Outcome> {
+    if connection.sender.ready().await.is_ok() {
+        let request = build_request(url, Some(authorization.clone()))?;
+        match connection.sender.try_send_request(request).await {
+            Ok(response) => return read_response(response).await,
+            Err(mut error) => {
+                // Only resend when the request never left our side; otherwise
+                // the CPE may already have processed the wake-up.
+                if error.take_message().is_none() {
+                    return Err(Outcome::TransportError);
+                }
+            }
+        }
+    }
+    let mut fresh = connect(url).await?;
+    let request = build_request(url, Some(authorization))?;
+    let response = fresh
+        .sender
+        .send_request(request)
+        .await
+        .map_err(|_| Outcome::TransportError)?;
+    read_response(response).await
+}
+
 async fn exchange(
     url: &str,
     path: &str,
@@ -199,7 +278,11 @@ async fn exchange(
     if !allowed(false) {
         return Outcome::Superseded;
     }
-    let (status, headers) = match get(url, None).await {
+    let mut connection = match connect(url).await {
+        Ok(connection) => connection,
+        Err(outcome) => return outcome,
+    };
+    let (status, headers) = match get(&mut connection, url, None).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -234,7 +317,7 @@ async fn exchange(
     if !allowed(true) {
         return Outcome::Superseded;
     }
-    match get(url, Some(authorization)).await {
+    match retry(&mut connection, url, authorization).await {
         Ok((status, _)) if matches!(status.as_u16(), 200 | 204) => Outcome::Accepted {
             http_status: status.as_u16(),
         },

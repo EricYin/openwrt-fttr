@@ -1132,6 +1132,7 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-io-timeout",
+ "tower-service",
  "zeroize",
 ]
 
