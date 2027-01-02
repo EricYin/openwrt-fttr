@@ -1,5 +1,5 @@
 pub(super) use super::super::redirect_net::lan::{
-    inspect_lan_context, origin_str, parse_mac_hex12, same_subnet, LanContext,
+    inspect_lan_context, parse_mac_hex12, same_subnet, LanContext,
 };
 use super::evidence::{Origin, ServerOrigins};
 

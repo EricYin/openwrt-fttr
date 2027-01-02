@@ -1,12 +1,13 @@
 use super::super::redirect_net::conntrack;
 use super::capture::{ensure_capture, stop_capture, CaptureControl, SynObservation};
 use super::evidence::{Lease, MqttSyn, Origin, Transactions};
-use super::lan::{
-    inspect_lan_context, origin_str, parse_mac_hex12, same_subnet, server_origins, LanContext,
-};
+use super::lan::{inspect_lan_context, parse_mac_hex12, same_subnet, server_origins, LanContext};
 use super::nft;
 use crate::provisioning::model::Device;
-use fttr_api::{DeviceMqttBridgeStatus, MqttBridgeRule, MqttBridgeStatus};
+use fttr_api::{
+    DeviceMqttBridgeStatus, LanOrigin, MqttBridgeDeviceMode, MqttBridgeDeviceState,
+    MqttBridgeGlobalState, MqttBridgeRule, MqttBridgeStatus,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -61,8 +62,8 @@ impl Default for Coordinator {
             rule_error: None,
             global: MqttBridgeStatus {
                 enabled: false,
-                state: "disabled".into(),
-                lan_origin: "unknown".into(),
+                state: MqttBridgeGlobalState::Disabled,
+                lan_origin: LanOrigin::Unknown,
                 ..Default::default()
             },
             devices: BTreeMap::new(),
@@ -225,11 +226,11 @@ pub(crate) fn configure(enabled: bool) {
             let res = cleanup_rules_and_conntrack(&mut c);
             for dev in c.devices.values_mut() {
                 dev.rule_installed = false;
-                dev.mode = "direct".into();
+                dev.mode = MqttBridgeDeviceMode::Direct;
                 dev.state = if res.is_err() {
-                    "cleanup_failed".into()
+                    MqttBridgeDeviceState::CleanupFailed
                 } else {
-                    "disabled".into()
+                    MqttBridgeDeviceState::Disabled
                 };
                 dev.reason = Some(
                     res.as_ref()
@@ -243,9 +244,9 @@ pub(crate) fn configure(enabled: bool) {
         c.global.active_rules = 0;
         c.global.rules.clear();
         c.global.state = if c.cleanup_error.is_some() {
-            "cleanup_failed".into()
+            MqttBridgeGlobalState::CleanupFailed
         } else {
-            "disabled".into()
+            MqttBridgeGlobalState::Disabled
         };
         c.global.error = c.cleanup_error.clone();
         c.global.reason = if c.cleanup_error.is_some() {
@@ -256,8 +257,8 @@ pub(crate) fn configure(enabled: bool) {
     } else {
         c.cleanup_error = None;
         c.global.enabled = true;
-        if c.global.state == "disabled" {
-            c.global.state = "waiting".into();
+        if c.global.state == MqttBridgeGlobalState::Disabled {
+            c.global.state = MqttBridgeGlobalState::Waiting;
             c.global.reason = Some("Waiting for evidence reconciliation".into());
         }
     }
@@ -340,11 +341,11 @@ pub(crate) fn tick(
         c.global = MqttBridgeStatus {
             enabled: false,
             state: if c.cleanup_error.is_some() {
-                "cleanup_failed".into()
+                MqttBridgeGlobalState::CleanupFailed
             } else {
-                "disabled".into()
+                MqttBridgeGlobalState::Disabled
             },
-            lan_origin: origin_str(lan.origin).into(),
+            lan_origin: lan.origin,
             broker_listen: c.broker_ip.map(|ip| format!("{ip}:1883")),
             upstream_gateway: lan.upstream_gateway.map(|ip| ip.to_string()),
             active_rules: 0,
@@ -358,14 +359,20 @@ pub(crate) fn tick(
         };
         c.devices
             .retain(|sn, _| configured_devices.iter().any(|d| &d.optical_sn == sn));
-        let global_state = c.global.state.clone();
+        let global_state = match c.global.state {
+            MqttBridgeGlobalState::Disabled => MqttBridgeDeviceState::Disabled,
+            MqttBridgeGlobalState::CleanupFailed => MqttBridgeDeviceState::CleanupFailed,
+            MqttBridgeGlobalState::Waiting => MqttBridgeDeviceState::Waiting,
+            MqttBridgeGlobalState::Active => MqttBridgeDeviceState::Active,
+            MqttBridgeGlobalState::Error => MqttBridgeDeviceState::Error,
+        };
         for d in configured_devices {
             c.devices.insert(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
-                    state: global_state.clone(),
-                    address_origin: origin_str(lan.origin).into(),
-                    mode: "direct".into(),
+                    state: global_state,
+                    address_origin: lan.origin,
+                    mode: MqttBridgeDeviceMode::Direct,
                     rule_installed: false,
                     telemetry_verified: false,
                     reason: Some("Bridge MQTT redirect is disabled".into()),
@@ -384,9 +391,9 @@ pub(crate) fn tick(
             next_devices.insert(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
-                    state: "not_applicable".into(),
-                    address_origin: "unknown".into(),
-                    mode: "direct".into(),
+                    state: MqttBridgeDeviceState::NotApplicable,
+                    address_origin: LanOrigin::Unknown,
+                    mode: MqttBridgeDeviceMode::Direct,
                     reason: Some("Device does not use HL202 MQTT".into()),
                     ..Default::default()
                 },
@@ -405,9 +412,9 @@ pub(crate) fn tick(
             next_devices.insert(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
-                    state: "waiting_optical".into(),
-                    address_origin: "unknown".into(),
-                    mode: "direct".into(),
+                    state: MqttBridgeDeviceState::WaitingOptical,
+                    address_origin: LanOrigin::Unknown,
+                    mode: MqttBridgeDeviceMode::Direct,
                     reason: Some(if matching_onus.is_empty() {
                         "Waiting for ONU to reach O5".into()
                     } else {
@@ -469,9 +476,9 @@ pub(crate) fn tick(
                 next_devices.insert(
                     d.optical_sn.clone(),
                     DeviceMqttBridgeStatus {
-                        state: "trial_cooldown".into(),
-                        address_origin: origin_str(lan.origin).into(),
-                        mode: "direct".into(),
+                        state: MqttBridgeDeviceState::TrialCooldown,
+                        address_origin: lan.origin,
+                        mode: MqttBridgeDeviceMode::Direct,
                         interface: Some(iface.clone()),
                         client_mac: Some(nft::format_mac(mac)),
                         client_ip: Some(syn.source.to_string()),
@@ -487,9 +494,9 @@ pub(crate) fn tick(
                 next_devices.insert(
                     d.optical_sn.clone(),
                     DeviceMqttBridgeStatus {
-                        state: "waiting_identity".into(),
-                        address_origin: origin_str(lan.origin).into(),
-                        mode: "direct".into(),
+                        state: MqttBridgeDeviceState::WaitingIdentity,
+                        address_origin: lan.origin,
+                        mode: MqttBridgeDeviceMode::Direct,
                         interface: Some(iface.clone()),
                         telemetry_verified,
                         mqtt_last_seen: last_seen,
@@ -577,9 +584,9 @@ pub(crate) fn tick(
             next_devices.insert(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
-                    state: "local_nat".into(),
-                    address_origin: "local".into(),
-                    mode: "direct".into(),
+                    state: MqttBridgeDeviceState::LocalNat,
+                    address_origin: LanOrigin::Local,
+                    mode: MqttBridgeDeviceMode::Direct,
                     rule_installed: false,
                     telemetry_verified,
                     interface: Some(iface.clone()),
@@ -601,9 +608,9 @@ pub(crate) fn tick(
             next_devices.insert(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
-                    state: "waiting_evidence".into(),
-                    address_origin: origin_str(address_origin).into(),
-                    mode: "direct".into(),
+                    state: MqttBridgeDeviceState::WaitingEvidence,
+                    address_origin,
+                    mode: MqttBridgeDeviceMode::Direct,
                     rule_installed: false,
                     telemetry_verified,
                     interface: Some(iface.clone()),
@@ -626,9 +633,9 @@ pub(crate) fn tick(
             next_devices.insert(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
-                    state: "waiting_broker".into(),
-                    address_origin: "upstream".into(),
-                    mode: "direct".into(),
+                    state: MqttBridgeDeviceState::WaitingBroker,
+                    address_origin: LanOrigin::Upstream,
+                    mode: MqttBridgeDeviceMode::Direct,
                     rule_installed: false,
                     telemetry_verified,
                     interface: Some(iface.clone()),
@@ -650,13 +657,12 @@ pub(crate) fn tick(
                 d.optical_sn.clone(),
                 DeviceMqttBridgeStatus {
                     state: if telemetry_verified {
-                        "direct_verified"
+                        MqttBridgeDeviceState::DirectVerified
                     } else {
-                        "direct"
-                    }
-                    .into(),
-                    address_origin: "upstream".into(),
-                    mode: "direct".into(),
+                        MqttBridgeDeviceState::Direct
+                    },
+                    address_origin: LanOrigin::Upstream,
+                    mode: MqttBridgeDeviceMode::Direct,
                     rule_installed: false,
                     telemetry_verified,
                     interface: Some(iface.clone()),
@@ -699,14 +705,14 @@ pub(crate) fn tick(
             d.optical_sn.clone(),
             DeviceMqttBridgeStatus {
                 state: if is_trial {
-                    "trial".into()
+                    MqttBridgeDeviceState::Trial
                 } else if telemetry_verified {
-                    "verified".into()
+                    MqttBridgeDeviceState::Verified
                 } else {
-                    "redirected".into()
+                    MqttBridgeDeviceState::Redirected
                 },
-                address_origin: "upstream".into(),
-                mode: "redirected".into(),
+                address_origin: LanOrigin::Upstream,
+                mode: MqttBridgeDeviceMode::Redirected,
                 rule_installed: true,
                 telemetry_verified,
                 interface: Some(iface.clone()),
@@ -779,7 +785,7 @@ pub(crate) fn tick(
                     for dev in next_devices.values_mut() {
                         if dev.rule_installed {
                             dev.rule_installed = false;
-                            dev.state = "error".into();
+                            dev.state = MqttBridgeDeviceState::Error;
                             dev.reason = c.rule_error.clone();
                         }
                     }
@@ -798,13 +804,13 @@ pub(crate) fn tick(
     c.global = MqttBridgeStatus {
         enabled: true,
         state: if c.rule_error.is_some() || c.cleanup_error.is_some() {
-            "error".into()
+            MqttBridgeGlobalState::Error
         } else if active_count > 0 {
-            "active".into()
+            MqttBridgeGlobalState::Active
         } else {
-            "waiting".into()
+            MqttBridgeGlobalState::Waiting
         },
-        lan_origin: origin_str(lan.origin).into(),
+        lan_origin: lan.origin,
         broker_listen: c.broker_ip.map(|ip| format!("{ip}:1883")),
         upstream_gateway: lan.upstream_gateway.map(|ip| ip.to_string()),
         active_rules: active_count,
@@ -992,7 +998,7 @@ fn build_global_rules(
                 bridge_mac,
                 device,
                 optical_sn,
-                state: status.map(|s| s.state.clone()),
+                state: status.map(|s| s.state),
                 binding_source: status.and_then(|s| s.binding_source.clone()),
                 evidence_source: status.and_then(|s| s.evidence_source.clone()),
                 bridge_rule: rule.bridge_rule_expr(),
@@ -1028,8 +1034,8 @@ mod tests {
     fn default_coordinator_view_is_disabled_and_unknown() {
         let c = Coordinator::default();
         assert!(!c.global.enabled);
-        assert_eq!(c.global.state, "disabled");
-        assert_eq!(c.global.lan_origin, "unknown");
+        assert_eq!(c.global.state, MqttBridgeGlobalState::Disabled);
+        assert_eq!(c.global.lan_origin, LanOrigin::Unknown);
     }
 
     #[test]
@@ -1082,9 +1088,9 @@ mod tests {
         devices.insert(
             "H3CT00000001".into(),
             DeviceMqttBridgeStatus {
-                state: "verified".into(),
-                address_origin: "upstream".into(),
-                mode: "redirected".into(),
+                state: MqttBridgeDeviceState::Verified,
+                address_origin: LanOrigin::Upstream,
+                mode: MqttBridgeDeviceMode::Redirected,
                 rule_installed: true,
                 telemetry_verified: true,
                 interface: Some("fttr127".into()),
@@ -1117,7 +1123,7 @@ mod tests {
         let r = &rules[0];
         assert_eq!(r.device.as_deref(), Some("onu_hl202"));
         assert_eq!(r.optical_sn.as_deref(), Some("H3CT00000001"));
-        assert_eq!(r.state.as_deref(), Some("verified"));
+        assert_eq!(r.state, Some(MqttBridgeDeviceState::Verified));
         assert_eq!(r.binding_source.as_deref(), Some("verified_report"));
         assert_eq!(r.evidence_source.as_deref(), Some("dhcp_ack"));
         assert_eq!(r.bridge_mac, "02:00:00:00:00:02");

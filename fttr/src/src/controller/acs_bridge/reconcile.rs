@@ -1,18 +1,18 @@
 use super::super::redirect_net::{
     conntrack,
-    lan::{
-        inspect_lan_context, origin_str, parse_mac_hex12, read_subnet_leases, same_subnet,
-        LanContext,
-    },
+    lan::{inspect_lan_context, parse_mac_hex12, read_subnet_leases, same_subnet, LanContext},
     nft as net_nft,
 };
 use super::nft;
 use crate::acs::PathPolicy;
 use crate::provisioning::management_network::Desired;
 use crate::provisioning::model::{
-    resolve_configured_device, AcsBridgeConfig, AcsPathMatch, AcsRedirectRuleConfig, Device,
+    resolve_configured_device, AcsBridgeConfig, AcsPathMatch, AcsRedirectRuleConfig,
+    AcsRedirectScope, Device,
 };
-use fttr_api::{AcsBridgeRule, AcsBridgeStatus};
+use fttr_api::{
+    AcsBridgeRule, AcsBridgeState, AcsBridgeStatus, AcsPathMode, AcsRuleScope, LanOrigin,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -59,9 +59,9 @@ impl Default for Coordinator {
             status: AcsBridgeStatus {
                 enabled: false,
                 management_gateway: false,
-                state: "disabled".into(),
-                lan_origin: "unknown".into(),
-                path_mode: "none".into(),
+                state: AcsBridgeState::Disabled,
+                lan_origin: LanOrigin::Unknown,
+                path_mode: AcsPathMode::None,
                 ..Default::default()
             },
         }
@@ -108,7 +108,7 @@ fn matcher_key(m: &conntrack::FlowMatcher) -> MatcherKey {
 fn build_listener_path_policy(
     rules: &[&AcsRedirectRuleConfig],
     primary_path: &str,
-) -> (PathPolicy, String, Vec<String>) {
+) -> (PathPolicy, AcsPathMode, Vec<String>) {
     let mut allow_any = false;
     let mut has_exact = false;
     let mut exact_extra = BTreeSet::new();
@@ -129,11 +129,11 @@ fn build_listener_path_policy(
     }
 
     let mode = if allow_any {
-        "wildcard".to_owned()
+        AcsPathMode::Wildcard
     } else if has_exact {
-        "exact".to_owned()
+        AcsPathMode::Exact
     } else {
-        "none".to_owned()
+        AcsPathMode::None
     };
 
     let mut accepted_paths = Vec::new();
@@ -356,8 +356,8 @@ fn build_plan(
     for rule in &config.rules {
         let target_label = nft::target_expr(rule.target_ip, rule.target_prefix);
         let (path_val, rule_path_mode) = match &rule.path {
-            AcsPathMatch::Wildcard => (None, "wildcard".to_owned()),
-            AcsPathMatch::Exact(p) => (Some(p.clone()), "exact".to_owned()),
+            AcsPathMatch::Wildcard => (None, AcsPathMode::Wildcard),
+            AcsPathMatch::Exact(p) => (Some(p.clone()), AcsPathMode::Exact),
         };
 
         let resolved_dev = rule
@@ -368,7 +368,11 @@ fn build_plan(
         let mut view = AcsBridgeRule {
             id: rule.id.clone(),
             name: rule.name.clone(),
-            scope: rule.scope.as_str().into(),
+            scope: match rule.scope {
+                AcsRedirectScope::Lan => AcsRuleScope::Lan,
+                AcsRedirectScope::Management => AcsRuleScope::Management,
+                AcsRedirectScope::Both => AcsRuleScope::Both,
+            },
             target_ip: target_label,
             target_port: rule.target_port,
             path: path_val,
@@ -382,9 +386,9 @@ fn build_plan(
             bridge_rules: Vec::new(),
             ip_rules: Vec::new(),
             state: if !config.enabled || !rule.enabled {
-                "disabled".into()
+                AcsBridgeState::Disabled
             } else {
-                "waiting".into()
+                AcsBridgeState::Waiting
             },
             reason: (!rule.enabled).then(|| "Rule is disabled".into()),
         };
@@ -558,7 +562,7 @@ fn build_plan(
 
         if !acs_targets.is_empty() {
             view.acs_target = Some(acs_targets.join(", "));
-            view.state = "active".into();
+            view.state = AcsBridgeState::Active;
             if !reasons.is_empty() {
                 view.reason = Some(reasons.join("; "));
             }
@@ -568,9 +572,9 @@ fn build_plan(
                     .as_deref()
                     .is_some_and(|e| e.starts_with("unknown") || e.starts_with("ambiguous"))
             {
-                "error".into()
+                AcsBridgeState::Error
             } else {
-                "waiting".into()
+                AcsBridgeState::Waiting
             };
             if !reasons.is_empty() {
                 view.reason = Some(reasons.join("; "));
@@ -601,7 +605,7 @@ struct FinalizedState {
     views: Vec<AcsBridgeRule>,
     mgmt_policy: PathPolicy,
     lan_policy: PathPolicy,
-    path_mode: String,
+    path_mode: AcsPathMode,
     accepted_paths: Vec<String>,
     active_rules: u32,
 }
@@ -623,7 +627,7 @@ fn finalize_from_applied(
 
     for planned in &plan.rules {
         let mut view = planned.view.clone();
-        if view.state == "active" {
+        if view.state == AcsBridgeState::Active {
             let lan_wanted =
                 !planned.lan_bridge_rules.is_empty() || !planned.lan_ip_rules.is_empty();
             let lan_installed = lan_wanted
@@ -654,7 +658,7 @@ fn finalize_from_applied(
             }
 
             if !lan_installed && !mgmt_installed {
-                view.state = "error".into();
+                view.state = AcsBridgeState::Error;
                 if let Some(err) = rule_error {
                     view.reason = Some(err.to_owned());
                 } else if view.reason.is_none() {
@@ -680,7 +684,10 @@ fn finalize_from_applied(
     for p in mgmt_paths.into_iter().chain(lan_paths) {
         combined_paths.insert(p);
     }
-    let active_rules = views.iter().filter(|r| r.state == "active").count() as u32;
+    let active_rules = views
+        .iter()
+        .filter(|r| r.state == AcsBridgeState::Active)
+        .count() as u32;
 
     FinalizedState {
         views,
@@ -803,18 +810,18 @@ pub(crate) fn configure(config: &AcsBridgeConfig) {
                 c.status = AcsBridgeStatus {
                     enabled: false,
                     management_gateway: config.management_gateway,
-                    state: "disabled".into(),
-                    lan_origin: origin_str(c.lan.origin).into(),
-                    path_mode: "none".into(),
+                    state: AcsBridgeState::Disabled,
+                    lan_origin: c.lan.origin,
+                    path_mode: AcsPathMode::None,
                     ..Default::default()
                 };
             }
             Err(err) => {
                 c.status.enabled = false;
                 c.status.management_gateway = config.management_gateway;
-                c.status.state = "error".into();
+                c.status.state = AcsBridgeState::Error;
                 c.status.error = Some(err);
-                c.status.path_mode = "none".into();
+                c.status.path_mode = AcsPathMode::None;
                 c.status.accepted_paths.clear();
             }
         }
@@ -839,12 +846,12 @@ pub(crate) fn shutdown() {
         conntrack::cleanup_redirected_flows,
     ) {
         Ok(()) => {
-            c.status.state = "disabled".into();
+            c.status.state = AcsBridgeState::Disabled;
             c.status.active_rules = 0;
             c.status.error = None;
         }
         Err(err) => {
-            c.status.state = "error".into();
+            c.status.state = AcsBridgeState::Error;
             c.status.error = Some(err);
         }
     }
@@ -875,13 +882,13 @@ pub(crate) fn tick(
                     Ok(()) => {
                         c.rule_error = None;
                         c.listener_error = None;
-                        c.status.state = "disabled".into();
+                        c.status.state = AcsBridgeState::Disabled;
                         c.status.active_rules = 0;
                         c.status.error = None;
                         c.status.rules.clear();
                     }
                     Err(err) => {
-                        c.status.state = "error".into();
+                        c.status.state = AcsBridgeState::Error;
                         c.status.error = Some(err);
                     }
                 }
@@ -1061,13 +1068,13 @@ pub(crate) fn tick(
 
     let combined_error = listener_error.or(rule_error).or(cleanup_error);
     let state = if combined_error.is_some() {
-        "error"
+        AcsBridgeState::Error
     } else if finalized.active_rules > 0 {
-        "active"
+        AcsBridgeState::Active
     } else {
-        "waiting"
+        AcsBridgeState::Waiting
     };
-    let reason = if state == "waiting" {
+    let reason = if state == AcsBridgeState::Waiting {
         if config.rules.is_empty() {
             Some("No ACS redirect rules configured".into())
         } else if config.rules.iter().all(|r| !r.enabled) {
@@ -1082,8 +1089,8 @@ pub(crate) fn tick(
     c.status = AcsBridgeStatus {
         enabled: true,
         management_gateway: config.management_gateway,
-        state: state.into(),
-        lan_origin: origin_str(lan.origin).into(),
+        state,
+        lan_origin: lan.origin,
         lan_listen,
         management_listen: plan
             .mgmt_target_addr
@@ -1197,7 +1204,7 @@ mod tests {
             &Default::default(),
             None,
         );
-        assert_eq!(unattributed.rules[0].view.state, "waiting");
+        assert_eq!(unattributed.rules[0].view.state, AcsBridgeState::Waiting);
         assert!(unattributed.ip_rules.is_empty());
         assert!(unattributed.desired_matchers.is_empty());
 
@@ -1220,7 +1227,7 @@ mod tests {
             &Default::default(),
             None,
         );
-        assert_eq!(attributed.rules[0].view.state, "active");
+        assert_eq!(attributed.rules[0].view.state, AcsBridgeState::Active);
         assert_eq!(attributed.rules[0].view.device.as_deref(), Some("onu1"));
         assert!(attributed.ip_rules[0].contains("ip saddr 192.0.2.101"));
         assert!(!attributed.ip_rules[0].contains("192.0.2.102"));
@@ -1302,7 +1309,10 @@ mod tests {
         // When nft apply failed (no rules applied), active_rules is 0 and views report "error", NOT "active".
         let failed = finalize_from_applied(&plan, &[], &[], Ok((false, false)), Some("nft failed"));
         assert_eq!(failed.active_rules, 0);
-        assert!(failed.views.iter().all(|v| v.state == "error"));
+        assert!(failed
+            .views
+            .iter()
+            .all(|v| v.state == AcsBridgeState::Error));
         assert!(!failed.lan_policy.allow_any);
         assert!(failed.mgmt_policy.extra_paths.is_empty());
     }

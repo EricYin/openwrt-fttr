@@ -326,13 +326,34 @@ pub struct BackendStatus {
     pub available: Vec<String>,
     pub reason: String,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CwmpCapabilitySupport {
+    Supported,
+    Unverified,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CwmpContractState {
+    Pending,
+    Names,
+    Values,
+    Retrying,
+    Resolved,
+    Blocked,
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
 pub struct CwmpCapabilities {
-    pub wan: String,
-    pub wlan: String,
-    pub binding: String,
+    pub wan: CwmpCapabilitySupport,
+    pub wlan: CwmpCapabilitySupport,
+    pub binding: CwmpCapabilitySupport,
     /// Encryption modes the resolved contract has verified, in offer order.
     #[serde(default)]
     pub wlan_modes: Vec<String>,
@@ -341,7 +362,7 @@ pub struct CwmpCapabilities {
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 #[derive(Debug, Clone)]
 pub struct CwmpContract {
-    pub state: String,
+    pub state: CwmpContractState,
     pub requested: String,
     pub contract: Option<String>,
     pub reason: String,
@@ -572,10 +593,10 @@ pub struct ProvisioningStatus {
     pub verified_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
-    pub publication_state: Option<String>,
+    pub publication_state: Option<PublicationState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
-    pub remote_execution_state: Option<String>,
+    pub remote_execution_state: Option<RemoteExecutionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
     pub write_attempted: Option<bool>,
@@ -685,16 +706,32 @@ pub struct ManagementNetwork {
     pub previous: Option<NetworkConfig>,
     pub plan: Vec<NetworkPlan>,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OmciManagementState {
+    #[default]
+    NotVerified,
+    Disabled,
+    Pending,
+    Verified,
+    AssociationVerified,
+    Failed,
+    Error,
+    Blocked,
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct OmciManagement {
     pub desired: Option<ManagementDesired>,
-    pub state: String,
+    pub state: OmciManagementState,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct DeviceOmciManagement {
-    pub state: String,
+    pub state: OmciManagementState,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
@@ -817,7 +854,7 @@ pub struct MqttBridgeRule {
     pub optical_sn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
-    pub state: Option<String>,
+    pub state: Option<MqttBridgeDeviceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub binding_source: Option<String>,
@@ -828,12 +865,131 @@ pub struct MqttBridgeRule {
     pub ip_rule: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum LanOrigin {
+    Local,
+    Upstream,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AcsPathMode {
+    #[default]
+    None,
+    Exact,
+    Wildcard,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AcsRuleScope {
+    #[default]
+    Lan,
+    Management,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationState {
+    NotEnqueued,
+    Enqueued,
+    FlushConfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteExecutionState {
+    Running,
+    Finished,
+    Rebooted,
+    Aborted,
+    Missing,
+    Unknown,
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum MqttBridgeGlobalState {
+    #[default]
+    Disabled,
+    CleanupFailed,
+    Waiting,
+    Active,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum MqttBridgeDeviceState {
+    #[default]
+    Disabled,
+    CleanupFailed,
+    Waiting,
+    Active,
+    Error,
+    NotApplicable,
+    WaitingOptical,
+    TrialCooldown,
+    WaitingIdentity,
+    LocalNat,
+    WaitingEvidence,
+    WaitingBroker,
+    Direct,
+    DirectVerified,
+    Trial,
+    Verified,
+    Redirected,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum MqttBridgeDeviceMode {
+    #[default]
+    Direct,
+    Redirected,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AcsBridgeState {
+    #[default]
+    Disabled,
+    Waiting,
+    Active,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SmartLinkGlobalState {
+    #[default]
+    Disabled,
+    WaitingInterface,
+    Listening,
+    Error,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct MqttBridgeStatus {
     pub enabled: bool,
-    pub state: String,
-    pub lan_origin: String,
+    pub state: MqttBridgeGlobalState,
+    pub lan_origin: LanOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub broker_listen: Option<String>,
@@ -858,13 +1014,13 @@ pub struct AcsBridgeRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub name: Option<String>,
-    pub scope: String,
+    pub scope: AcsRuleScope,
     pub target_ip: String,
     pub target_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub path: Option<String>,
-    pub path_mode: String,
+    pub path_mode: AcsPathMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub device: Option<String>,
@@ -880,7 +1036,7 @@ pub struct AcsBridgeRule {
     pub bridge_rules: Vec<String>,
     #[serde(default)]
     pub ip_rules: Vec<String>,
-    pub state: String,
+    pub state: AcsBridgeState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub reason: Option<String>,
@@ -891,15 +1047,15 @@ pub struct AcsBridgeRule {
 pub struct AcsBridgeStatus {
     pub enabled: bool,
     pub management_gateway: bool,
-    pub state: String,
-    pub lan_origin: String,
+    pub state: AcsBridgeState,
+    pub lan_origin: LanOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub lan_listen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional = nullable))]
     pub management_listen: Option<String>,
-    pub path_mode: String,
+    pub path_mode: AcsPathMode,
     #[serde(default)]
     pub accepted_paths: Vec<String>,
     pub active_rules: u32,
@@ -916,9 +1072,9 @@ pub struct AcsBridgeStatus {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct DeviceMqttBridgeStatus {
-    pub state: String,
-    pub address_origin: String,
-    pub mode: String,
+    pub state: MqttBridgeDeviceState,
+    pub address_origin: LanOrigin,
+    pub mode: MqttBridgeDeviceMode,
     pub rule_installed: bool,
     pub telemetry_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -954,7 +1110,7 @@ pub struct DeviceMqttBridgeStatus {
 #[cfg_attr(feature = "codegen", derive(ts_rs::TS))]
 pub struct SmartLinkStatus {
     pub enabled: bool,
-    pub state: String,
+    pub state: SmartLinkGlobalState,
     pub port: u16,
     pub capability: String,
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
@@ -1352,10 +1508,10 @@ pub enum BackendTelemetry {
     Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional = nullable))]
-        publication_state: Option<String>,
+        publication_state: Option<PublicationState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional = nullable))]
-        remote_execution_state: Option<String>,
+        remote_execution_state: Option<RemoteExecutionState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional = nullable))]
         write_attempted: Option<bool>,

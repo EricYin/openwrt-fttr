@@ -1,12 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LanOrigin {
-    Local,
-    Upstream,
-    Unknown,
-}
+pub(crate) use fttr_api::LanOrigin;
 
 #[derive(Clone)]
 pub(crate) struct LanContext {
@@ -36,14 +31,6 @@ impl Default for LanContext {
             local_lease_ips: BTreeSet::new(),
             reason: Some("LAN state not yet inspected".into()),
         }
-    }
-}
-
-pub(crate) fn origin_str(origin: LanOrigin) -> &'static str {
-    match origin {
-        LanOrigin::Local => "local",
-        LanOrigin::Upstream => "upstream",
-        LanOrigin::Unknown => "unknown",
     }
 }
 

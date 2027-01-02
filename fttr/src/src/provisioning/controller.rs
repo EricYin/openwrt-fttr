@@ -1229,11 +1229,10 @@ impl Controller {
                 let v = op_view.as_ref();
                 BackendTelemetry::Command {
                     publication_state: v
-                        .and_then(|v| v["publication_state"].as_str())
-                        .map(str::to_owned),
-                    remote_execution_state: v
-                        .and_then(|v| v["remote_execution_state"].as_str())
-                        .map(str::to_owned),
+                        .and_then(|v| serde_json::from_value(v["publication_state"].clone()).ok()),
+                    remote_execution_state: v.and_then(|v| {
+                        serde_json::from_value(v["remote_execution_state"].clone()).ok()
+                    }),
                     write_attempted: v.and_then(|v| v["write_attempted"].as_bool()),
                     terminal_received: v.and_then(|v| v["terminal_received"].as_bool()),
                     write_verified: v.and_then(|v| v["write_verified"].as_bool()),
