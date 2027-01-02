@@ -2,7 +2,7 @@
 
 use super::{
     state::{ExpectedSlotState, Ownership, PendingTransaction},
-    verify::WlanInventory,
+    verify::{SlotInventory, WlanInventory},
 };
 use crate::{
     domain::WifiSecurity,
@@ -96,13 +96,13 @@ fn map_wlan_index(intent: &WlanIntent) -> Result<(u8, u32), String> {
 }
 
 struct SecurityMapping<'a> {
-    beacon_type: &'static str,
-    basic_encryption: &'static str,
-    basic_auth: &'static str,
-    ieee11i_encryption: &'static str,
-    ieee11i_auth: &'static str,
-    mix_encryption: &'static str,
-    mix_auth: &'static str,
+    beacon_type: &'a str,
+    basic_encryption: &'a str,
+    basic_auth: &'a str,
+    ieee11i_encryption: &'a str,
+    ieee11i_auth: &'a str,
+    mix_encryption: &'a str,
+    mix_auth: &'a str,
     pmf: u32,
     key: &'a str,
 }
@@ -115,6 +115,7 @@ fn require_psk<'a>(key: Option<&'a str>, mode: &str) -> Result<&'a str, String> 
 fn map_security<'a>(
     security: Option<WifiSecurity>,
     key: Option<&'a str>,
+    existing: Option<&'a SlotInventory>,
 ) -> Result<SecurityMapping<'a>, String> {
     match security {
         Some(WifiSecurity::None) => Ok(SecurityMapping {
@@ -172,7 +173,131 @@ fn map_security<'a>(
             pmf: 1,
             key: require_psk(key, "wpa2-psk/wpa3-sae")?,
         }),
-        None => Err("HWTC SmartLink requires an explicit WLAN security mode".into()),
+        None => preserve_existing_security(key, existing),
+    }
+}
+
+fn preserve_existing_security<'a>(
+    configured_key: Option<&'a str>,
+    existing: Option<&'a SlotInventory>,
+) -> Result<SecurityMapping<'a>, String> {
+    if configured_key.is_some() {
+        return Err(
+            "HWTC SmartLink requires an explicit WLAN security mode when key is set".into(),
+        );
+    }
+    let Some(slot) = existing else {
+        return Err("HWTC SmartLink requires an explicit WLAN security mode".into());
+    };
+    let summary = &slot.summary;
+    let beacon = summary.beacon_type.as_deref().ok_or_else(|| {
+        "HWTC SmartLink cannot preserve WLAN security: device omitted NewBeaconType".to_string()
+    })?;
+    let key_source = slot.ephemeral.key.as_deref().map(|k| k.as_str());
+    match beacon {
+        "Basic" | "None" => {
+            if summary
+                .basic_encryption
+                .as_deref()
+                .is_some_and(|v| v != "None")
+                || summary.basic_auth.as_deref().is_some_and(|v| v != "None")
+            {
+                return Err(format!(
+                    "HWTC SmartLink cannot preserve unsupported open/legacy WLAN security ({beacon})"
+                ));
+            }
+            Ok(SecurityMapping {
+                beacon_type: beacon,
+                basic_encryption: "None",
+                basic_auth: "None",
+                ieee11i_encryption: summary
+                    .ieee11i_encryption
+                    .as_deref()
+                    .unwrap_or("AESEncryption"),
+                ieee11i_auth: summary
+                    .ieee11i_auth
+                    .as_deref()
+                    .unwrap_or("PSKAuthentication"),
+                mix_encryption: summary
+                    .mix_encryption
+                    .as_deref()
+                    .unwrap_or("TKIPandAESEncryption"),
+                mix_auth: summary.mix_auth.as_deref().unwrap_or("PSKAuthentication"),
+                pmf: summary.pmf.unwrap_or(0),
+                key: "",
+            })
+        }
+        "11i" | "WPA2" => {
+            let ieee11i_encryption = summary.ieee11i_encryption.as_deref().ok_or_else(|| {
+                format!("HWTC SmartLink cannot preserve {beacon} WLAN: missing encryption mode")
+            })?;
+            let ieee11i_auth = summary.ieee11i_auth.as_deref().ok_or_else(|| {
+                format!("HWTC SmartLink cannot preserve {beacon} WLAN: missing authentication mode")
+            })?;
+            let key = key_source
+                .filter(|k| (8..=63).contains(&k.len()))
+                .ok_or_else(|| {
+                    format!(
+                        "HWTC SmartLink cannot preserve encrypted WLAN ({beacon}) without a readable or configured 8..=63-byte key"
+                    )
+                })?;
+            Ok(SecurityMapping {
+                beacon_type: beacon,
+                basic_encryption: summary.basic_encryption.as_deref().unwrap_or("None"),
+                basic_auth: summary.basic_auth.as_deref().unwrap_or("None"),
+                ieee11i_encryption,
+                ieee11i_auth,
+                mix_encryption: summary
+                    .mix_encryption
+                    .as_deref()
+                    .unwrap_or("TKIPandAESEncryption"),
+                mix_auth: summary.mix_auth.as_deref().unwrap_or("PSKAuthentication"),
+                pmf: summary.pmf.unwrap_or(0),
+                key,
+            })
+        }
+        "WPAand11i" | "WPA/WPA2" | "WPA3" | "WPA2/WPA3" => {
+            let mix_encryption = summary.mix_encryption.as_deref().ok_or_else(|| {
+                format!("HWTC SmartLink cannot preserve {beacon} WLAN: missing mix encryption mode")
+            })?;
+            let mix_auth = summary.mix_auth.as_deref().ok_or_else(|| {
+                format!(
+                    "HWTC SmartLink cannot preserve {beacon} WLAN: missing mix authentication mode"
+                )
+            })?;
+            let key = key_source
+                .filter(|k| (8..=63).contains(&k.len()))
+                .ok_or_else(|| {
+                    format!(
+                        "HWTC SmartLink cannot preserve encrypted WLAN ({beacon}) without a readable or configured 8..=63-byte key"
+                    )
+                })?;
+            let default_pmf = match beacon {
+                "WPA3" => 2,
+                "WPA2/WPA3" => 1,
+                _ => 0,
+            };
+            Ok(SecurityMapping {
+                beacon_type: beacon,
+                basic_encryption: summary.basic_encryption.as_deref().unwrap_or("None"),
+                basic_auth: summary.basic_auth.as_deref().unwrap_or("None"),
+                ieee11i_encryption: summary
+                    .ieee11i_encryption
+                    .as_deref()
+                    .unwrap_or("AESEncryption"),
+                ieee11i_auth: summary
+                    .ieee11i_auth
+                    .as_deref()
+                    .unwrap_or("PSKAuthentication"),
+                mix_encryption,
+                mix_auth,
+                pmf: summary.pmf.unwrap_or(default_pmf),
+                key,
+            })
+        }
+        other => Err(format!(
+            "HWTC SmartLink cannot preserve unsupported WLAN beacon type {other}"
+        )),
     }
 }
 
@@ -271,7 +396,11 @@ pub(super) fn compile_plan<'a>(
             ));
             continue;
         }
-        let sec = match map_security(intent.security, intent.key.as_deref()) {
+        let sec = match map_security(
+            intent.security,
+            intent.key.as_deref(),
+            inventory.slots.get(&wlan_index),
+        ) {
             Ok(sec) => sec,
             Err(reason) => {
                 blocked.push((

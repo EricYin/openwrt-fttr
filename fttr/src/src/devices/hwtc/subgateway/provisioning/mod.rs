@@ -106,46 +106,7 @@ pub(crate) fn run_with_rpc<R: SmartLinkRpc>(
     let inventory = read_inventory(rpc, src, dst, &mut seq, &mac_key).map_err(Failure::from)?;
     let plan = compile_plan(device, &inventory, &owned);
 
-    if !plan.blocked.is_empty() {
-        let mut items: Vec<Value> = plan
-            .blocked
-            .iter()
-            .map(|(id, kind, st, reason)| item_result(id, *kind, st, ItemOutcome::Blocked, reason))
-            .collect();
-        for slot in &plan.desired {
-            if !slot.cleanup_disable {
-                items.push(item_result(
-                    slot.item_id.as_ref(),
-                    ItemKind::Ssid,
-                    "",
-                    ItemOutcome::Blocked,
-                    "blocked by unsupported item in device template",
-                ));
-            }
-        }
-        return Ok(json!({
-            "items": items,
-            "wifi_lifecycle": {},
-            "wifi_objects": wifi_objects_view(&owned.slots, owned.pending),
-            "readback_verified": false,
-            "operation_error": "one or more items unsupported by HWTC SmartLink",
-        }));
-    }
-
-    let changes: Vec<&DesiredSlot<'_>> = plan
-        .desired
-        .iter()
-        .filter(|slot| {
-            !slot_matches(
-                slot,
-                &inventory,
-                owned.slots.get(&slot.wlan_index),
-                &mac_key,
-            )
-        })
-        .collect();
-
-    if !apply {
+    let evaluate_desired = || {
         let mut items = Vec::new();
         let mut all_verified = true;
         let mut any_write_only_unverified = false;
@@ -201,6 +162,65 @@ pub(crate) fn run_with_rpc<R: SmartLinkRpc>(
         } else {
             "drift"
         };
+        (items, all_verified, secret_readback)
+    };
+
+    if !plan.blocked.is_empty() {
+        let mut items: Vec<Value> = plan
+            .blocked
+            .iter()
+            .map(|(id, kind, st, reason)| item_result(id, *kind, st, ItemOutcome::Blocked, reason))
+            .collect();
+        if !apply {
+            // Read-only plan still evaluates supported items instead of masking them
+            // behind unrelated blocked items; errors remain surfaced via blocked items
+            // and operation_error.
+            let (mut evaluated, _, secret_readback) = evaluate_desired();
+            items.append(&mut evaluated);
+            return Ok(json!({
+                "items": items,
+                "wifi_lifecycle": {},
+                "wifi_objects": wifi_objects_view(&owned.slots, owned.pending),
+                "readback_verified": false,
+                "secret_readback": secret_readback,
+                "operation_error": "one or more items unsupported by HWTC SmartLink",
+            }));
+        }
+        for slot in &plan.desired {
+            if !slot.cleanup_disable {
+                items.push(item_result(
+                    slot.item_id.as_ref(),
+                    ItemKind::Ssid,
+                    "",
+                    ItemOutcome::Blocked,
+                    "blocked by unsupported item in device template",
+                ));
+            }
+        }
+        return Ok(json!({
+            "items": items,
+            "wifi_lifecycle": {},
+            "wifi_objects": wifi_objects_view(&owned.slots, owned.pending),
+            "readback_verified": false,
+            "operation_error": "one or more items unsupported by HWTC SmartLink",
+        }));
+    }
+
+    let changes: Vec<&DesiredSlot<'_>> = plan
+        .desired
+        .iter()
+        .filter(|slot| {
+            !slot_matches(
+                slot,
+                &inventory,
+                owned.slots.get(&slot.wlan_index),
+                &mac_key,
+            )
+        })
+        .collect();
+
+    if !apply {
+        let (items, all_verified, secret_readback) = evaluate_desired();
         return Ok(json!({
             "items": items,
             "wifi_lifecycle": {},

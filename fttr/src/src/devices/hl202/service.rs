@@ -37,18 +37,55 @@ fn wait_for_operation(id: u8) {
     }
 }
 
-fn retire_previous_ani(
-    platform: PlatformContext,
+fn collect_previous_ani_candidates(
     session: &mut OmciSession,
+    known_gems: impl IntoIterator<Item = u16>,
     current: u16,
-) -> io::Result<()> {
-    // ONU-ID can change across daemon/main restarts while the child retains
-    // its MIB. Two ANI bridge entries with the same port number leave the
-    // old GEM selected. Retire ONLY entities matching our verified profile.
-    for old in platform.all_allocations().iter().map(|entry| entry.gem_id) {
-        if old == current {
+) -> io::Result<std::collections::BTreeSet<u16>> {
+    let mut candidates: std::collections::BTreeSet<u16> = known_gems
+        .into_iter()
+        .filter(|&old| old != current)
+        .collect();
+    // Discover stale ANI bridge ports retained from other OLT platforms (e.g.
+    // FiberHome AN4475-G2's 0x017f on fttr128) outside this platform's pool.
+    let report = session.upload_mib()?;
+    if !report.uploaded_complete {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "incomplete MIB upload ({}/{}); cannot verify stale ANI bridge ports",
+                report.received_records, report.expected_records
+            ),
+        ));
+    }
+    for entity in report.entities {
+        if entity.class_id != 47 || entity.entity_id == current {
             continue;
         }
+        let attr = |index: u8| {
+            entity
+                .attributes
+                .iter()
+                .find(|a| a.definition.index == index)
+                .and_then(|a| a.value.as_ref()?.unsigned())
+        };
+        if attr(1) == Some(1) && attr(2) == Some(6) && attr(3) == Some(5) {
+            candidates.insert(entity.entity_id);
+        }
+    }
+    Ok(candidates)
+}
+
+fn retire_previous_ani_from(
+    session: &mut OmciSession,
+    known_gems: impl IntoIterator<Item = u16>,
+    current: u16,
+) -> io::Result<()> {
+    // ONU-ID can change across daemon/main restarts or OLT migrations while
+    // the child retains its MIB. Two ANI bridge entries with the same port
+    // number leave the old GEM selected. Retire ONLY entities matching our
+    // verified profile.
+    for old in collect_previous_ani_candidates(session, known_gems, current)? {
         let ani = me::EntityProof::new(47, old, &me::bridge_port(1, 6, 5, old), &[1, 2, 3, 4])?;
         match ani.read(session)?.state {
             me::ProofState::Missing => continue,
@@ -97,6 +134,18 @@ fn retire_previous_ani(
         }
     }
     Ok(())
+}
+
+fn retire_previous_ani(
+    platform: PlatformContext,
+    session: &mut OmciSession,
+    current: u16,
+) -> io::Result<()> {
+    retire_previous_ani_from(
+        session,
+        platform.all_allocations().iter().map(|entry| entry.gem_id),
+        current,
+    )
 }
 pub fn configure(
     platform: PlatformContext,
@@ -278,4 +327,180 @@ pub fn configure(
     provision.commit()?;
     println!("HL202_LEASE_PERSISTED id={id}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pon_engine::omci::{messages::Action, session::OmciTransport, wire::BaselineFrame};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct Script {
+        replies: VecDeque<(u8, u16, u16, [u8; 32])>,
+        pending: Option<BaselineFrame>,
+        deleted: Arc<Mutex<Vec<(u16, u16)>>>,
+    }
+
+    impl OmciTransport for Script {
+        fn send(&mut self, req: &BaselineFrame) -> io::Result<()> {
+            if req.message_type == Action::Delete.request_type() {
+                self.deleted
+                    .lock()
+                    .unwrap()
+                    .push((req.class_id, req.instance_id));
+            }
+            let (expected_action, expected_class, expected_instance, payload) = self
+                .replies
+                .pop_front()
+                .expect("unexpected OMCI request in hl202 test");
+            assert_eq!(req.message_type, expected_action);
+            assert_eq!(req.class_id, expected_class);
+            assert_eq!(req.instance_id, expected_instance);
+            self.pending = Some(BaselineFrame::new(
+                req.transaction_id,
+                (expected_action & !0x40) | 0x20,
+                req.class_id,
+                req.instance_id,
+                payload,
+            ));
+            Ok(())
+        }
+        fn receive(&mut self) -> io::Result<Option<BaselineFrame>> {
+            Ok(self.pending.take())
+        }
+    }
+
+    fn get_reply(mask: u16, attrs: &[u8]) -> [u8; 32] {
+        let mut p = [0u8; 32];
+        p[1..3].copy_from_slice(&mask.to_be_bytes());
+        p[3..3 + attrs.len()].copy_from_slice(attrs);
+        p
+    }
+
+    fn absent_reply(mask: u16) -> [u8; 32] {
+        let mut p = [0u8; 32];
+        p[0] = 5;
+        p[1..3].copy_from_slice(&mask.to_be_bytes());
+        p
+    }
+
+    fn ok_reply() -> [u8; 32] {
+        [0u8; 32]
+    }
+
+    fn mib_me47_payload(
+        instance: u16,
+        bridge: u16,
+        port: u8,
+        tp_type: u8,
+        tp_ptr: u16,
+    ) -> [u8; 32] {
+        let mut p = [0u8; 32];
+        p[0..2].copy_from_slice(&47u16.to_be_bytes());
+        p[2..4].copy_from_slice(&instance.to_be_bytes());
+        p[4..6].copy_from_slice(&0xf000u16.to_be_bytes());
+        p[6..8].copy_from_slice(&bridge.to_be_bytes());
+        p[8] = port;
+        p[9] = tp_type;
+        p[10..12].copy_from_slice(&tp_ptr.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn retires_cross_platform_ani_matching_verified_profile() {
+        let old = 0x017fu16;
+        let current = 0x0100u16;
+        let mut count_payload = [0u8; 32];
+        count_payload[0..2].copy_from_slice(&1u16.to_be_bytes());
+        let mut replies = VecDeque::from([
+            (Action::MibUpload.request_type(), 2, 0, count_payload),
+            (
+                Action::MibUploadNext.request_type(),
+                2,
+                0,
+                mib_me47_payload(old, 1, 6, 5, old),
+            ),
+            // EntityProof reads for 47, 266, 268, 84
+            (
+                Action::Get.request_type(),
+                47,
+                old,
+                get_reply(0xf000, &[0x00, 0x01, 6, 5, 0x01, 0x7f]),
+            ),
+            (
+                Action::Get.request_type(),
+                266,
+                old,
+                get_reply(0xf200, &[0x01, 0x7f, 1, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]),
+            ),
+            (
+                Action::Get.request_type(),
+                268,
+                old,
+                get_reply(0xe000, &[0x01, 0x7f, 0x80, 0x00, 3]),
+            ),
+            (
+                Action::Get.request_type(),
+                84,
+                old,
+                get_reply(0xc000, &[0u8; 25]),
+            ),
+            // Delete and confirm absent for 47, 266, 268, 84
+            (Action::Delete.request_type(), 47, old, ok_reply()),
+            (Action::Get.request_type(), 47, old, absent_reply(0x8000)),
+            (Action::Delete.request_type(), 266, old, ok_reply()),
+            (Action::Get.request_type(), 266, old, absent_reply(0x8000)),
+            (Action::Delete.request_type(), 268, old, ok_reply()),
+            (Action::Get.request_type(), 268, old, absent_reply(0x8000)),
+            (Action::Delete.request_type(), 84, old, ok_reply()),
+            (Action::Get.request_type(), 84, old, absent_reply(0xc000)),
+        ]);
+        let _ = &mut replies;
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let mut session = OmciSession::new(Script {
+            replies,
+            pending: None,
+            deleted: Arc::clone(&deleted),
+        });
+        retire_previous_ani_from(&mut session, [], current).unwrap();
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![(47, old), (266, old), (268, old), (84, old)]
+        );
+    }
+
+    #[test]
+    fn blocks_foreign_cross_platform_ani_without_deleting() {
+        let old = 0x017fu16;
+        let current = 0x0100u16;
+        let mut count_payload = [0u8; 32];
+        count_payload[0..2].copy_from_slice(&1u16.to_be_bytes());
+        let replies = VecDeque::from([
+            (Action::MibUpload.request_type(), 2, 0, count_payload),
+            (
+                Action::MibUploadNext.request_type(),
+                2,
+                0,
+                mib_me47_payload(old, 1, 6, 5, old),
+            ),
+            // Foreign TpPointer != old
+            (
+                Action::Get.request_type(),
+                47,
+                old,
+                get_reply(0xf000, &[0x00, 0x01, 6, 5, 0x02, 0x00]),
+            ),
+        ]);
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let mut session = OmciSession::new(Script {
+            replies,
+            pending: None,
+            deleted: Arc::clone(&deleted),
+        });
+        let err = retire_previous_ani_from(&mut session, [], current).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("foreign ANI bridge profile 017f"));
+        assert!(deleted.lock().unwrap().is_empty());
+    }
 }

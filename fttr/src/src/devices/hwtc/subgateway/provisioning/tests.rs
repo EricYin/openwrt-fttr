@@ -1172,3 +1172,194 @@ fn current_plan_covers_expected_rejects_hidden_ssid_and_security_submode_drift()
     )
     .is_none());
 }
+
+#[test]
+fn omitted_security_preserves_open_and_readable_encrypted_slots_only() {
+    let mut dev = test_device("KeepOpen", "");
+    dev.items[0].wlan_intent.as_mut().unwrap().security = None;
+    dev.items[0].wlan_intent.as_mut().unwrap().key = None;
+
+    let mac_key = SecretMacKey::load_or_create().unwrap();
+    let owned = Ownership::default();
+
+    let make_inv = |slot: SlotInventory| WlanInventory {
+        device_info: DeviceInfoSummary {
+            return_code: 0,
+            reply_size: 0,
+            root_tag: String::new(),
+            leaf_tags: Vec::new(),
+            sync_code: Some(1),
+            non_wifi_sync_code: None,
+            protocol_version: None,
+            uptime: None,
+            update_cert_cap: None,
+            wifi_bands: None,
+            standard_capability: None,
+            has_serial_number: false,
+            has_lan_mac: false,
+        },
+        basic_cfg: WlanBasicSummary {
+            return_code: 0,
+            reply_size: 0,
+            root_tag: String::new(),
+            declared_instances: Some(2),
+            entries: Vec::new(),
+            tag_paths: Vec::new(),
+        },
+        slots: BTreeMap::from([(1, slot)]),
+    };
+
+    let open_xml = "<GetWlanConfiguration><NewSSID>OldOpen</NewSSID><NewEnable>1</NewEnable><NewUsedForCover>1</NewUsedForCover><NewStandard>11ax</NewStandard><NewBeaconType>Basic</NewBeaconType><NewBasicEncryptionModes>None</NewBasicEncryptionModes><NewBasicAuthenticationMode>None</NewBasicAuthenticationMode><NewSSIDAdvertisementEnabled>1</NewSSIDAdvertisementEnabled></GetWlanConfiguration>";
+    let open_frame = make_resp(1, "GetWlanConfiguration", open_xml, 0);
+    let open_rb = parse_wlan_configuration_with_digests(
+        &open_frame,
+        |s| mac_key.sign("slot_1_ssid", s),
+        |k| mac_key.sign("slot_1_key", k),
+    )
+    .unwrap();
+    let open_inv = make_inv(SlotInventory {
+        summary: open_rb.summary,
+        actual_ssid_mac: open_rb.ssid_digest,
+        actual_key_mac: open_rb.key_digest,
+        ephemeral: extract_ephemeral_wlan_credentials(&open_frame).unwrap(),
+    });
+    let open_plan = compile_plan(&dev, &open_inv, &owned);
+    assert!(open_plan.blocked.is_empty());
+    assert_eq!(open_plan.desired[0].beacon_type, "Basic");
+    assert_eq!(open_plan.desired[0].key.as_str(), "");
+
+    let enc_frame = make_resp(
+        2,
+        "GetWlanConfiguration",
+        &full_wlan_cfg_xml(
+            "OldEnc",
+            Some("ReadableKey12"),
+            true,
+            true,
+            "AESEncryption",
+            0,
+            true,
+        ),
+        0,
+    );
+    let enc_rb = parse_wlan_configuration_with_digests(
+        &enc_frame,
+        |s| mac_key.sign("slot_1_ssid", s),
+        |k| mac_key.sign("slot_1_key", k),
+    )
+    .unwrap();
+    let enc_inv = make_inv(SlotInventory {
+        summary: enc_rb.summary,
+        actual_ssid_mac: enc_rb.ssid_digest,
+        actual_key_mac: enc_rb.key_digest,
+        ephemeral: extract_ephemeral_wlan_credentials(&enc_frame).unwrap(),
+    });
+    let enc_plan = compile_plan(&dev, &enc_inv, &owned);
+    assert!(enc_plan.blocked.is_empty());
+    assert_eq!(enc_plan.desired[0].beacon_type, "11i");
+    assert_eq!(enc_plan.desired[0].key.as_str(), "ReadableKey12");
+
+    let wo_frame = make_resp(
+        3,
+        "GetWlanConfiguration",
+        &full_wlan_cfg_xml("OldEnc", None, true, true, "AESEncryption", 0, true),
+        0,
+    );
+    let wo_rb = parse_wlan_configuration_with_digests(
+        &wo_frame,
+        |s| mac_key.sign("slot_1_ssid", s),
+        |k| mac_key.sign("slot_1_key", k),
+    )
+    .unwrap();
+    let wo_inv = make_inv(SlotInventory {
+        summary: wo_rb.summary,
+        actual_ssid_mac: wo_rb.ssid_digest,
+        actual_key_mac: wo_rb.key_digest,
+        ephemeral: extract_ephemeral_wlan_credentials(&wo_frame).unwrap(),
+    });
+    let wo_plan = compile_plan(&dev, &wo_inv, &owned);
+    assert!(wo_plan.desired.is_empty());
+    assert_eq!(wo_plan.blocked.len(), 1);
+    assert!(wo_plan.blocked[0]
+        .3
+        .contains("without a readable or configured"));
+}
+
+#[test]
+fn readonly_plan_evaluates_supported_items_alongside_blocked_items() {
+    let src = Address {
+        device: 1,
+        service: HG_SERVICE_ID,
+    };
+    let dst = Address {
+        device: 7,
+        service: AP_WIFI_SERVICE_ID,
+    };
+    let mut dev = test_device("Good2G", "GoodPass123");
+    dev.optical_sn = "HWTC0000CAF9".into();
+    let _ = storage::remove_registry(&state_path(&dev));
+    dev.items.push(Item {
+        id: "hwtc_test__wifi__bad_5g".into(),
+        kind: ItemKind::Ssid,
+        service_type: "wifi".into(),
+        guard: None,
+        blocked: None,
+        wan_ref: None,
+        auto_instance: None,
+        parameters: Vec::new(),
+        wan_intent: None,
+        wlan_intent: Some(WlanIntent {
+            endpoint: EndpointRef::Ssid { radio: 5, slot: 1 },
+            ssid: "MissingSec5G".into(),
+            enabled: Some(true),
+            broadcast: Some(true),
+            security: None,
+            key: None,
+        }),
+        binding_intent: None,
+    });
+
+    let mut rpc = MockRpc {
+        calls: Vec::new(),
+        handler: Box::new(move |req, action| match action {
+            "GetDeviceInfo" => Ok(make_resp(
+                req.header.sequence,
+                action,
+                "<GetDeviceInfo><NewNetworkSyncCode>1</NewNetworkSyncCode></GetDeviceInfo>",
+                0,
+            )),
+            "GetAllWlanBasicCfg" => Ok(make_resp(
+                req.header.sequence,
+                action,
+                &basic_cfg_xml(false),
+                0,
+            )),
+            "GetWlanConfiguration" => Ok(make_resp(
+                req.header.sequence,
+                action,
+                &full_wlan_cfg_xml("Other", None, false, false, "AESEncryption", 0, true),
+                0,
+            )),
+            other => panic!("unexpected write RPC: {other}"),
+        }),
+    };
+
+    let out = run_with_rpc(&dev, "rev1", false, 1, 1, src, dst, &mut rpc).unwrap();
+    assert_eq!(out["readback_verified"], false);
+    assert!(out["operation_error"].is_string());
+    let items = out["items"].as_array().unwrap();
+    let good = items
+        .iter()
+        .find(|i| i["id"] == "hwtc_test__wifi__main_2g")
+        .unwrap();
+    let bad = items
+        .iter()
+        .find(|i| i["id"] == "hwtc_test__wifi__bad_5g")
+        .unwrap();
+    assert_eq!(good["state"], "drift");
+    assert_eq!(bad["state"], "blocked");
+    assert!(bad["reason"]
+        .as_str()
+        .unwrap()
+        .contains("without a readable or configured"));
+}
