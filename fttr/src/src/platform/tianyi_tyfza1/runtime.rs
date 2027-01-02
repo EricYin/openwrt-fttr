@@ -18,6 +18,7 @@ use crate::{
             AllocPreparation, BusinessTransaction, BusinessTxState, EpochOmccGuard,
             GrantFloorEffect, OmccSessionGuard,
         },
+        cleanup::{self, CleanupSteps, PendingSlot, SlotCleanupState},
         context::{ChannelGuard, PlatformContext},
         openwrt::network,
     },
@@ -139,6 +140,8 @@ struct RuntimeState {
     live_slots: Mutex<BTreeMap<u8, LiveSlot>>,
     next_epoch: AtomicU64,
     cleanup_pending: AtomicBool,
+    cleanup: Mutex<SlotCleanupState>,
+    global_carrier_retry: Mutex<Option<(Instant, Duration)>>,
     last_led_state: AtomicU8,
     status: Mutex<Arc<StatusSample>>,
     offload_cache: Mutex<Option<OffloadCache>>,
@@ -154,6 +157,8 @@ fn runtime_state() -> &'static RuntimeState {
         live_slots: Mutex::new(BTreeMap::new()),
         next_epoch: AtomicU64::new(1),
         cleanup_pending: AtomicBool::new(false),
+        cleanup: Mutex::new(SlotCleanupState::new()),
+        global_carrier_retry: Mutex::new(None),
         last_led_state: AtomicU8::new(LED_STATE_UNKNOWN),
         status: Mutex::new(Arc::default()),
         offload_cache: Mutex::new(None),
@@ -340,10 +345,92 @@ pub(crate) fn send_ploam(frame: &PloamFrame, epoch: Option<u64>) -> io::Result<(
     with_olt_for_epoch(frame.onu_id, epoch, |olt| olt.send_ploam(frame))
 }
 
+fn with_cleanup<T>(f: impl FnOnce(&mut SlotCleanupState) -> T) -> io::Result<T> {
+    let mut guard = runtime_state()
+        .cleanup
+        .lock()
+        .map_err(|_| io::Error::other("TYFZA1 cleanup lock poisoned"))?;
+    Ok(f(&mut guard))
+}
+
+fn combined_cleanup_pending(
+    global_incomplete: bool,
+    global_carrier_result: io::Result<bool>,
+    cleanup_result: io::Result<bool>,
+) -> bool {
+    global_incomplete || global_carrier_result.unwrap_or(true) || cleanup_result.unwrap_or(true)
+}
+
+fn deactivate_slot_backend(olt: &mut CaneOlt<CaneDevice>, id: u8) -> io::Result<()> {
+    // Pango P2GL `deactivate_slot_dba` already emits PLOAM 0x05.
+    // Always execute DBA deactivation even if a separate PLOAM TX fails.
+    let ploam_result = if olt.is_pango_gen1()? {
+        Ok(())
+    } else {
+        olt.send_ploam(&PloamFrame::new(id, 0x05, [0; 10]))
+    };
+    let dba_result = olt.deactivate_slot_dba(id);
+    match (ploam_result, dba_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(p), Err(d)) => Err(io::Error::other(format!(
+            "PLOAM 0x05: {p}; DBA deactivate: {d}"
+        ))),
+    }
+}
+
+fn schedule_global_carrier_retry(now: Instant) -> io::Result<()> {
+    const INITIAL_DELAY: Duration = Duration::from_secs(1);
+    const MAX_DELAY: Duration = Duration::from_secs(30);
+    let mut guard = runtime_state()
+        .global_carrier_retry
+        .lock()
+        .map_err(|_| io::Error::other("TYFZA1 global carrier retry lock poisoned"))?;
+    let next_delay = guard
+        .map(|(_, delay)| (delay * 2).min(MAX_DELAY))
+        .unwrap_or(INITIAL_DELAY);
+    *guard = Some((now + next_delay, next_delay));
+    Ok(())
+}
+
+fn global_carrier_retry_pending() -> io::Result<bool> {
+    let guard = runtime_state()
+        .global_carrier_retry
+        .lock()
+        .map_err(|_| io::Error::other("TYFZA1 global carrier retry lock poisoned"))?;
+    Ok(guard.is_some())
+}
+
+fn clear_global_carrier_retry() {
+    if let Ok(mut guard) = runtime_state().global_carrier_retry.lock() {
+        *guard = None;
+    }
+}
+
 pub(super) fn revoke_business_for_epoch(id: u8, epoch: Option<u64>) -> io::Result<()> {
     with_olt_for_epoch(id, epoch, |olt| {
-        let _ = vport::set_port_up(id, false);
-        olt.revoke_slot_business_dba(id)
+        let carrier_step = cleanup::withdraw_carrier_step("TYFZA1", id, vport::set_port_up);
+        let dba_result = olt.revoke_slot_business_dba(id);
+        let mut errors = Vec::new();
+        if !carrier_step.is_empty() {
+            if let Err(error) = with_cleanup(|cleanup| {
+                cleanup.mark_quarantined(id, carrier_step, Instant::now());
+            }) {
+                runtime_state()
+                    .cleanup_pending
+                    .store(true, Ordering::Release);
+                errors.push(error.to_string());
+            }
+            errors.push(format!("slot {id} carrier withdrawal failed"));
+        }
+        if let Err(error) = dba_result {
+            errors.push(format!("slot {id} DBA revoke: {error}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
     })
     .or_else(|err| {
         if epoch.is_some() && err.kind() == io::ErrorKind::NotConnected {
@@ -989,14 +1076,21 @@ impl OpticalBackend for RuntimeOptics<'_> {
     }
 
     fn cleanup_pending(&self) -> bool {
-        runtime_state().cleanup_pending.load(Ordering::Acquire)
+        combined_cleanup_pending(
+            runtime_state().cleanup_pending.load(Ordering::Acquire),
+            global_carrier_retry_pending(),
+            with_cleanup(|cleanup| cleanup.has_quarantined()),
+        )
     }
 
     fn quiesce(&mut self) -> io::Result<()> {
+        // Stay globally blocked until every error below is either resolved or
+        // attributed to a quarantined slot tracked in `runtime_state().cleanup`.
         runtime_state()
             .cleanup_pending
             .store(true, Ordering::Release);
         let mut errors = Vec::new();
+        let mut global_incomplete = !self.ready;
         let active_ids: Vec<u8> = runtime_state()
             .live_slots
             .lock()
@@ -1005,7 +1099,11 @@ impl OpticalBackend for RuntimeOptics<'_> {
                 map.clear();
                 ids
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|_| {
+                global_incomplete = true;
+                errors.push("live_slots lock poisoned".to_string());
+                Vec::new()
+            });
 
         if let Ok(mut status) = runtime_state().status.lock() {
             *status = Arc::default();
@@ -1022,29 +1120,113 @@ impl OpticalBackend for RuntimeOptics<'_> {
             }
         }
         self.services.stop_all();
-        if let Err(error) = vport::bring_all_ports_down() {
-            errors.push(error.to_string());
+        let carrier_ok = match vport::bring_all_ports_down() {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(error.to_string());
+                false
+            }
+        };
+        let now = Instant::now();
+        let existing_quarantine: Vec<PendingSlot> = match with_cleanup(|cleanup| {
+            cleanup
+                .pending_entries()
+                .into_iter()
+                .filter(|entry| !entry.steps.is_empty())
+                .collect()
+        }) {
+            Ok(entries) => entries,
+            Err(error) => {
+                global_incomplete = true;
+                errors.push(error.to_string());
+                Vec::new()
+            }
+        };
+        let mut slot_targets: BTreeMap<u8, CleanupSteps> = BTreeMap::new();
+        for id in active_ids {
+            slot_targets.insert(id, CleanupSteps::BACKEND);
+        }
+        for entry in existing_quarantine {
+            let entry_steps = slot_targets.entry(entry.id).or_insert(CleanupSteps::NONE);
+            *entry_steps |= entry.steps;
+        }
+        if !carrier_ok {
+            for steps in slot_targets.values_mut() {
+                *steps |= CleanupSteps::CARRIER;
+            }
+            if slot_targets.is_empty() {
+                if let Err(error) = schedule_global_carrier_retry(now) {
+                    global_incomplete = true;
+                    errors.push(error.to_string());
+                }
+            }
+        } else {
+            clear_global_carrier_retry();
         }
         if self.ready {
-            for id in active_ids {
-                if let Err(error) = with_olt(|olt| {
-                    let _ = olt.send_ploam(&PloamFrame::new(id, 0x05, [0; 10]));
-                    olt.deactivate_slot_dba(id)
+            for (&id, &initial_steps) in &slot_targets {
+                let mut remaining = if !carrier_ok && initial_steps.contains(CleanupSteps::CARRIER)
+                {
+                    CleanupSteps::CARRIER
+                } else {
+                    CleanupSteps::NONE
+                };
+                if initial_steps.contains(CleanupSteps::BACKEND) {
+                    if let Err(error) = with_olt(|olt| deactivate_slot_backend(olt, id)) {
+                        errors.push(format!("slot {id} deactivate: {error}"));
+                        remaining |= CleanupSteps::BACKEND;
+                    }
+                }
+                if let Err(error) = with_cleanup(|cleanup| {
+                    if remaining.is_empty() {
+                        cleanup.complete(id);
+                    } else {
+                        cleanup.resolve_retry(id, remaining, now);
+                    }
                 }) {
-                    errors.push(format!("slot {id} deactivate: {error}"));
+                    global_incomplete = true;
+                    errors.push(error.to_string());
                 }
             }
             sync_fttr_led(false, true);
+        } else if !carrier_ok {
+            if let Err(error) = with_cleanup(|cleanup| {
+                for (&id, &steps) in &slot_targets {
+                    cleanup.mark_quarantined(id, steps, now);
+                }
+            }) {
+                global_incomplete = true;
+                errors.push(error.to_string());
+            }
         }
-        if errors.is_empty() {
-            if self.ready {
+        let still_quarantined = match with_cleanup(|cleanup| cleanup.has_quarantined()) {
+            Ok(has) => has,
+            Err(error) => {
+                global_incomplete = true;
+                errors.push(error.to_string());
+                true
+            }
+        };
+        if errors.is_empty() && self.ready && !global_incomplete && !still_quarantined {
+            with_cleanup(|cleanup| cleanup.clear())?;
+            runtime_state()
+                .cleanup_pending
+                .store(false, Ordering::Release);
+            Ok(())
+        } else {
+            // If every failure is now tracked per-slot in `cleanup`, clear the
+            // global flag so `retry_quarantined_slot` can automatically lift the
+            // gate once all quarantined slots recover.
+            if !global_incomplete {
                 runtime_state()
                     .cleanup_pending
                     .store(false, Ordering::Release);
             }
-            Ok(())
-        } else {
-            Err(io::Error::other(errors.join("; ")))
+            if errors.is_empty() {
+                Err(io::Error::other("optical cleanup remains incomplete"))
+            } else {
+                Err(io::Error::other(errors.join("; ")))
+            }
         }
     }
 
@@ -1092,6 +1274,35 @@ impl OpticalBackend for RuntimeOptics<'_> {
     fn save(&mut self, enabled: bool) -> io::Result<()> {
         crate::optical::save_enabled(enabled)
     }
+}
+
+fn retry_due_quarantined_slots() -> io::Result<()> {
+    let now = Instant::now();
+    let global_due = runtime_state()
+        .global_carrier_retry
+        .lock()
+        .map_err(|_| io::Error::other("TYFZA1 global carrier retry lock poisoned"))?
+        .is_some_and(|(next_at, _)| now >= next_at);
+    if global_due {
+        match vport::bring_all_ports_down() {
+            Ok(()) => {
+                // Only lift the global carrier retry gate; keep `cleanup_pending`
+                // intact if another non-carrier condition (e.g. !ready or a
+                // poisoned lock) also marked quiesce incomplete.
+                clear_global_carrier_retry();
+                println!("[+] TYFZA1 deferred global VPORT withdrawal succeeded");
+            }
+            Err(error) => {
+                eprintln!("[-] TYFZA1 deferred global VPORT withdrawal failed: {error}");
+                schedule_global_carrier_retry(Instant::now())?;
+            }
+        }
+    }
+    let due_retries = with_cleanup(|cleanup| cleanup.due_retries(now))?;
+    for entry in due_retries {
+        retry_quarantined_slot(entry)?;
+    }
+    Ok(())
 }
 
 fn poll_slots_once(
@@ -1152,6 +1363,11 @@ fn poll_slots_once(
             if !same_onu {
                 if current.is_some() {
                     retire_slot(slot, pon_engine, services);
+                }
+                let reserved = with_cleanup(|cleanup| cleanup.is_reserved(slot))?;
+                if reserved {
+                    *stale_hold_mask |= 1u16 << slot;
+                    continue;
                 }
                 if let Err(error) = with_olt(|olt| olt.activate_slot_dba(slot)) {
                     eprintln!("[-] TYFZA1 slot {slot} DBA activation failed: {error}");
@@ -1222,7 +1438,32 @@ fn poll_slots_once(
     Ok(())
 }
 
+fn retry_quarantined_slot(entry: PendingSlot) -> io::Result<()> {
+    let slot = entry.id;
+    let mut remaining = CleanupSteps::NONE;
+    if entry.steps.contains(CleanupSteps::CARRIER) {
+        remaining |= cleanup::withdraw_carrier_step("TYFZA1", slot, vport::set_port_up);
+    }
+    if entry.steps.contains(CleanupSteps::BACKEND) {
+        if let Err(error) = with_olt(|olt| deactivate_slot_backend(olt, slot)) {
+            eprintln!("[-] TYFZA1 slot {slot} quarantined DBA retry failed: {error}");
+            remaining |= CleanupSteps::BACKEND;
+        }
+    }
+    with_cleanup(|cleanup| cleanup.resolve_retry(slot, remaining, Instant::now()))?;
+    if remaining.is_empty() {
+        println!("[+] TYFZA1 slot {slot} quarantined cleanup complete; slot released");
+    }
+    Ok(())
+}
+
 fn retire_slot(slot: u8, pon_engine: &Mutex<PonEngine>, services: &mut service::Services) {
+    if let Err(error) = with_cleanup(|cleanup| cleanup.begin_retire(slot)) {
+        eprintln!("[-] TYFZA1 slot {slot} retire bookkeeping failed: {error}");
+        runtime_state()
+            .cleanup_pending
+            .store(true, Ordering::Release);
+    }
     if let Ok(mut map) = runtime_state().live_slots.lock() {
         map.remove(&slot);
     }
@@ -1233,11 +1474,26 @@ fn retire_slot(slot: u8, pon_engine: &Mutex<PonEngine>, services: &mut service::
             hub.clear_slot(slot);
         }
     }
-    let _ = vport::set_port_up(slot, false);
+    let mut remaining = cleanup::withdraw_carrier_step("TYFZA1", slot, vport::set_port_up);
     if let Ok(mut engine) = pon_engine.lock() {
         engine.mark_offline(slot, identity.as_ref());
     }
-    let _ = with_olt(|olt| olt.deactivate_slot_dba(slot));
+    if let Err(error) = with_olt(|olt| deactivate_slot_backend(olt, slot)) {
+        eprintln!("[-] TYFZA1 slot {slot} DBA deactivation failed: {error}");
+        remaining |= CleanupSteps::BACKEND;
+    }
+    if let Err(error) = with_cleanup(|cleanup| {
+        if remaining.is_empty() {
+            cleanup.complete(slot);
+        } else {
+            cleanup.mark_quarantined(slot, remaining, Instant::now());
+        }
+    }) {
+        eprintln!("[-] TYFZA1 slot {slot} cleanup bookkeeping failed: {error}");
+        runtime_state()
+            .cleanup_pending
+            .store(true, Ordering::Release);
+    }
     if let Ok(mut sample) = runtime_state().status.lock() {
         Arc::make_mut(&mut sample).ports.remove(&slot);
     }
@@ -1958,7 +2214,28 @@ async fn run_async(platform: PlatformContext) {
             }
 
             let (ready, state) = match initial {
-                Ok(state) => (true, state),
+                Ok(state) => match with_cleanup(|cleanup| cleanup.clear()) {
+                    Ok(()) => {
+                        clear_global_carrier_retry();
+                        runtime_state()
+                            .cleanup_pending
+                            .store(false, Ordering::Release);
+                        (true, state)
+                    }
+                    Err(error) => {
+                        runtime_state()
+                            .cleanup_pending
+                            .store(true, Ordering::Release);
+                        if !stopping_loop.load(Ordering::Acquire) {
+                            if let Some(sender) = fault_sender.take() {
+                                let _ = sender.send(format!(
+                                    "TYFZA1 cleanup state unavailable after init: {error}"
+                                ));
+                            }
+                        }
+                        (false, OpticalState::Unknown)
+                    }
+                },
                 Err(error) => {
                     if !stopping_loop.load(Ordering::Acquire) {
                         if let Some(sender) = fault_sender.take() {
@@ -2025,6 +2302,19 @@ async fn run_async(platform: PlatformContext) {
                         STATUS_SAMPLE_IDLE_INTERVAL
                     };
                     next_status_sample = Instant::now() + interval;
+                }
+
+                // Keep retrying quarantined teardown slots even while optical TX is
+                // disabled or `Unknown` after a partial quiesce failure.
+                if let Err(error) = retry_due_quarantined_slots() {
+                    runtime_state()
+                        .cleanup_pending
+                        .store(true, Ordering::Release);
+                    ready_loop.store(false, Ordering::Release);
+                    if let Some(sender) = fault_sender.take() {
+                        let _ = sender.send(format!("TYFZA1 cleanup retry failed: {error}"));
+                    }
+                    break;
                 }
 
                 if optics.state == OpticalState::Enabled && Instant::now() >= next_slot_poll {
@@ -2261,5 +2551,23 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("top.bin: not found in archive"), "{msg}");
+    }
+
+    #[test]
+    fn combined_cleanup_pending_fails_closed_and_tracks_quarantine() {
+        assert!(!combined_cleanup_pending(false, Ok(false), Ok(false)));
+        assert!(combined_cleanup_pending(true, Ok(false), Ok(false)));
+        assert!(combined_cleanup_pending(false, Ok(true), Ok(false)));
+        assert!(combined_cleanup_pending(false, Ok(false), Ok(true)));
+        assert!(combined_cleanup_pending(
+            false,
+            Err(io::Error::other("poisoned")),
+            Ok(false),
+        ));
+        assert!(combined_cleanup_pending(
+            false,
+            Ok(false),
+            Err(io::Error::other("poisoned")),
+        ));
     }
 }

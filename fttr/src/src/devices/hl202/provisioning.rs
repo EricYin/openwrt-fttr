@@ -375,9 +375,16 @@ pub(super) const INVENTORY: &str = r#"read_fields() {
  n=$1; shift
  for k in "$@"; do
   v=$(tcapi get "$n" "$k") || exit 1
-  printf 'V|%s|%s|' "$n" "$k"
-  printf '%s' "$v" | od -An -v -tx1 | tr -d ' \n'
-  printf '\n'
+  case "$v" in
+   *[!A-Za-z0-9._:/-]*)
+    printf 'V|%s|%s|' "$n" "$k"
+    printf '%s' "$v" | od -An -v -tx1 | tr -d ' \n'
+    printf '\n'
+    ;;
+   *)
+    printf 'S|%s|%s|%s\n' "$n" "$k" "$v"
+    ;;
+  esac
  done
 }
 root=$(tcapi show Wan) || exit 1
@@ -395,7 +402,7 @@ for p in $parents; do
    interface=$(tcapi get "${parent}_Entry${c}" IFName)
    runtime=0
    case "$interface" in nas[0-7]_[0-7]) [ -d "/sys/class/net/$interface" ] && runtime=1 ;; esac
-   printf 'V|%s|__runtime_present|3%s\n' "${parent}_Entry${c}" "$runtime"
+   printf 'S|%s|__runtime_present|%s\n' "${parent}_Entry${c}" "$runtime"
  done
 done
 for radio in WLan WLan11ac; do
@@ -428,6 +435,20 @@ fn parse(text: &str) -> Result<Inventory, String> {
                 );
                 if pair.0 > 7 || pair.1 > 7 || !inventory.children.insert(pair) {
                     return Err("duplicate/out of range child".into());
+                }
+            }
+            ["S", node, key, value] => {
+                if !value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+                }) {
+                    return Err("invalid safe-field encoding".into());
+                }
+                if inventory
+                    .fields
+                    .insert((node.to_string(), key.to_string()), value.to_string())
+                    .is_some()
+                {
+                    return Err("duplicate field".into());
                 }
             }
             ["V", node, key, hex] => {
@@ -2112,6 +2133,73 @@ mod tests {
         assert!(parse(&format!("P|0\n{text}")).is_err());
         assert!(parse(&format!("C|0|0\n{text}")).is_err());
         assert!(parse(&format!("V|Wan_PVC7|VLANID|31\n{text}")).is_err());
+    }
+
+    #[test]
+    fn inventory_accepts_safe_plain_fields_and_falls_back_to_hex_for_special_values() {
+        let mut text = complete_wifi_text("test");
+        text = text
+            .replace("V|WLan_Common|BssidNum|34", "S|WLan_Common|BssidNum|4")
+            .replace(
+                "V|WLan_Entry0|SSID|74657374",
+                "S|WLan_Entry0|SSID|FTTR_2G-a.b:c/1",
+            )
+            .replace("V|WLan_Entry1|SSID|74657374", "S|WLan_Entry1|SSID|");
+        let parsed = parse(&text).unwrap();
+        assert_eq!(get(&parsed, "WLan_Common", "BssidNum"), "4");
+        assert_eq!(get(&parsed, "WLan_Entry0", "SSID"), "FTTR_2G-a.b:c/1");
+        assert_eq!(get(&parsed, "WLan_Entry1", "SSID"), "");
+
+        // Unsafe characters in S| must be rejected.
+        for bad in ["a b", "a'b", "中文", "a$b", "a;b"] {
+            let invalid = text.replacen(
+                "S|WLan_Entry0|SSID|FTTR_2G-a.b:c/1",
+                &format!("S|WLan_Entry0|SSID|{bad}"),
+                1,
+            );
+            assert!(parse(&invalid).is_err(), "accepted unsafe S| value {bad:?}");
+        }
+
+        // Execute the exact read_fields shell function with a stub tcapi covering plain,
+        // empty, space, pipe, quote, and UTF-8 values.
+        let stub = r#"tcapi() {
+ case "$3" in
+  plain) printf 'Yes' ;;
+  empty) printf '' ;;
+  space) printf 'hello world' ;;
+  special) printf "a|b'c\nline2" ;;
+  utf8) printf '测试SSID' ;;
+ esac
+}
+"#;
+        let read_fn = INVENTORY
+            .split("root=$(tcapi show Wan)")
+            .next()
+            .expect("INVENTORY defines read_fields");
+        let script = format!("{stub}{read_fn}read_fields N plain empty space special utf8\n");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<_> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines[0], "S|N|plain|Yes");
+        assert_eq!(lines[1], "S|N|empty|");
+        assert!(
+            lines[2].starts_with("V|N|space|68656c6c6f20776f726c64"),
+            "got {}",
+            lines[2]
+        );
+        assert!(lines[3].starts_with("V|N|special|"), "got {}", lines[3]);
+        assert!(lines[4].starts_with("V|N|utf8|"), "got {}", lines[4]);
     }
 
     #[test]

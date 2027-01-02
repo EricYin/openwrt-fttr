@@ -1053,6 +1053,7 @@ fn failed_cleanup_withdraws_onu_and_quarantines_slot_and_serial() {
     assert!(session.deactivate_onu(0, &[], &[], &mut no_sleep).is_err());
     assert!(session.onu(0).is_none());
     assert!(session.has_pending_cleanup());
+    assert!(session.has_failed_cleanup());
     assert!(session
         .process_o3_sn_discovery(serial_number, OnuUpstreamRate::Rate1p25G, &mut no_sleep)
         .is_err());
@@ -1063,6 +1064,62 @@ fn failed_cleanup_withdraws_onu_and_quarantines_slot_and_serial() {
             .0,
         0
     );
+}
+
+#[test]
+fn in_flight_retirement_keeps_slot_reserved_without_tripping_failed_cleanup() {
+    let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+    session.initialize(&mut no_sleep).unwrap();
+    let serial_number = *b"TEST\x00\x00\x00\x46";
+    session.onus.insert(0, active_onu(0, serial_number));
+    assert!(session.retire_onu(0));
+    assert!(session.has_pending_cleanup());
+    assert!(!session.has_failed_cleanup());
+    assert!(session
+        .cleanup_retired_onu(0, &[], &[], &mut no_sleep)
+        .is_ok());
+    assert!(!session.has_pending_cleanup());
+    assert!(!session.has_failed_cleanup());
+}
+
+#[test]
+fn carrier_failure_survives_successful_backend_cleanup() {
+    let mut session = FslOltSession::new(SimBus::new(), OltSessionConfig::default());
+    session.initialize(&mut no_sleep).unwrap();
+    let serial_number = *b"TEST\x00\x00\x00\x47";
+    session.onus.insert(0, active_onu(0, serial_number));
+    assert!(session.retire_onu(0));
+    let t0 = Instant::now();
+    session.mark_cleanup_failed(0, crate::platform::cleanup::CleanupSteps::CARRIER, t0);
+    assert!(session
+        .cleanup_retired_onu(0, &[], &[], &mut no_sleep)
+        .is_ok());
+    assert!(session.has_pending_cleanup());
+    assert!(session.has_failed_cleanup());
+    assert!(!session.has_failed_backend_cleanup());
+    assert!(session.cleanup.is_reserved(0));
+    assert_ne!(
+        session
+            .allocate_onu_slot(b"TEST\x00\x00\x00\x48")
+            .unwrap()
+            .1,
+        0
+    );
+
+    assert!(session.due_carrier_retries(t0).is_empty());
+    let due = session.due_carrier_retries(t0 + Duration::from_secs(1));
+    assert_eq!(due, vec![0]);
+    assert_eq!(
+        session.resolve_carrier_retry(0, true, t0 + Duration::from_secs(1)),
+        2
+    );
+    assert_eq!(
+        session.resolve_carrier_retry(0, false, t0 + Duration::from_secs(3)),
+        0
+    );
+    assert!(!session.has_pending_cleanup());
+    assert!(!session.has_failed_cleanup());
+    assert!(!session.cleanup.is_reserved(0));
 }
 
 #[test]

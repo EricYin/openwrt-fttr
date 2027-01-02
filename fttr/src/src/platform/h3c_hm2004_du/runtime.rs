@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::activation::{clear_offline_hardware, RangingSession};
 use crate::ipc::{self, SubDevice};
 use crate::model::IpcResponse;
+use crate::platform::cleanup::{self, CleanupSteps, SlotCleanupState};
 use crate::platform::context::PlatformContext;
 use crate::platform::h3c_hm2004_du::{
     calibration as optical_calibration, diagnostics as fpga_diag, firmware as fpga, fmcs as bosa,
@@ -20,7 +21,7 @@ use crate::pon_engine::ploam::{
     PLOAM_UPSTREAM_PASSWORD,
 };
 use crate::pon_engine::PonEngine;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 mod calibration;
 use crate::controller::ipc_server;
@@ -39,12 +40,68 @@ pub(super) fn slot_epochs() -> &'static SlotEpochRegistry {
     &SLOT_EPOCHS
 }
 
+fn cleanup_due_slots<L>(
+    pending_cleanup: &mut SlotCleanupState,
+    now: Instant,
+    mut try_lock: impl FnMut(u8) -> Option<L>,
+    mut withdraw_carrier: impl FnMut(u8) -> CleanupSteps,
+    mut clear_backend: impl FnMut(u8) -> io::Result<()>,
+    mut on_complete: impl FnMut(u8),
+) {
+    for entry in pending_cleanup.due_entries(now) {
+        let id = entry.id;
+        let Some(_lock) = try_lock(id) else {
+            continue;
+        };
+        let mut remaining = CleanupSteps::NONE;
+        if entry.steps.contains(CleanupSteps::CARRIER) {
+            remaining |= withdraw_carrier(id);
+        }
+        if entry.steps.is_empty() || entry.steps.contains(CleanupSteps::BACKEND) {
+            if let Err(error) = clear_backend(id) {
+                remaining |= CleanupSteps::BACKEND;
+                eprintln!("[-] ONU {id} offline cleanup failed; discovery held: {error}");
+            }
+        }
+        if remaining.is_empty() {
+            pending_cleanup.complete(id);
+            on_complete(id);
+        } else {
+            pending_cleanup.resolve_retry(id, remaining, now);
+        }
+    }
+}
+
+fn record_carrier_failure(
+    pending_cleanup: &mut SlotCleanupState,
+    id: u8,
+    carrier_failed: bool,
+    now: Instant,
+) {
+    if !carrier_failed {
+        return;
+    }
+    // Retiring slots still owe BACKEND cleanup, so keep BACKEND queued alongside
+    // CARRIER. If a slot is already quarantined with CARRIER only (BACKEND
+    // already completed), preserve that narrower step set.
+    let carrier_only = pending_cleanup
+        .pending_entries()
+        .into_iter()
+        .any(|entry| entry.id == id && entry.steps == CleanupSteps::CARRIER);
+    let steps = if carrier_only {
+        CleanupSteps::CARRIER
+    } else {
+        CleanupSteps::CARRIER | CleanupSteps::BACKEND
+    };
+    pending_cleanup.mark_quarantined(id, steps, now);
+}
+
 fn retire_online(
     id: u8,
     online: &mut BTreeMap<u8, RangingSession>,
     services: &mut super::service::Services,
     engine: &Mutex<PonEngine>,
-    pending_cleanup: &mut BTreeSet<u8>,
+    pending_cleanup: &mut SlotCleanupState,
     reason: &str,
 ) {
     if online.remove(&id).is_some() {
@@ -52,8 +109,9 @@ fn retire_online(
         let identity = services.registration_identity(id);
         services.stop(id);
         engine.lock().unwrap().mark_offline(id, identity.as_ref());
-        let _ = super::vport::set_port_up(id, false);
-        pending_cleanup.insert(id);
+        pending_cleanup.begin_retire(id);
+        let failed = cleanup::withdraw_carrier_step("HM2004", id, super::vport::set_port_up);
+        record_carrier_failure(pending_cleanup, id, !failed.is_empty(), Instant::now());
         println!("[-] ONU {id} left O5 ({reason}); independent cleanup scheduled");
     }
 }
@@ -64,7 +122,7 @@ pub(crate) struct RuntimeOptics<'a> {
     pub stopping: &'a AtomicBool,
     pub ranging: &'a mut Option<RangingSession>,
     pub online: &'a mut BTreeMap<u8, RangingSession>,
-    pub pending_cleanup: &'a mut BTreeSet<u8>,
+    pub pending_cleanup: &'a mut SlotCleanupState,
     pub services: &'a mut super::service::Services,
     pub engine: &'a Mutex<PonEngine>,
     #[cfg(feature = "npu")]
@@ -76,14 +134,17 @@ impl RuntimeOptics<'_> {
         &mut self,
         mut lower_carrier: impl FnMut(u8) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.pending_cleanup.extend(self.online.keys().copied());
+        for &id in self.online.keys() {
+            self.pending_cleanup.begin_retire(id);
+        }
         if let Some(session) = self.ranging.take() {
-            self.pending_cleanup.insert(session.id);
+            self.pending_cleanup.begin_retire(session.id);
         }
         self.online.clear();
         slot_epochs().clear_all();
         let mut errors = Vec::new();
-        for &id in self.pending_cleanup.iter() {
+        for entry in self.pending_cleanup.pending_entries() {
+            let id = entry.id;
             let identity = self.services.registration_identity(id);
             self.services.stop(id);
             match self.engine.lock() {
@@ -91,6 +152,7 @@ impl RuntimeOptics<'_> {
                 Err(error) => errors.push(error.to_string()),
             }
             if let Err(error) = lower_carrier(id) {
+                record_carrier_failure(self.pending_cleanup, id, true, Instant::now());
                 errors.push(format!("ONU {id} carrier: {error}"));
             }
         }
@@ -142,7 +204,7 @@ impl OpticalBackend for RuntimeOptics<'_> {
         self.ready
     }
     fn cleanup_pending(&self) -> bool {
-        !self.pending_cleanup.is_empty()
+        self.pending_cleanup.has_pending()
     }
     fn quiesce(&mut self) -> io::Result<()> {
         #[cfg(feature = "npu")]
@@ -156,6 +218,12 @@ impl OpticalBackend for RuntimeOptics<'_> {
         });
         // Lower all pending ports under a single VPORT_LOCK after watch services stop.
         let down_result = super::vport::set_ports_down(&down_ids);
+        if down_result.is_err() {
+            let now = Instant::now();
+            for &id in &down_ids {
+                record_carrier_failure(self.pending_cleanup, id, true, now);
+            }
+        }
         match (quiesce_result, down_result) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
@@ -945,7 +1013,7 @@ async fn run_async(platform: PlatformContext) {
             // 16..31 map directly to ONU-ID slots 0..15; no ACK is guessed.
             let mut ranging: Option<RangingSession> = None;
             let mut online: BTreeMap<u8, RangingSession> = BTreeMap::new();
-            let mut pending_cleanup = BTreeSet::new();
+            let mut pending_cleanup = SlotCleanupState::new();
             let mut services = super::service::Services::new(platform, service_states);
             #[cfg(feature = "device-hwtc")]
             let mut private_ploam = crate::devices::hwtc::PrivatePloamManager::<()>::default();
@@ -1061,23 +1129,59 @@ async fn run_async(platform: PlatformContext) {
                         }
                     }
                 }
-                for id in pending_cleanup.clone() {
-                    if let Ok(_lock) = crate::platform::openwrt::onu_lock::lock_onu(id) {
+                let now = Instant::now();
+                cleanup_due_slots(
+                    &mut pending_cleanup,
+                    now,
+                    |id| {
+                        let lock = crate::platform::openwrt::onu_lock::lock_onu(id).ok()?;
                         slot_epochs().deactivate(id);
-                        match clear_offline_hardware(id) {
-                            Ok(()) => {
-                                pending_cleanup.remove(&id);
-                                last_disc = Instant::now() - Duration::from_secs(1);
-                                last_grant = Instant::now() - Duration::from_secs(1);
-                                println!("[+] ONU {id} offline cleanup complete; fresh discovery enabled");
-                            }
-                            Err(e) => eprintln!(
-                                "[-] ONU {id} offline cleanup failed; discovery held: {e}"
-                            ),
-                        }
+                        Some(lock)
+                    },
+                    |id| cleanup::withdraw_carrier_step("HM2004", id, super::vport::set_port_up),
+                    clear_offline_hardware,
+                    |id| {
+                        last_disc = Instant::now() - Duration::from_secs(1);
+                        last_grant = Instant::now() - Duration::from_secs(1);
+                        println!("[+] ONU {id} offline cleanup complete; fresh discovery enabled");
+                    },
+                );
+                if pending_cleanup.has_pending() {
+                    // Hold discovery, grants, and new activations until hardware
+                    // cleanup finishes, but keep retiring dead/rebooting online
+                    // ONUs and refreshing auth so a single failing slot backoff
+                    // never freezes healthy siblings for up to 30s.
+                    let now = Instant::now();
+                    let reboot_pending = services.reboot_pending(now);
+                    let departures: Vec<_> = {
+                        let states = services.states.lock().unwrap();
+                        online
+                            .iter()
+                            .filter_map(|(&id, session)| {
+                                let state = states.get(&id);
+                                if reboot_pending.contains(&id) {
+                                    return Some((id, "OMCI reboot acknowledged"));
+                                }
+                                let evidence = state
+                                    .map(|state| *state.omci_evidence.lock().unwrap())
+                                    .unwrap_or_default();
+                                session
+                                    .online_expired(now, evidence)
+                                    .then_some((id, "upstream liveness expired"))
+                            })
+                            .collect()
+                    };
+                    for (id, reason) in departures {
+                        retire_online(
+                            id,
+                            &mut online,
+                            &mut services,
+                            &pon_engine_ploam,
+                            &mut pending_cleanup,
+                            reason,
+                        );
                     }
-                }
-                if !pending_cleanup.is_empty() {
+                    services.refresh_auth();
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
@@ -1280,7 +1384,7 @@ async fn run_async(platform: PlatformContext) {
                                 }
                             };
                             let onu_id = onu.onu_id;
-                            if online.contains_key(&onu_id) || pending_cleanup.contains(&onu_id) {
+                            if online.contains_key(&onu_id) || pending_cleanup.is_reserved(onu_id) {
                                 drop(engine);
                                 continue;
                             }
@@ -1467,11 +1571,16 @@ async fn run_async(platform: PlatformContext) {
                     let id = session.id;
                     println!("[-] ONU {id} activation expired (confirmed={}); revoke O5/EqD and re-register", session.confirmed);
                     pon_engine_ploam.lock().unwrap().mark_offline(id, None);
-                    if let Err(e) = super::vport::set_port_up(id, false) {
-                        eprintln!("[-] ONU {id} port down: {e}");
-                    }
+                    pending_cleanup.begin_retire(id);
+                    let failed =
+                        cleanup::withdraw_carrier_step("HM2004", id, super::vport::set_port_up);
+                    record_carrier_failure(
+                        &mut pending_cleanup,
+                        id,
+                        !failed.is_empty(),
+                        Instant::now(),
+                    );
                     ranging = None;
-                    pending_cleanup.insert(id);
                 }
 
                 if last_report.elapsed() >= Duration::from_secs(30) {
@@ -1721,5 +1830,144 @@ mod lifecycle_tests {
         // A measured but never confirmed activation must not remain O4 forever.
         session.confirmed = false;
         assert!(session.expired(start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn cleanup_due_slots_runs_retiring_now_and_backs_off_only_failed_steps() {
+        let mut pending = SlotCleanupState::new();
+        let t0 = Instant::now();
+        pending.begin_retire(1);
+        pending.mark_quarantined(2, CleanupSteps::CARRIER, t0);
+
+        let mut carrier_calls = Vec::new();
+        let mut backend_calls = Vec::new();
+        let mut completed = Vec::new();
+
+        // At t0+10ms: retiring slot 1 runs backend immediately; quarantined slot 2 waits.
+        cleanup_due_slots(
+            &mut pending,
+            t0 + Duration::from_millis(10),
+            |_| Some(()),
+            |id| {
+                carrier_calls.push(id);
+                CleanupSteps::NONE
+            },
+            |id| {
+                backend_calls.push(id);
+                Err(io::Error::other("fpga busy"))
+            },
+            |id| completed.push(id),
+        );
+        assert!(carrier_calls.is_empty());
+        assert_eq!(backend_calls, [1]);
+        assert!(completed.is_empty());
+
+        // At t0+500ms: both slots are in backoff; neither should be retried.
+        cleanup_due_slots(
+            &mut pending,
+            t0 + Duration::from_millis(500),
+            |_| Some(()),
+            |id| {
+                carrier_calls.push(id);
+                CleanupSteps::NONE
+            },
+            |id| {
+                backend_calls.push(id);
+                Ok(())
+            },
+            |id| completed.push(id),
+        );
+        assert!(carrier_calls.is_empty());
+        assert_eq!(backend_calls, [1]);
+
+        // At t0+1s: slot 2 retries ONLY carrier; slot 1 still waits until t0+1010ms.
+        cleanup_due_slots(
+            &mut pending,
+            t0 + Duration::from_secs(1),
+            |_| Some(()),
+            |id| {
+                carrier_calls.push(id);
+                CleanupSteps::NONE
+            },
+            |id| {
+                backend_calls.push(id);
+                Ok(())
+            },
+            |id| completed.push(id),
+        );
+        assert_eq!(carrier_calls, [2]);
+        assert_eq!(backend_calls, [1]);
+        assert_eq!(completed, [2]);
+        assert!(!pending.is_reserved(2));
+        assert!(pending.is_reserved(1));
+    }
+
+    #[test]
+    fn carrier_failure_on_retiring_slot_preserves_backend_cleanup() {
+        let mut pending = SlotCleanupState::new();
+        let t0 = Instant::now();
+        pending.begin_retire(3);
+        record_carrier_failure(&mut pending, 3, true, t0);
+
+        let mut carrier_calls = Vec::new();
+        let mut backend_calls = Vec::new();
+        let mut completed = Vec::new();
+
+        // At t0+1s: carrier succeeds, backend fails; only BACKEND remains queued.
+        cleanup_due_slots(
+            &mut pending,
+            t0 + Duration::from_secs(1),
+            |_| Some(()),
+            |id| {
+                carrier_calls.push(id);
+                CleanupSteps::NONE
+            },
+            |id| {
+                backend_calls.push(id);
+                Err(io::Error::other("fpga busy"))
+            },
+            |id| completed.push(id),
+        );
+        assert_eq!(carrier_calls, [3]);
+        assert_eq!(backend_calls, [3]);
+        assert!(completed.is_empty());
+        assert_eq!(
+            pending.pending_entries(),
+            [crate::platform::cleanup::PendingSlot {
+                id: 3,
+                steps: CleanupSteps::BACKEND,
+            }]
+        );
+
+        // At t0+3s (2s backoff): only BACKEND retries, then slot completes.
+        cleanup_due_slots(
+            &mut pending,
+            t0 + Duration::from_secs(3),
+            |_| Some(()),
+            |id| {
+                carrier_calls.push(id);
+                CleanupSteps::NONE
+            },
+            |id| {
+                backend_calls.push(id);
+                Ok(())
+            },
+            |id| completed.push(id),
+        );
+        assert_eq!(carrier_calls, [3]);
+        assert_eq!(backend_calls, [3, 3]);
+        assert_eq!(completed, [3]);
+        assert!(!pending.is_reserved(3));
+
+        // A slot already quarantined with CARRIER only must stay CARRIER only.
+        pending.mark_quarantined(4, CleanupSteps::CARRIER, t0);
+        record_carrier_failure(&mut pending, 4, true, t0 + Duration::from_secs(1));
+        assert_eq!(
+            pending.pending_entries(),
+            [crate::platform::cleanup::PendingSlot {
+                id: 4,
+                steps: CleanupSteps::CARRIER,
+            }]
+        );
     }
 }

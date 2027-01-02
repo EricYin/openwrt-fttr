@@ -30,7 +30,7 @@ struct Coordinator {
     lan: LanContext,
     transactions: Transactions,
     leases: BTreeMap<[u8; 6], Lease>,
-    syn_attempts: BTreeMap<(String, [u8; 6]), SynObservation>,
+    syn_attempts: BTreeMap<(String, [u8; 6], Ipv4Addr), SynObservation>,
     trials: BTreeMap<String, TrialState>,
     failed_trials: BTreeMap<(String, [u8; 6]), Instant>,
     verified_endpoints: BTreeMap<(String, [u8; 6]), (Ipv4Addr, Ipv4Addr, u64)>,
@@ -97,34 +97,55 @@ pub(super) fn observe_dhcp_payload(payload: &[u8], source: Ipv4Addr, now_inst: I
     }
 }
 
+const MAX_SYN_ATTEMPTS: usize = 128;
+
+fn record_syn(
+    syn_attempts: &mut BTreeMap<(String, [u8; 6], Ipv4Addr), SynObservation>,
+    upstream_gateway: Option<Ipv4Addr>,
+    iface: &str,
+    syn: MqttSyn,
+    now_inst: Instant,
+    epoch_secs: u64,
+) -> bool {
+    let key = (iface.to_owned(), syn.ethernet_source, syn.destination);
+    let matches_gw = upstream_gateway.is_none_or(|gw| syn.destination == gw);
+    if syn_attempts.len() >= MAX_SYN_ATTEMPTS && !syn_attempts.contains_key(&key) {
+        syn_attempts
+            .retain(|_, v| now_inst.saturating_duration_since(v.observed_at) <= SYN_FRESHNESS);
+        if syn_attempts.len() >= MAX_SYN_ATTEMPTS {
+            if !matches_gw {
+                return false;
+            }
+            let Some(evict_key) = syn_attempts
+                .iter()
+                .filter(|(_, v)| upstream_gateway.is_some_and(|gw| v.destination != gw))
+                .min_by_key(|(_, v)| v.observed_at)
+                .map(|(k, _)| k.clone())
+            else {
+                return false;
+            };
+            syn_attempts.remove(&evict_key);
+        }
+    }
+    let is_new_or_changed = syn_attempts
+        .get(&key)
+        .is_none_or(|prev| prev.source != syn.source);
+    syn_attempts.insert(
+        key,
+        SynObservation {
+            source: syn.source,
+            destination: syn.destination,
+            observed_at: now_inst,
+            epoch_secs,
+        },
+    );
+    matches_gw && is_new_or_changed
+}
+
 pub(super) fn observe_syn(iface: &str, syn: MqttSyn, now_inst: Instant, epoch_secs: u64) {
     let should_wake = if let Ok(mut c) = coordinator().lock() {
-        if c.syn_attempts.len() >= 128
-            && !c
-                .syn_attempts
-                .contains_key(&(iface.to_owned(), syn.ethernet_source))
-        {
-            c.syn_attempts
-                .retain(|_, v| now_inst.saturating_duration_since(v.observed_at) <= SYN_FRESHNESS);
-            if c.syn_attempts.len() >= 128 {
-                return;
-            }
-        }
-        let key = (iface.to_owned(), syn.ethernet_source);
-        let is_new_or_changed = c
-            .syn_attempts
-            .get(&key)
-            .is_none_or(|prev| prev.source != syn.source || prev.destination != syn.destination);
-        c.syn_attempts.insert(
-            key,
-            SynObservation {
-                source: syn.source,
-                destination: syn.destination,
-                observed_at: now_inst,
-                epoch_secs,
-            },
-        );
-        is_new_or_changed
+        let gw = c.lan.upstream_gateway;
+        record_syn(&mut c.syn_attempts, gw, iface, syn, now_inst, epoch_secs)
     } else {
         false
     };
@@ -511,7 +532,7 @@ pub(crate) fn tick(
             }
         } else if lan.origin == Origin::Upstream {
             if let (Some(lan_ip), Some(gw)) = (lan.lan_ip, lan.upstream_gateway) {
-                if let Some(syn) = c.syn_attempts.get(&(iface.clone(), mac)) {
+                if let Some(syn) = c.syn_attempts.get(&(iface.clone(), mac, gw)) {
                     if syn.destination == gw
                         && same_subnet(syn.source, lan_ip, lan.lan_mask)
                         && syn.source != lan_ip
@@ -821,7 +842,7 @@ fn resolve_candidate_mac(
     verified_mac_str: Option<&str>,
     fdb_macs: &[String],
     lan: &LanContext,
-    syn_attempts: &BTreeMap<(String, [u8; 6]), SynObservation>,
+    syn_attempts: &BTreeMap<(String, [u8; 6], Ipv4Addr), SynObservation>,
     trials: &mut BTreeMap<String, TrialState>,
     failed_trials: &mut BTreeMap<(String, [u8; 6]), Instant>,
     now_inst: Instant,
@@ -859,8 +880,9 @@ fn resolve_candidate_mac(
 
     let mut syn_candidates: Vec<([u8; 6], SynObservation)> = syn_attempts
         .iter()
-        .filter(|((syn_iface, mac), syn)| {
+        .filter(|((syn_iface, mac, dest), syn)| {
             syn_iface == iface
+                && *dest == gw
                 && fdb_set.contains(mac)
                 && syn.destination == gw
                 && same_subnet(syn.source, lan_ip, lan.lan_mask)
@@ -868,7 +890,7 @@ fn resolve_candidate_mac(
                 && !lan.local_lease_ips.contains(&syn.source)
                 && !lan.local_leases_by_mac.contains_key(mac)
         })
-        .map(|((_, mac), syn)| (*mac, *syn))
+        .map(|((_, mac, _), syn)| (*mac, *syn))
         .collect();
 
     if syn_candidates.is_empty() {
@@ -1122,31 +1144,32 @@ mod tests {
         let hl_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         let client_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 
+        let gw = Ipv4Addr::new(192, 0, 2, 1);
         let mut syn_attempts = BTreeMap::new();
         syn_attempts.insert(
-            ("fttr1".into(), client_mac),
+            ("fttr1".into(), client_mac, gw),
             SynObservation {
                 source: Ipv4Addr::new(192, 0, 2, 200),
-                destination: Ipv4Addr::new(192, 0, 2, 1),
+                destination: gw,
                 observed_at: now,
                 epoch_secs: 100,
             },
         );
         syn_attempts.insert(
-            ("fttr1".into(), hl_mac),
+            ("fttr1".into(), hl_mac, gw),
             SynObservation {
                 source: Ipv4Addr::new(192, 0, 2, 244),
-                destination: Ipv4Addr::new(192, 0, 2, 1),
+                destination: gw,
                 observed_at: now - Duration::from_secs(1),
                 epoch_secs: 99,
             },
         );
         // Non-FDB MAC must be ignored even with a newer SYN.
         syn_attempts.insert(
-            ("fttr1".into(), [0x02, 0x00, 0x00, 0x00, 0x00, 0x99]),
+            ("fttr1".into(), [0x02, 0x00, 0x00, 0x00, 0x00, 0x99], gw),
             SynObservation {
                 source: Ipv4Addr::new(192, 0, 2, 201),
-                destination: Ipv4Addr::new(192, 0, 2, 1),
+                destination: gw,
                 observed_at: now + Duration::from_secs(1),
                 epoch_secs: 101,
             },
@@ -1227,5 +1250,77 @@ mod tests {
             }
             _ => panic!("expected cooldown once all candidates expired"),
         }
+    }
+
+    #[test]
+    fn stray_non_gateway_syn_does_not_overwrite_or_evict_gateway_syn() {
+        let now = Instant::now();
+        let gw = Ipv4Addr::new(192, 0, 2, 1);
+        let fallback = Ipv4Addr::new(192, 168, 1, 1);
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
+        let mut syn_attempts = BTreeMap::new();
+
+        assert!(record_syn(
+            &mut syn_attempts,
+            Some(gw),
+            "fttr3",
+            MqttSyn {
+                ethernet_source: mac,
+                source: Ipv4Addr::new(192, 0, 2, 245),
+                destination: gw,
+            },
+            now,
+            100,
+        ));
+        // Stock firmware fallback probe to 192.168.1.1:1883 must neither wake nor clobber gw entry.
+        assert!(!record_syn(
+            &mut syn_attempts,
+            Some(gw),
+            "fttr3",
+            MqttSyn {
+                ethernet_source: mac,
+                source: Ipv4Addr::new(192, 0, 2, 245),
+                destination: fallback,
+            },
+            now + Duration::from_secs(1),
+            101,
+        ));
+        let saved = syn_attempts.get(&("fttr3".into(), mac, gw)).unwrap();
+        assert_eq!(saved.destination, gw);
+        assert_eq!(saved.epoch_secs, 100);
+
+        // Saturate with stray non-gateway entries; a real gateway SYN evicts an oldest stray one.
+        for i in 0..MAX_SYN_ATTEMPTS {
+            let stray_mac = [0x02, 0x00, 0x00, 0x00, (i / 256) as u8, (i % 256) as u8];
+            let _ = record_syn(
+                &mut syn_attempts,
+                Some(gw),
+                "fttr3",
+                MqttSyn {
+                    ethernet_source: stray_mac,
+                    source: Ipv4Addr::new(192, 0, 2, 200),
+                    destination: fallback,
+                },
+                now + Duration::from_secs(2),
+                200 + i as u64,
+            );
+        }
+        assert_eq!(syn_attempts.len(), MAX_SYN_ATTEMPTS);
+        let new_mac = [0x02, 0x00, 0x00, 0x01, 0x00, 0x01];
+        assert!(record_syn(
+            &mut syn_attempts,
+            Some(gw),
+            "fttr3",
+            MqttSyn {
+                ethernet_source: new_mac,
+                source: Ipv4Addr::new(192, 0, 2, 246),
+                destination: gw,
+            },
+            now + Duration::from_secs(3),
+            300,
+        ));
+        assert!(syn_attempts.contains_key(&("fttr3".into(), mac, gw)));
+        assert!(syn_attempts.contains_key(&("fttr3".into(), new_mac, gw)));
+        assert_eq!(syn_attempts.len(), MAX_SYN_ATTEMPTS);
     }
 }

@@ -135,10 +135,12 @@ fn with_session<T>(f: impl FnOnce(&mut FslOltSession<Device>) -> io::Result<T>) 
     f(session)
 }
 
+const MAX_CARRIER_RETRY_ATTEMPTS: u8 = 4;
+
 fn session_fault(session: &FslOltSession<Device>) -> Option<&'static str> {
     session.bus().fault().or_else(|| {
         (session.needs_reconciliation()
-            || session.has_pending_cleanup()
+            || session.has_failed_backend_cleanup()
             || runtime_state().revoke_failed.load(Ordering::Acquire))
         .then_some("hardware state requires full reinitialization")
     })
@@ -961,25 +963,23 @@ impl OpticalBackend for RuntimeOptics<'_> {
             npu.withdraw();
         }
         let mut errors = Vec::new();
-        let retired = match with_session(|session| {
-            let already_quarantined = session.has_pending_cleanup();
+        let (retired, already_quarantined) = match with_session(|session| {
+            let already_quarantined = session.has_failed_cleanup();
             let ids = session.managed_ids();
             for &id in &ids {
                 session.retire_onu(id);
             }
-            if already_quarantined {
-                return Err(io::Error::other(
-                    "FSL session already has quarantined slots",
-                ));
-            }
-            Ok(ids)
+            Ok((ids, already_quarantined))
         }) {
-            Ok(ids) => ids,
+            Ok(result) => result,
             Err(error) => {
                 errors.push(error.to_string());
-                Vec::new()
+                (Vec::new(), false)
             }
         };
+        if already_quarantined {
+            errors.push("FSL session already has quarantined slots".to_string());
+        }
         if let Ok(mut status) = runtime_state().status.lock() {
             *status = Arc::default();
         }
@@ -1000,6 +1000,20 @@ impl OpticalBackend for RuntimeOptics<'_> {
         }
         self.services.stop_all();
         if let Err(error) = super::vport::bring_all_ports_down() {
+            let now = Instant::now();
+            if let Err(mark_error) = with_session(|session| {
+                for &id in &retired {
+                    session.mark_cleanup_failed(
+                        id,
+                        crate::platform::cleanup::CleanupSteps::CARRIER,
+                        now,
+                    );
+                }
+                Ok(())
+            }) {
+                runtime_state().revoke_failed.store(true, Ordering::Release);
+                errors.push(mark_error.to_string());
+            }
             errors.push(error.to_string());
         }
         for id in retired {
@@ -2513,9 +2527,29 @@ async fn run_async(platform: PlatformContext) {
                                 queues.remove(&id);
                             }
                             services.stop(id);
-                            if let Err(error) = super::vport::set_port_up(id, false) {
-                                eprintln!("[-] FSL ONU {id} VPORT withdrawal failed: {error}");
-                                runtime_state().revoke_failed.store(true, Ordering::Release);
+                            if crate::platform::cleanup::withdraw_carrier(
+                                "FSL",
+                                id,
+                                super::vport::set_port_up,
+                            )
+                            .is_err()
+                            {
+                                // Keep the slot quarantined for bounded CARRIER retries
+                                // instead of immediately resetting healthy sibling ONUs.
+                                let now = Instant::now();
+                                if let Err(mark_error) = with_session(|session| {
+                                    session.mark_cleanup_failed(
+                                        id,
+                                        crate::platform::cleanup::CleanupSteps::CARRIER,
+                                        now,
+                                    );
+                                    Ok(())
+                                }) {
+                                    eprintln!(
+                                        "[-] FSL ONU {id} failed to record CARRIER quarantine: {mark_error}; escalating to session reset"
+                                    );
+                                    runtime_state().revoke_failed.store(true, Ordering::Release);
+                                }
                             }
                         }
                         // Withdraw retired registrations before publishing alarms,
@@ -2536,6 +2570,49 @@ async fn run_async(platform: PlatformContext) {
                             }) {
                                 eprintln!("[-] FSL ONU {id} cleanup failed: {error}");
                                 break;
+                            }
+                        }
+                        let due_carrier_retries = match with_session(|session| {
+                            Ok(session.due_carrier_retries(Instant::now()))
+                        }) {
+                            Ok(retries) => retries,
+                            Err(error) => {
+                                eprintln!(
+                                    "[-] FSL carrier retry query failed: {error}; escalating to session reset"
+                                );
+                                runtime_state().revoke_failed.store(true, Ordering::Release);
+                                Vec::new()
+                            }
+                        };
+                        for id in due_carrier_retries {
+                            let failed = crate::platform::cleanup::withdraw_carrier(
+                                "FSL",
+                                id,
+                                super::vport::set_port_up,
+                            )
+                            .is_err();
+                            let now = Instant::now();
+                            match with_session(|session| {
+                                Ok(session.resolve_carrier_retry(id, failed, now))
+                            }) {
+                                Ok(_) if !failed => {
+                                    println!(
+                                        "[+] FSL ONU {id} deferred VPORT withdrawal succeeded; slot released"
+                                    );
+                                }
+                                Ok(attempts) if attempts >= MAX_CARRIER_RETRY_ATTEMPTS => {
+                                    eprintln!(
+                                        "[-] FSL ONU {id} VPORT withdrawal failed {attempts} times; escalating to session reset"
+                                    );
+                                    runtime_state().revoke_failed.store(true, Ordering::Release);
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    eprintln!(
+                                        "[-] FSL ONU {id} failed to update CARRIER retry state: {error}; escalating to session reset"
+                                    );
+                                    runtime_state().revoke_failed.store(true, Ordering::Release);
+                                }
                             }
                         }
                         if poll_failures >= 3 || with_session(|session| Ok(session_fault(session).is_some())).unwrap_or(true)

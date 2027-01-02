@@ -42,10 +42,57 @@ where
     pub set_port_up: F,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkerEffect {
     Probe,
     Responsive,
     RebootAccepted,
+}
+
+/// Shared diagnostic policy across health monitors: a successful read-only
+/// exchange counts as fresh liveness evidence, while a failure triggers an
+/// immediate probe. Only an accepted/uncertain reboot closes the port eagerly;
+/// otherwise `PortGate`'s stale deadline remains the fail-closed backstop.
+fn diagnostic_effect(ok: bool) -> WorkerEffect {
+    if ok {
+        WorkerEffect::Responsive
+    } else {
+        WorkerEffect::Probe
+    }
+}
+
+/// Records fresh OMCI evidence only after `PortGate` accepts the response.
+/// When the gate transitions from closed to open, logs `VERIFIED_LINK_ENABLED`
+/// and initializes the telemetry schedule uniformly for both periodic GETs and
+/// diagnostic exchanges.
+///
+/// Returns `Ok(false)` when `cancellation` fired during a failing gate switch
+/// so callers exit cleanly without duplicating cancellation checks.
+fn record_responsive(
+    gate: &PortGate,
+    evidence: Option<&Mutex<OmciEvidence>>,
+    cancellation: &AtomicBool,
+    iface: &str,
+    last_response: &mut Instant,
+    next_telemetry: &mut Option<Instant>,
+    now: Instant,
+) -> io::Result<bool> {
+    let opened = match gate.responsive(now) {
+        Ok(opened) => opened,
+        Err(_) if cancellation.load(Ordering::Acquire) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    *last_response = now;
+    record_liveness(evidence, Some(now));
+    if opened {
+        println!(
+            "VERIFIED_LINK_ENABLED interface={iface} OMCI_GET=true watch=true; management/Wi-Fi requires separate verification"
+        );
+    }
+    if next_telemetry.is_none() {
+        *next_telemetry = Some(now);
+    }
+    Ok(true)
 }
 
 /// Dispatch one request on the monitor that owns this ONU's OMCI transport.
@@ -79,31 +126,24 @@ fn dispatch_worker_request(
             let result = omci_mailbox::execute(platform, &request, cancellation.clone());
             let ok = result.is_ok();
             let _ = request.reply.send(result);
-            Ok(if ok {
-                WorkerEffect::Responsive
-            } else {
-                WorkerEffect::Probe
-            })
+            Ok(diagnostic_effect(ok))
         }
         inventory::WorkerRequest::Fec(request) => {
-            // Explicit diagnostics can outlive the liveness deadline; close the VPORT
-            // until the following liveness GET confirms the ONU is still responsive.
             collector.interrupt_upload();
-            gate.close()?;
             let result = fec::run(platform, &request, Some(cancellation.clone()));
+            let ok = result.is_ok();
             let _ = request.reply.send(result);
-            Ok(WorkerEffect::Probe)
+            Ok(diagnostic_effect(ok))
         }
         inventory::WorkerRequest::Attribute(request) => {
             collector.interrupt_upload();
-            gate.close()?;
             let result = attribute_probe::run(platform, &request, Some(cancellation.clone()));
+            let ok = result.is_ok();
             let _ = request.reply.send(result);
-            Ok(WorkerEffect::Probe)
+            Ok(diagnostic_effect(ok))
         }
         inventory::WorkerRequest::Mib(request) => {
             collector.interrupt_upload();
-            gate.close()?;
             let result = if Instant::now() >= request.deadline {
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -120,8 +160,9 @@ fn dispatch_worker_request(
                     request.registration,
                 )
             };
+            let ok = result.is_ok();
             let _ = request.reply.send(result);
-            Ok(WorkerEffect::Probe)
+            Ok(diagnostic_effect(ok))
         }
     }
 }
@@ -204,9 +245,18 @@ where
             )? {
                 WorkerEffect::RebootAccepted => return Ok(()),
                 WorkerEffect::Responsive => {
-                    last_response = Instant::now();
-                    record_liveness(Some(evidence), Some(last_response));
-                    let _ = gate.responsive(last_response);
+                    if !record_responsive(
+                        &gate,
+                        Some(evidence),
+                        &cancellation,
+                        iface,
+                        &mut last_response,
+                        &mut next_telemetry,
+                        Instant::now(),
+                    )? {
+                        return Ok(());
+                    }
+                    next_get = last_response + Duration::from_secs(5);
                 }
                 WorkerEffect::Probe => next_get = Instant::now(),
             }
@@ -216,15 +266,16 @@ where
                 session.get(256, 0, 0x8000)
             }) {
                 Ok(_) => {
-                    last_response = Instant::now();
-                    record_liveness(Some(evidence), Some(last_response));
-                    if gate.responsive(last_response)? {
-                        println!(
-                            "VERIFIED_LINK_ENABLED interface={iface} OMCI_GET=true watch=true; management/Wi-Fi requires separate verification"
-                        );
-                    }
-                    if next_telemetry.is_none() {
-                        next_telemetry = Some(last_response);
+                    if !record_responsive(
+                        &gate,
+                        Some(evidence),
+                        &cancellation,
+                        iface,
+                        &mut last_response,
+                        &mut next_telemetry,
+                        Instant::now(),
+                    )? {
+                        return Ok(());
                     }
                 }
                 Err(_) if cancellation.load(Ordering::Acquire) => return Ok(()),
@@ -255,5 +306,92 @@ where
             }
         }
         wake.wait(&[], next_get.min(Instant::now() + Duration::from_secs(1)))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_responsive_updates_liveness_and_telemetry_only_after_gate_accepts() {
+        let fail_open = Arc::new(AtomicBool::new(true));
+        let switch_flag = fail_open.clone();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let gate = PortGate::new(
+            "test-health-common",
+            "TEST",
+            Duration::from_secs(5),
+            cancellation.clone(),
+            move |up| {
+                if up && switch_flag.load(Ordering::Acquire) {
+                    Err(io::Error::other("admit rejected"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+
+        let evidence = Mutex::new(OmciEvidence::default());
+        let initial = Instant::now() - Duration::from_secs(10);
+        let mut last_response = initial;
+        let mut next_telemetry = None;
+
+        // Failed open must leave last_response, evidence, and telemetry schedule untouched.
+        let attempt = Instant::now();
+        assert!(record_responsive(
+            &gate,
+            Some(&evidence),
+            &cancellation,
+            "fttr1",
+            &mut last_response,
+            &mut next_telemetry,
+            attempt,
+        )
+        .is_err());
+        assert_eq!(last_response, initial);
+        assert!(next_telemetry.is_none());
+        assert!(evidence.lock().unwrap().last_response.is_none());
+
+        // Failed open while cancelled exits cleanly without mutating state.
+        cancellation.store(true, Ordering::Release);
+        assert!(!record_responsive(
+            &gate,
+            Some(&evidence),
+            &cancellation,
+            "fttr1",
+            &mut last_response,
+            &mut next_telemetry,
+            attempt,
+        )
+        .unwrap());
+        assert_eq!(last_response, initial);
+        assert!(next_telemetry.is_none());
+        cancellation.store(false, Ordering::Release);
+
+        // Successful open updates liveness, opens the gate, and seeds next_telemetry.
+        fail_open.store(false, Ordering::Release);
+        let ok_at = Instant::now();
+        assert!(record_responsive(
+            &gate,
+            Some(&evidence),
+            &cancellation,
+            "fttr1",
+            &mut last_response,
+            &mut next_telemetry,
+            ok_at,
+        )
+        .unwrap());
+        assert!(gate.is_open());
+        assert_eq!(last_response, ok_at);
+        assert_eq!(next_telemetry, Some(ok_at));
+        assert_eq!(evidence.lock().unwrap().last_response, Some(ok_at));
+    }
+
+    #[test]
+    fn diagnostic_effect_treats_ok_as_responsive_and_err_as_probe() {
+        assert_eq!(diagnostic_effect(true), WorkerEffect::Responsive);
+        assert_eq!(diagnostic_effect(false), WorkerEffect::Probe);
     }
 }

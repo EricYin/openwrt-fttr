@@ -36,6 +36,7 @@ use super::{
     protocol::{Bus, Fsl},
     upstream::{OmciFrame, PloamRecord, ReceiveError},
 };
+use crate::platform::cleanup::{CleanupSteps, SlotCleanupState};
 use crate::pon_engine::ploam::PloamFrame;
 use fttr_api::OnuOpticalLoss;
 use fttr_core::diagnostics::RegisterSpace;
@@ -220,6 +221,7 @@ pub struct FslOltSession<B: Bus> {
     active_na_tconts: BTreeSet<u8>,
     onus: BTreeMap<u8, ManagedOnu>,
     retired: BTreeMap<u8, ManagedOnu>,
+    cleanup: SlotCleanupState,
     registrations: BTreeMap<u8, (u64, u64)>,
     next_epoch: u64,
     onu_pins: BTreeMap<String, u8>,
@@ -251,6 +253,7 @@ impl<B: Bus> FslOltSession<B> {
             active_na_tconts: BTreeSet::new(),
             onus: BTreeMap::new(),
             retired: BTreeMap::new(),
+            cleanup: SlotCleanupState::new(),
             registrations: BTreeMap::new(),
             next_epoch: 0,
             onu_pins: BTreeMap::new(),
@@ -465,8 +468,45 @@ impl<B: Bus> FslOltSession<B> {
         self.onus.keys().copied().collect()
     }
 
+    /// Single source of truth is `self.cleanup`; `self.retired` stores the
+    /// `ManagedOnu` snapshots for those pending IDs until backend teardown finishes.
     pub(super) fn has_pending_cleanup(&self) -> bool {
-        !self.retired.is_empty()
+        self.cleanup.has_pending()
+    }
+
+    pub(super) fn has_failed_cleanup(&self) -> bool {
+        self.cleanup.has_quarantined()
+    }
+
+    pub(super) fn has_failed_backend_cleanup(&self) -> bool {
+        self.cleanup.has_quarantined_step(CleanupSteps::BACKEND)
+    }
+
+    pub(super) fn mark_cleanup_failed(&mut self, onu_id: u8, steps: CleanupSteps, now: Instant) {
+        self.cleanup.mark_quarantined(onu_id, steps, now);
+    }
+
+    pub(super) fn due_carrier_retries(&self, now: Instant) -> Vec<u8> {
+        self.cleanup
+            .due_retries(now)
+            .into_iter()
+            .filter(|entry| {
+                entry.steps.contains(CleanupSteps::CARRIER)
+                    && !entry.steps.contains(CleanupSteps::BACKEND)
+            })
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    pub(super) fn resolve_carrier_retry(&mut self, onu_id: u8, failed: bool, now: Instant) -> u8 {
+        if failed {
+            self.cleanup
+                .resolve_retry(onu_id, CleanupSteps::CARRIER, now);
+            self.cleanup.retry_attempts(onu_id)
+        } else {
+            self.cleanup.complete_step(onu_id, CleanupSteps::CARRIER);
+            0
+        }
     }
 
     pub(super) fn publish_registration(&mut self, id: u8, first_service_generation: u64) {
@@ -626,11 +666,12 @@ impl<B: Bus> FslOltSession<B> {
                         "pinned ONU-ID outside hardware range",
                     )
                 })?;
-            if self
-                .onus
-                .values()
-                .chain(self.retired.values())
-                .any(|onu| onu.onu_index == index)
+            if self.cleanup.is_reserved(id)
+                || self
+                    .onus
+                    .values()
+                    .chain(self.retired.values())
+                    .any(|onu| onu.onu_index == index)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
@@ -640,18 +681,19 @@ impl<B: Bus> FslOltSession<B> {
             return Ok((index, id));
         }
         for onu_idx in 0..max_onus {
-            if self
-                .onus
-                .values()
-                .chain(self.retired.values())
-                .any(|onu| onu.onu_index == onu_idx)
-            {
-                continue;
-            }
             let raw_id = u16::from(self.onu_id_offset) + onu_idx;
             let onu_id = u8::try_from(raw_id).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "allocated ONU-ID exceeds u8")
             })?;
+            if self.cleanup.is_reserved(onu_id)
+                || self
+                    .onus
+                    .values()
+                    .chain(self.retired.values())
+                    .any(|onu| onu.onu_index == onu_idx)
+            {
+                continue;
+            }
             if self.onu_pins.values().any(|reserved| *reserved == onu_id) {
                 continue;
             }
@@ -1247,6 +1289,7 @@ impl<B: Bus> FslOltSession<B> {
             return false;
         };
         self.retired.insert(onu_id, onu);
+        self.cleanup.begin_retire(onu_id);
         self.registrations.remove(&onu_id);
         self.state_entered_at.remove(&onu_id);
         self.losi_counts.remove(&onu_id);
@@ -1257,6 +1300,21 @@ impl<B: Bus> FslOltSession<B> {
     }
 
     pub(super) fn cleanup_retired_onu(
+        &mut self,
+        onu_id: u8,
+        extra_tconts: &[u8],
+        extra_gems: &[u16],
+        checkpoint: &mut impl FnMut(Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let result = self.cleanup_retired_onu_inner(onu_id, extra_tconts, extra_gems, checkpoint);
+        if result.is_err() {
+            self.cleanup
+                .mark_quarantined(onu_id, CleanupSteps::BACKEND, Instant::now());
+        }
+        result
+    }
+
+    fn cleanup_retired_onu_inner(
         &mut self,
         onu_id: u8,
         extra_tconts: &[u8],
@@ -1313,6 +1371,9 @@ impl<B: Bus> FslOltSession<B> {
             &self.config.gap_config,
         )?;
         self.retired.remove(&onu_id);
+        // Only clear BACKEND so an earlier CARRIER withdrawal failure remains
+        // quarantined instead of being silently erased.
+        self.cleanup.complete_step(onu_id, CleanupSteps::BACKEND);
         Ok(())
     }
 }

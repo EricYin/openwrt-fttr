@@ -30,9 +30,14 @@ const MAX_LAN_CONNECTIONS: usize = 48;
 const MAX_LOCAL_PROBE_CONNECTIONS: usize = 8;
 const MAX_PENDING_ARP_ADMISSIONS: usize = 8;
 const MAX_PENDING_ARP_PER_IP: usize = 2;
-const MAX_CONNECTIONS_PER_PEER_MAC: usize = 4;
-const MAX_CONNECTIONS_PER_PEER_IP: usize = 4;
-const MAX_ONBOARDING_CONNECTIONS_PER_ONU: usize = 4;
+// Stock HL202 firmware holds up to 3 concurrent MQTT connections (telemetry,
+// command/exec, and legacy mesh sync). Keeping per-IP/MAC caps at 8 avoids
+// self-lockout during reconnect waves while keeping onboarding strictly capped.
+const MAX_CONNECTIONS_PER_PEER_MAC: usize = 8;
+const MAX_CONNECTIONS_PER_PEER_IP: usize = 8;
+// Stock HL202 opens up to 3 concurrent MQTT connections; allow 6 during
+// onboarding so reconnect waves do not self-lock before verification.
+const MAX_ONBOARDING_CONNECTIONS_PER_ONU: usize = 6;
 const MAX_LAN_CLIENT_ID_BYTES: usize = 64;
 const MAX_CONTROL_PACKET_BYTES: usize = 64 * 1024;
 const MAX_ONBOARDING_TELEMETRY_BYTES: usize = 512 * 1024;
@@ -44,6 +49,14 @@ const LAN_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const LAN_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const LAN_REVALIDATE_INTERVAL: Duration = Duration::from_secs(15);
 const LAN_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+#[cfg(target_os = "linux")]
+const LAN_TCP_KEEPIDLE_SECS: libc::c_int = 30;
+#[cfg(target_os = "linux")]
+const LAN_TCP_KEEPINTVL_SECS: libc::c_int = 10;
+#[cfg(target_os = "linux")]
+const LAN_TCP_KEEPCNT: libc::c_int = 3;
+#[cfg(target_os = "linux")]
+const LAN_TCP_USER_TIMEOUT_MS: libc::c_uint = 30_000;
 const GUARD_LOG_WINDOW: Duration = Duration::from_secs(10);
 const GUARD_LOG_BURST: usize = 16;
 
@@ -1132,6 +1145,61 @@ struct ProxyConfig {
     peer_guard: Option<Arc<PeerConnectionGuard>>,
 }
 
+#[cfg(target_os = "linux")]
+fn configure_lan_tcp_recovery(stream: &TokioTcpStream) {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let fd = stream.as_raw_fd();
+    let mut failed = false;
+    unsafe {
+        let on: libc::c_int = 1;
+        failed |= libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        ) != 0;
+        failed |= libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            &LAN_TCP_KEEPIDLE_SECS as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&LAN_TCP_KEEPIDLE_SECS) as libc::socklen_t,
+        ) != 0;
+        failed |= libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            &LAN_TCP_KEEPINTVL_SECS as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&LAN_TCP_KEEPINTVL_SECS) as libc::socklen_t,
+        ) != 0;
+        failed |= libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            &LAN_TCP_KEEPCNT as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&LAN_TCP_KEEPCNT) as libc::socklen_t,
+        ) != 0;
+        failed |= libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &LAN_TCP_USER_TIMEOUT_MS as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&LAN_TCP_USER_TIMEOUT_MS) as libc::socklen_t,
+        ) != 0;
+    }
+    if failed && !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[!] broker: failed to apply one or more LAN TCP keepalive/user-timeout socket options"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_lan_tcp_recovery(_stream: &TokioTcpStream) {}
+
 async fn proxy_lan_connection(
     client: TokioTcpStream,
     backend_addr: SocketAddr,
@@ -1141,6 +1209,9 @@ async fn proxy_lan_connection(
     config: ProxyConfig,
 ) {
     let _ = client.set_nodelay(true);
+    if !matches!(admission, PeerAdmission::LocalProbe) {
+        configure_lan_tcp_recovery(&client);
+    }
     let Ok(Ok(upstream)) = tokio::time::timeout(
         config.connect_timeout,
         TokioTcpStream::connect(backend_addr),
@@ -3602,5 +3673,50 @@ IP address       HW type     Flags       HW address            Mask     Device
         ]);
         let err = sanitize_subscribe_packet(&legacy_cmd_all, &candidate).unwrap_err();
         assert!(err.contains("/fttr/subdev/cmd/all"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn configure_lan_tcp_recovery_enables_keepalive_and_user_timeout() {
+        use std::os::fd::AsRawFd;
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TokioTcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        configure_lan_tcp_recovery(&server);
+
+        let get_opt = |level: libc::c_int, name: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    server.as_raw_fd(),
+                    level,
+                    name,
+                    &mut val as *mut _ as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt({level}, {name}) failed");
+            val
+        };
+        assert_eq!(get_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(
+            get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE),
+            LAN_TCP_KEEPIDLE_SECS
+        );
+        assert_eq!(
+            get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
+            LAN_TCP_KEEPINTVL_SECS
+        );
+        assert_eq!(
+            get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
+            LAN_TCP_KEEPCNT
+        );
+        assert_eq!(
+            get_opt(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT) as libc::c_uint,
+            LAN_TCP_USER_TIMEOUT_MS
+        );
+        drop((server, client));
     }
 }

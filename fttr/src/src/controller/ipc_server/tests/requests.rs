@@ -572,8 +572,11 @@ fn optical_ipc_returns_owner_read_failure_without_cached_tx_state() {
 fn optical_quiesce_cancels_ranging_and_live_onus_even_when_carrier_fails() {
     use crate::controller::service::{Services, State};
     use crate::model::BusinessPhase;
-    use crate::platform::h3c_hm2004_du::{activation::RangingSession, runtime::RuntimeOptics};
-    use std::collections::{BTreeMap, BTreeSet};
+    use crate::platform::{
+        cleanup::{CleanupSteps, PendingSlot, SlotCleanupState},
+        h3c_hm2004_du::{activation::RangingSession, runtime::RuntimeOptics},
+    };
+    use std::collections::BTreeMap;
 
     let now = Instant::now();
     let session = |id| RangingSession {
@@ -591,7 +594,7 @@ fn optical_quiesce_cancels_ranging_and_live_onus_even_when_carrier_fails() {
     };
     let mut ranging = Some(session(1));
     let mut online = BTreeMap::from([(2, session(2))]);
-    let mut pending_cleanup = BTreeSet::new();
+    let mut pending_cleanup = SlotCleanupState::new();
     let states = Arc::new(Mutex::new(BTreeMap::from([
         (1, State::default()),
         (2, State::default()),
@@ -629,7 +632,19 @@ fn optical_quiesce_cancels_ranging_and_live_onus_even_when_carrier_fails() {
     assert!(result.is_err());
     assert!(ranging.is_none());
     assert!(online.is_empty());
-    assert_eq!(pending_cleanup, BTreeSet::from([1, 2]));
+    assert_eq!(
+        pending_cleanup.pending_entries(),
+        [
+            PendingSlot {
+                id: 1,
+                steps: CleanupSteps::CARRIER | CleanupSteps::BACKEND,
+            },
+            PendingSlot {
+                id: 2,
+                steps: CleanupSteps::NONE,
+            },
+        ]
+    );
     assert_eq!(lowered, [1, 2]);
     for state in states.lock().unwrap().values() {
         assert_eq!(state.phase, BusinessPhase::Offline);

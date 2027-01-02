@@ -1487,8 +1487,10 @@ impl<B: CaneBus> CaneOlt<B> {
         self.bus.sleep(Duration::from_millis(10));
         self.bus.write_reg(st_reg, 0)?;
         let deactivate_w0 = (u32::from(hw_slot) << 24) | 0x0005_0000;
-        let _ = self.pango_send_raw_ploam(deactivate_w0, 0, 0);
-        self.bus.write_reg(fix_bw_reg, 0)
+        let ploam_result = self.pango_send_raw_ploam(deactivate_w0, 0, 0);
+        let release_result = self.bus.write_reg(fix_bw_reg, 0);
+        release_result?;
+        ploam_result
     }
 
     pub fn poll_slot(&mut self, slot: u8) -> io::Result<SlotObservation> {
@@ -2074,6 +2076,23 @@ pub(crate) mod tests {
         olt.bus_mut().regs.insert(REG_PLOAM_TX_W0, 0);
         olt.send_ploam(&PloamFrame::new(0, 0x05, [0; 10])).unwrap();
         assert_eq!(olt.read_reg(REG_PLOAM_TX_W0).unwrap(), 0x3f05_0000);
+    }
+
+    #[test]
+    fn pango_deactivate_releases_hold_bit_and_propagates_ploam_error() {
+        let mut bus = MockCaneBus::default();
+        bus.regs.insert(REG_VERSION, 0x2309_1441);
+        bus.regs.insert(REG_FPGA_DEVICE, 1);
+        bus.regs.insert(0x4047f, 0x001e_0000);
+        bus.regs.insert(0x408ff, 0xc000_0000);
+        // Write sequence: hold(1), st=0(2), ctrl=0(3), w0(4), w1(5), w2(6), ctrl=1(7), release(8).
+        bus.fail_write_at = Some(7);
+        let mut olt = CaneOlt::new(bus);
+
+        let err = olt.deactivate_slot_dba(0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(olt.read_reg(0x408ff).unwrap(), 0);
+        assert_eq!(olt.read_reg(0x4047f).unwrap() & PANGO_DBA_HOLD_BIT, 0);
     }
 
     #[test]
